@@ -112,6 +112,8 @@ function formatEvidenceHeader(request: SuperEvidenceRequest): string {
       return `[list ${request.path ?? "."}]`
     case "ticket":
       return `[ticket ${request.ticketId}]`
+    case "backlog":
+      return `[backlog]`
     case "history":
       return `[history ${request.sessionId}${request.afterSeq ? `@${request.afterSeq}` : ""}]`
     case "schedule":

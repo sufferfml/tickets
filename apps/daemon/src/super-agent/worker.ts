@@ -5,6 +5,8 @@ import type { SuperFeedbackItem, SuperFeedbackProcessBranch, SuperMessage, Super
 import { requireWorkerCommand } from "./command.ts"
 import type { AgentSessions } from "../agent/sessions.ts"
 import { bumpVisibleSeq, errorText, note, type DispatchIntent, type StoredSuperTicket, type SuperRoom } from "./state.ts"
+import { bumpTicketVersion, hasBlockingPause, hasOtherLiveRoundIntents, recordTicketDeliveryAndComplete } from "./board.ts"
+import { evaluateRoundDelivery, type RoundDeliveryEvaluator } from "./delivery.ts"
 import { persistRoomFeedbackItem, persistRoomProcessBranch } from "./feedback.ts"
 import { abortOpenTurnPublicSegments, ensureTurnOutput, finalizeWorkerTurnOutput, stepWorkerTurnOutput } from "./worker-projection.ts"
 
@@ -13,6 +15,7 @@ export interface SuperWorkers {
   onEvent: AgentSessions["onEvent"]
   onPreview?: AgentSessions["onPreview"]
   preview?: AgentSessions["preview"]
+  setTransitionGuards?: AgentSessions["setTransitionGuards"]
   journal: Pick<AgentSessions["journal"], "list" | "read" | "command" | "commands" | "history">
 }
 export const activeTurn = (turn: AgentTurn) => turn.state === "starting" || turn.state === "running" || turn.state === "cancelling"
@@ -234,6 +237,14 @@ export async function inspectDispatchRetryOutcome(
     if (intent.workspaceId && snapshot.session.workspaceId !== intent.workspaceId) {
       return { outcome: "unconfirmed", error: "Worker is outside the ticket workspace." }
     }
+    if (snapshot.session.lifecycle === "provision_failed") {
+      return {
+        outcome: "retry",
+        error: snapshot.session.error || "Worker provisioning failed",
+        rotateCreateId: true,
+        ...(rotateSubmitId ? { rotateSubmitId } : {}),
+      }
+    }
     const input = snapshot.inputs.find(item => item.submissionCommandId === intent.submitId || (intent.inputId && item.id === intent.inputId))
     if (input) {
       if (input.state === "uncertain") {
@@ -361,12 +372,39 @@ export function syncTicketSnapshotStatus(
   intents: DispatchIntent[],
 ): void {
   if (BigInt(ticket.lastEventSeq || "0") < BigInt(snapshot.session.lastEventSeq)) return
-  const eligible = intents.filter(i => i.ticketId === ticket.id && i.sessionId === ticket.sessionId && i.phase !== "withdrawn" && i.operation !== "stop")
-  const active = snapshot.turns.some(t => activeTurn(t) && !!correlateTicketTurn(ticket, snapshot, intents, { turnId: t.id, turnPayload: t }).parent)
+  if (hasBlockingPause(ticket)) return
+  const currentRoundId = ticket.roundId
+  const eligible = intents.filter(i =>
+    i.ticketId === ticket.id
+    && i.sessionId === ticket.sessionId
+    && i.phase !== "withdrawn"
+    && i.operation !== "stop"
+    && !i.stop
+    && (!currentRoundId || i.roundId === currentRoundId))
+  const active = snapshot.turns.some(t => {
+    if (!activeTurn(t)) return false
+    const matched = correlateTicketTurn(ticket, snapshot, eligible, { turnId: t.id, turnPayload: t }).parent
+    return !!matched
+  })
   const queued = snapshot.inputs.some(input => (input.state === "pending" || input.state === "dispatching") && !input.error && eligible.some(i => i.inputId === input.id))
-    || intents.some(i => i.ticketId === ticket.id && i.operation !== "stop" && (i.phase === "planned" || i.phase === "working"))
-  if ((ticket.status === undefined || ticket.status === "stopped") && (active || queued)) ticket.status = active ? "working" : "queued"
-  if (ownedPendingRequests(ticket, snapshot, intents).some(req => req.item.state === "pending")) ticket.status = "attention"
+    || intents.some(i => i.ticketId === ticket.id && i.operation !== "stop" && !i.stop && (i.phase === "planned" || i.phase === "working")
+      && (!currentRoundId || i.roundId === currentRoundId))
+  if (ticket.executionState !== "paused" && (ticket.status === undefined || ticket.status === "stopped" || ticket.status === "queued") && (active || queued)) {
+    ticket.status = active ? "working" : "queued"
+    ticket.stage = "in_progress"
+    ticket.executionState = active ? "running" : "pending_dispatch"
+  } else if (ticket.executionState === "paused" && active) {
+    // Only leave paused when an active non-stopped current-round intent is actually running.
+    ticket.status = "working"
+    ticket.stage = "in_progress"
+    ticket.executionState = "running"
+    delete ticket.pauseState
+  }
+  if (ownedPendingRequests(ticket, snapshot, eligible).some(req => req.item.state === "pending")) {
+    ticket.status = "attention"
+    ticket.stage = "in_progress"
+    ticket.executionState = "waiting_input"
+  }
 }
 
 function validPositiveSeq(value?: string): string | undefined {
@@ -471,7 +509,9 @@ export function projectSuperEvents(
   snapshot: AgentSnapshot,
   intents: DispatchIntent[],
   onFeedback?: (feedback: SuperEventProjectionFeedback) => void,
+  options?: { evaluateDelivery?: RoundDeliveryEvaluator; enforceDeliveryGate?: boolean },
 ) {
+  const isStaleRound = (parent?: DispatchIntent) => Boolean(ticket.roundId && parent && parent.roundId !== ticket.roundId)
   const turnsInPage = new Map<string, AgentTurn>()
   for (const ev of events) if (ev.kind === "turn") turnsInPage.set((ev.payload as AgentTurn).id, ev.payload as AgentTurn)
   const steerDeliveries = collectSteerDeliveries(events)
@@ -485,15 +525,17 @@ export function projectSuperEvents(
     const explicitInputId = event.kind === "input" ? (event.payload as AgentInput).id : event.inputId
     return correlateTurn(turnId, explicitInputId, event.kind === "turn" ? event.payload as AgentTurn : undefined)
   }
-  const report = (event: AgentEvent, text: string, workerEvent: SuperMessage["workerEvent"] = "error", options: { visible?: boolean } = {}) => {
+  const report = (event: AgentEvent, text: string, workerEvent: SuperMessage["workerEvent"] = "error", reportOptions: { visible?: boolean; updateSummary?: boolean } = {}) => {
     const { turnId, inputId, parent, sourceMessage } = correlation(event)
     if (parent && sourceMessage && sourceMessage.ticketId === ticket.id) {
       sourceMessage.inputId = inputId
       sourceMessage.turnId = turnId
     }
-    ticket.summary = text.slice(0, 700)
+    if (reportOptions.updateSummary !== false) {
+      ticket.summary = text.slice(0, 700)
+    }
     const created = note(room, text, { id: `worker:${ticket.id}:${event.seq}`, role: "worker", sessionId: ticket.sessionId, ticketId: ticket.id, workerEvent, sourceMessageId: parent ? parent.messageId : undefined, turnId, inputId, createdAt: event.createdAt })
-    const shouldBump = options.visible ?? (workerEvent === "result" || workerEvent === "error" || workerEvent === "question")
+    const shouldBump = reportOptions.visible ?? (workerEvent === "result" || workerEvent === "error" || workerEvent === "question")
     if (shouldBump) bumpVisibleSeq(room, created)
     return created
   }
@@ -505,7 +547,7 @@ export function projectSuperEvents(
     if (BigInt(event.seq) <= BigInt(ticket.lastEventSeq || "0")) continue
     ticket.lastEventSeq = event.seq
     const info = correlation(event)
-    if (info.parent && info.turnId && ticket.sessionId && (event.kind === "acp" || event.kind === "permission" || event.kind === "elicitation")) {
+    if (info.parent && !isStaleRound(info.parent) && info.turnId && ticket.sessionId && (event.kind === "acp" || event.kind === "permission" || event.kind === "elicitation")) {
       ticket.updatedAt = event.createdAt
       const turnState = ensureTurnOutput(ticket.turnOutput, ticket.output, info.turnId, event.seq, event.createdAt)
       ticket.turnOutput = turnState
@@ -553,27 +595,48 @@ export function projectSuperEvents(
         if (legacy.length === 1) { notice = legacy[0]!; notice.workerRequestId = request.id }
       }
       if (request.state === "pending") {
-        ticket.status = "attention"
-        if (!notice) report(event, heading, kind).workerRequestId = request.id
+        const staleRound = isStaleRound(info.parent)
+        if (!staleRound) {
+          ticket.status = "attention"
+          ticket.stage = "in_progress"
+          ticket.executionState = "waiting_input"
+          bumpTicketVersion(ticket, event.createdAt)
+        }
+        if (!notice) report(event, heading, kind, { updateSummary: !staleRound }).workerRequestId = request.id
       } else {
-        if (ticket.status === "attention") ticket.status = "working"
+        const staleRound = isStaleRound(info.parent)
+        if (!staleRound && (ticket.status === "attention" || ticket.executionState === "waiting_input")) {
+          ticket.status = "working"
+          if (!hasBlockingPause(ticket)) ticket.executionState = "running"
+          bumpTicketVersion(ticket, event.createdAt)
+        }
         const selected = permission?.request.options.find(option => option.optionId === permission.optionId)
         if (notice) {
           const answer = question?.response?.action
           const outcome = request.state === "cancelled" || answer === "cancel" ? "Cancelled" : selected?.name ?? (answer === "decline" ? "Declined" : "Answered")
           const summary = [outcome, title].filter(Boolean).join(" · ")
-          if (ticket.summary === notice.text.slice(0, 700)) ticket.summary = summary.slice(0, 700)
+          if (!staleRound && ticket.summary === notice.text.slice(0, 700)) ticket.summary = summary.slice(0, 700)
           notice.text = summary
-        } else if (selected?.kind.startsWith("reject")) report(event, `Permission declined. ${title || selected.name}`)
+        } else if (selected?.kind.startsWith("reject")) report(event, `Permission declined. ${title || selected.name}`, "error", { updateSummary: !staleRound })
       }
     }
     if (event.kind === "turn") {
       // Independent manual Worker turns without a matching SA dispatch stay strictly inside their Worker session.
       if (!info.parent) continue
+      const staleRound = isStaleRound(info.parent)
       ticket.updatedAt = event.createdAt
       const turn = event.payload as AgentTurn
       if (activeTurn(turn)) {
-        ticket.status = "working"
+        if (!staleRound) {
+          ticket.status = "working"
+          ticket.stage = "in_progress"
+          if (!hasBlockingPause(ticket)) {
+            ticket.executionState = "running"
+            delete ticket.pauseState
+          }
+          delete ticket.dispatchError
+          bumpTicketVersion(ticket, event.createdAt)
+        }
         if (ticket.sessionId && info.sourceMessageId) {
           persistRoomProcessBranch(room, info.sourceMessageId, info.revision, {
             ticketId: ticket.id,
@@ -586,8 +649,6 @@ export function projectSuperEvents(
         }
       } else {
         if (room.messages.some(m => m.workerEvent === "result" && m.sessionId === ticket.sessionId && m.turnId === turn.id)) continue
-        ticket.status = turn.state === "completed" ? undefined : turn.state === "cancelled" ? "stopped" : "blocked"
-        if (ticket.status === "stopped" && room.pendingQuestion?.ticketId === ticket.id) room.pendingQuestion = undefined
         const turnState = ticket.turnOutput?.turnId === turn.id ? ticket.turnOutput : undefined
         const legacyText = ticket.output?.turnId === turn.id ? ticket.output.text : ""
         const finalized = finalizeWorkerTurnOutput({
@@ -618,14 +679,122 @@ export function projectSuperEvents(
           addedActivities: 0,
           steerDeliveries,
         })
-        const result = report(event, finalized.text, "result", { visible: turn.state !== "cancelled" })
+        const result = report(event, finalized.text, "result", { visible: turn.state !== "cancelled", updateSummary: !staleRound })
         result.logicalId = finalized.logicalId
         if (finalized.truncated) result.truncated = true
         if (finalized.unboundedOutcome) result.unboundedOutcome = true
         if (turn.state === "cancelled") result.stopState = "stopped"
         ticket.lastDeliveredSeq = event.seq
-        ticket.output = undefined
-        ticket.turnOutput = undefined
+        if (ticket.output?.turnId === turn.id) ticket.output = undefined
+        if (ticket.turnOutput?.turnId === turn.id) ticket.turnOutput = undefined
+
+        // Stale-round fence: late completions from an older execution round MUST NOT close or overwrite the current round.
+        if (!staleRound) {
+          const otherActiveTurns = snapshot.turns.some(t => t.id !== turn.id && activeTurn(t))
+          const otherPendingInputs = snapshot.inputs.some(inp => (inp.state === "pending" || inp.state === "dispatching") && inp.id !== info.inputId)
+          const settleBlockingPauseIfIdle = () => {
+            if (!otherActiveTurns && !otherPendingInputs) {
+              ticket.status = "stopped"
+              ticket.stage = "in_progress"
+              ticket.executionState = "paused"
+              ticket.pauseState = {
+                ...(ticket.pauseState ?? { requestedAt: event.createdAt, actor: "user" as const }),
+                state: "paused",
+                confirmedAt: event.createdAt,
+                actor: "user",
+                sessionResumable: snapshot.session.lifecycle === "ready" && snapshot.session.archiveState === "active" && snapshot.session.capabilities?.resume !== false,
+              }
+              delete ticket.pauseState.unconfirmedReason
+              for (const item of intents) {
+                if (item.ticketId === ticket.id && item.stop && (item.stop.state === "stopping" || item.stop.state === "unconfirmed")) {
+                  item.stop.state = "stopped"
+                }
+              }
+            } else {
+              ticket.stage = "in_progress"
+              ticket.executionState = "pausing"
+            }
+          }
+          if (turn.state === "completed") {
+            const otherLive = hasOtherLiveRoundIntents({ intents }, ticket, info.parent.id, snapshot)
+            if (otherLive) {
+              // Single Worker/branch finishing cannot end a round while sibling work on this round is still live.
+              if (!hasBlockingPause(ticket)) {
+                ticket.stage = "in_progress"
+                ticket.executionState = otherActiveTurns ? "running" : "pending_dispatch"
+                ticket.status = otherActiveTurns ? "working" : "queued"
+                bumpTicketVersion(ticket, event.createdAt)
+              }
+            } else if (options?.enforceDeliveryGate === false) {
+              if (hasBlockingPause(ticket)) {
+                settleBlockingPauseIfIdle()
+              } else {
+                delete ticket.status
+                delete ticket.pauseState
+              }
+              bumpTicketVersion(ticket, event.createdAt)
+            } else {
+              const evaluation = (options?.evaluateDelivery ?? evaluateRoundDelivery)({
+                ticket,
+                turn,
+                finalText: finalized.text,
+                unboundedOutcome: finalized.unboundedOutcome,
+              })
+              if (evaluation.delivered) {
+                recordTicketDeliveryAndComplete(ticket, {
+                  round: info.parent.round ?? ticket.round ?? 1,
+                  summary: evaluation.summary,
+                  evidence: evaluation.evidence,
+                  humanChecks: evaluation.humanChecks,
+                  acceptance: ticket.latestAcceptance,
+                  deliveredAt: event.createdAt,
+                  sessionId: ticket.sessionId,
+                  turnId: turn.id,
+                  sourceMessageId: info.sourceMessageId,
+                })
+              } else if (hasBlockingPause(ticket)) {
+                settleBlockingPauseIfIdle()
+                bumpTicketVersion(ticket, event.createdAt)
+              } else {
+                ticket.stage = "in_progress"
+                ticket.executionState = "waiting_input"
+                ticket.status = "attention"
+                if (!ticket.summary && evaluation.pendingReason) ticket.summary = evaluation.pendingReason.slice(0, 700)
+                bumpTicketVersion(ticket, event.createdAt)
+              }
+            }
+          } else if (turn.state === "cancelled") {
+            if (room.pendingQuestion?.ticketId === ticket.id) room.pendingQuestion = undefined
+            const explicitTicketPause = ticket.pauseState?.state === "pausing" || ticket.pauseState?.state === "unconfirmed"
+            if ((explicitTicketPause || info.parent.stop) && !otherActiveTurns && !otherPendingInputs) {
+              settleBlockingPauseIfIdle()
+            } else if (explicitTicketPause) {
+              ticket.status = "stopped"
+              ticket.stage = "in_progress"
+              ticket.executionState = "pausing"
+            } else if (info.parent.stop) {
+              ticket.stage = "in_progress"
+              ticket.executionState = otherActiveTurns ? "running" : "pending_dispatch"
+              ticket.status = otherActiveTurns ? "working" : "queued"
+            } else {
+              ticket.status = "stopped"
+              ticket.stage = "in_progress"
+              ticket.executionState = "dispatch_failed"
+              ticket.legacyOrigin = "legacy_stopped_unclassified"
+            }
+            bumpTicketVersion(ticket, event.createdAt)
+          } else {
+            if (hasBlockingPause(ticket)) {
+              settleBlockingPauseIfIdle()
+            } else {
+              ticket.stage = "in_progress"
+              ticket.executionState = "dispatch_failed"
+              ticket.status = "blocked"
+              ticket.dispatchError = turn.error || finalized.text.slice(0, 400)
+            }
+            bumpTicketVersion(ticket, event.createdAt)
+          }
+        }
       }
     }
     if (event.kind === "input") {
@@ -647,18 +816,31 @@ export function projectSuperEvents(
         }
       }
       if (input.state === "failed" || input.state === "uncertain" || input.state === "pending" && input.error) {
+        const staleRound = isStaleRound(info.parent)
         ticket.updatedAt = event.createdAt
-        ticket.status = "blocked"
-        report(event, input.error || `Input delivery is ${input.state}.`)
+        if (!staleRound && !hasBlockingPause(ticket)) {
+          ticket.stage = "in_progress"
+          ticket.executionState = "dispatch_failed"
+          ticket.status = "blocked"
+          ticket.dispatchError = input.error || `Input delivery is ${input.state}.`
+          bumpTicketVersion(ticket, event.createdAt)
+        }
+        report(event, input.error || `Input delivery is ${input.state}.`, "error", { updateSummary: !staleRound })
       }
     }
     if (event.kind === "run") {
       const run = event.payload as AgentRun
       if ((run.state === "interrupted" || run.state === "failed") && (ticket.status === "working" || ticket.status === "queued")) {
+        if (hasBlockingPause(ticket)) continue
         const activeInfo = ticket.turnOutput ? correlateTurn(ticket.turnOutput.turnId) : undefined
+        if (activeInfo?.parent && isStaleRound(activeInfo.parent)) continue
         const hasOwnedLiveWork = !!activeInfo?.parent
-          || snapshot.turns.some(t => activeTurn(t) && !!correlateTurn(t.id, undefined, t).parent)
-          || intents.some(i => i.ticketId === ticket.id && i.sessionId === ticket.sessionId && i.operation !== "stop" && (i.phase === "planned" || i.phase === "working"))
+          || snapshot.turns.some(t => {
+            if (!activeTurn(t)) return false
+            const matched = correlateTurn(t.id, undefined, t).parent
+            return !!matched && !isStaleRound(matched)
+          })
+          || intents.some(i => i.ticketId === ticket.id && i.sessionId === ticket.sessionId && i.operation !== "stop" && (i.phase === "planned" || i.phase === "working") && (!ticket.roundId || i.roundId === ticket.roundId))
         if (!hasOwnedLiveWork) continue
         ticket.updatedAt = event.createdAt
         if (ticket.turnOutput && ticket.sessionId && activeInfo?.parent) {
@@ -678,7 +860,12 @@ export function projectSuperEvents(
             abortedTurn = { sourceMessageId: activeInfo.sourceMessageId, revision: activeInfo.revision, ticketId: ticket.id, turnId: ticket.turnOutput.turnId }
           }
         }
-        ticket.status = "blocked"; report(event, run.error || `Worker run ${run.state}.`)
+        ticket.stage = "in_progress"
+        ticket.executionState = "dispatch_failed"
+        ticket.status = "blocked"
+        ticket.dispatchError = run.error || `Worker run ${run.state}.`
+        bumpTicketVersion(ticket, event.createdAt)
+        report(event, run.error || `Worker run ${run.state}.`)
       }
     }
   }

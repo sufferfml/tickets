@@ -125,8 +125,8 @@ function fixture(providers: { id: string; name: string; template?: string }[] = 
       async history(id, seq, limit = 100) { return structuredClone((events.get(id) || []).filter(e => BigInt(e.seq) > BigInt(seq)).slice(0, limit)) },
     },
   }
-  const service = (defaultCoordinator?: "claude-code" | "codex", attachments?: SuperAttachmentStore) => new SuperAgentService({
-    defaultCoordinator, attachments, registration: () => ({ teamId: "team", machineId: "machine" }),
+  const service = (defaultCoordinator?: "claude-code" | "codex", attachments?: SuperAttachmentStore, extra?: { enableProgressBoard?: boolean }) => new SuperAgentService({
+    defaultCoordinator, attachments, ...extra, registration: () => ({ teamId: "team", machineId: "machine" }),
     coordinatorModel: id => async () => ({ registeredId: id }),
     coordinatorOptions: async coordinator => coordinator === "codex" ? { defaultModel: "gpt-6.2-sol", defaultReasoningEfforts: ["low", "high"],
       models: [{ id: "gpt-6.2-sol", name: "Sol", reasoningEfforts: ["low", "medium", "high"], defaultReasoningEffort: "medium" },
@@ -321,7 +321,7 @@ test("user scope, idempotent submit, quoted follow-up, real worker result and fo
     const first = await f.snap(s), ticket = first.tickets[0]!, session = f.sessions.get(ticket.sessionId!)!
     assert.equal(first.focusTicketId, ticket.id)
     const turn = { id: "turn1", sessionId: ticket.sessionId!, runGeneration: 1, dispatchCommandId: "c", initialInputId: f.store.get("user")!.intents[0]!.inputId!, startedAt: time(), state: "completed" as const }
-    f.emit(ticket.sessionId!, "acp", { sessionId: session.session.providerSessionId!, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "The duplicate request is in login.ts" } } }, turn.id)
+    f.emit(ticket.sessionId!, "acp", { sessionId: session.session.providerSessionId!, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Verified: the duplicate request is in login.ts" } } }, turn.id)
     f.emit(ticket.sessionId!, "turn", turn)
     await until(async () => (await f.snap(s)).messages.some(m => m.workerEvent === "result" && m.turnId === turn.id))
     const done = await f.snap(s)
@@ -364,6 +364,10 @@ test("a Worker finishing between the snapshot and its history page clears its ru
       f.workers.journal.history = history
       const completed = { ...turn, state: "completed" as const }
       session.turns = [completed]
+      f.emit(id, "acp", {
+        sessionId: session.session.providerSessionId!,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Finished reading the project file. Verified contents." } },
+      }, turn.id)
       f.emit(id, "turn", completed)
       return history(...args)
     }
@@ -398,6 +402,10 @@ test("finishing one turn keeps a follow-up queued until its own result arrives",
     const second = { ...first, id: "second", initialInputId: nextInput.id }
     session.inputs[0].state = "delivered"
     session.turns.push(second)
+    f.emit(id, "acp", {
+      sessionId: session.session.providerSessionId!,
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Finished reading the second file. Verified contents." } },
+    }, second.id)
     f.emit(id, "turn", second)
     await until(async () => (await f.snap(service)).messages.some(m => m.workerEvent === "result" && m.turnId === second.id))
     assert.equal((await f.snap(service)).tickets[0]!.status, undefined)
@@ -543,7 +551,7 @@ test("routing failures support one explicit safe retry with unchanged content an
 })
 
 test("a late cancellation cannot interrupt the following turn; unsupported steering remains linked and blocked", async () => {
-  const f = fixture(), s = f.service(); await s.init()
+  const f = fixture(), s = f.service(undefined, undefined, { enableProgressBoard: false }); await s.init()
   try {
     await f.send(s, "start", "Investigate A")
     await until(() => f.store.get("user")?.intents[0]?.phase === "sent")
@@ -869,6 +877,8 @@ test("unbound tickets can be filed and restored without creating a Worker or rep
   const args = { workspaceId, ticketId, sessionId: null, operationId: "archive", archived: true }
   const archive = (archived: boolean) => service.handle("_deskfleet/super-agent/archiveTicket", { ...args, archived }, actor)
   await assert.rejects(service.handle("_deskfleet/super-agent/archiveTicket", args, { ...actor, userId: "elsewhere" }), /Unknown ticket/)
+  await assert.rejects(archive(true), /Pause the ticket/)
+  await service.handle("_deskfleet/super-agent/pauseTicket", { workspaceId, ticketId, operationId: "pause-before-archive" }, actor)
   await archive(true)
   await service.close()
   providers.push({ id: "codex", name: "Codex" })
@@ -898,7 +908,7 @@ test("unbound tickets can be filed and restored without creating a Worker or rep
 })
 
 test("restoring while a pre-submit Worker read is outstanding never replays the archived instruction", async t => {
-  const f = fixture(), service = f.service()
+  const f = fixture(), service = f.service(undefined, undefined, { enableProgressBoard: false })
   let release!: () => void
   const gate = new Promise<void>(resolve => { release = resolve })
   await service.init()
@@ -1306,7 +1316,14 @@ test("stopped tickets block implicit continuation across shortcuts and service a
 
   // 6) Complete the resumed turn normally, then verify normal follow-up still works without resume keywords.
   const resumedInputId = f.store.get("user")!.intents.find(i => i.messageId === "addr-resume")!.inputId!
-  f.emit(sessionId, "turn", { id: "t2", sessionId, runGeneration: 1, dispatchCommandId: "c2", initialInputId: resumedInputId, startedAt: time(), state: "completed" })
+  const resumedSession = f.sessions.get(sessionId)!
+  const resumedTurn = { id: "t2", sessionId, runGeneration: 1, dispatchCommandId: "c2", initialInputId: resumedInputId, startedAt: time(), state: "completed" as const }
+  resumedSession.turns.push(resumedTurn)
+  f.emit(sessionId, "acp", {
+    sessionId: resumedSession.session.providerSessionId!,
+    update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Completed the resumed investigation. Verified root cause." } },
+  }, "t2")
+  f.emit(sessionId, "turn", resumedTurn)
   await until(async () => (await f.snap(service)).tickets[0]?.status === undefined)
   f.route(async ctx => ({ reason: "normal follow-up", actions: [{ kind: "continue", ticketId: ticket.id, prompt: ctx.text }] }))
   await f.send(service, "after-complete", "再补一条日志", workspaceId, "first")

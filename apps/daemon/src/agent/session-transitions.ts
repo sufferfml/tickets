@@ -1,4 +1,4 @@
-import type { AgentCommand, AgentSnapshot } from "@deskfleet/protocol/agent"
+import type { AgentActor, AgentCommand, AgentSnapshot } from "@deskfleet/protocol/agent"
 import type { WorktreePreferences } from "@deskfleet/protocol/worktree-preferences"
 import type { DaemonCatalog } from "../machine/catalog.ts"
 import type { TerminalSessions } from "../terminals/terminals.ts"
@@ -12,12 +12,18 @@ import { timestamp, type AgentJournal } from "./store.ts"
 type CleanupSettings = WorktreePreferences["cleanup"]
 interface AutomaticCleanup { sequence: string; settings: CleanupSettings; git?: string }
 
+export interface SessionTransitionGuards {
+  canArchive?: (sessionId: string, context: { actor?: AgentActor; automatic: boolean; snapshot: AgentSnapshot }) => boolean | void
+  canRestore?: (sessionId: string, context: { actor?: AgentActor; snapshot: AgentSnapshot }) => void
+}
+
 export interface SessionTransitionHost {
   readonly journal: AgentJournal
   readonly catalog: DaemonCatalog
   readonly admissions: SessionAdmissions
   readonly presence: SessionPresence
   readonly terminals?: TerminalSessions
+  guards?(): SessionTransitionGuards | undefined
   closed(): boolean
   /** The Session's runtime, created when it has none. */
   runtime(sessionId: string): AgentRuntime
@@ -47,11 +53,12 @@ export class SessionTransitions {
     const { journal, catalog, admissions } = this.#host
     const sessionId = command.sessionId!
     return this.#after(sessionId, async () => {
-      if (command.method === "_deskfleet/session/archive") await this.#archive(sessionId)
+      if (command.method === "_deskfleet/session/archive") await this.#archive(sessionId, undefined, command.actor)
       else await journal.serial(sessionId, async () => {
         const snapshot = await journal.read(sessionId)
         if (snapshot.session.archiveState === "archiving") throw new Error("Finish archiving this Session before restoring it")
         if (snapshot.session.archiveState === "active") return
+        this.#host.guards?.()?.canRestore?.(sessionId, { actor: command.actor, snapshot })
         await catalog.restoreSessionWorktree(sessionId)
         const session = { ...snapshot.session, archiveState: "active" as const, updatedAt: timestamp() }
         await journal.commit(snapshot, { session, events: [journal.event(sessionId, "session", session)] })
@@ -70,7 +77,7 @@ export class SessionTransitions {
       if (this.#host.closed()) return
       const current = await journal.session(sessionId)
       if (current.archiveState !== "archiving" || !["ready", "provision_failed"].includes(current.lifecycle)) return
-      await this.#archive(sessionId)
+      await this.#archive(sessionId, undefined, undefined, true)
       const snapshot = await journal.read(sessionId)
       await admissions.synchronize(snapshot.session)
     })
@@ -101,7 +108,7 @@ export class SessionTransitions {
     return next
   }
 
-  async #archive(sessionId: string, automatic?: AutomaticCleanup): Promise<void> {
+  async #archive(sessionId: string, automatic?: AutomaticCleanup, actor?: AgentActor, continueInterrupted = false): Promise<void> {
     const { journal, catalog, presence, terminals } = this.#host
     const settingsUnchanged = async (settings: CleanupSettings) => JSON.stringify((await catalog.getWorktreePreferences()).cleanup) === JSON.stringify(settings)
     const alreadyArchived = await journal.serial(sessionId, async () => {
@@ -122,6 +129,11 @@ export class SessionTransitions {
           return "skip"
         }
         if (snapshot.session.archiveState !== "active") return "skip"
+        if (this.#host.guards?.()?.canArchive?.(sessionId, { automatic: true, snapshot }) === false) return "skip"
+      } else if (!continueInterrupted) {
+        if (this.#host.guards?.()?.canArchive?.(sessionId, { actor, automatic: false, snapshot }) === false) {
+          throw new Error("This session cannot be archived in its current state.")
+        }
       }
       if (!["ready", "provision_failed"].includes(snapshot.session.lifecycle)) throw new Error("Wait for Session provisioning or deletion before archiving")
       if (snapshot.session.archiveState === "archived") return true

@@ -6,6 +6,9 @@ import { createGlobalState, useStorage } from "@vueuse/core"
 /** The viewing device owns the navigation preference. Machine data stays in its registration. */
 export const useWorkspaceAgentMode = createGlobalState(() => useStorage("deskfleet.workspace-agent.enabled", false, undefined, { writeDefaults: false, flush: "sync" }))
 
+/** Client-side grayscale rollout switch for the Progress Board UI. Defaults on when the host advertises supportsProgressBoard. */
+export const useProgressBoardEnabled = createGlobalState(() => useStorage("deskfleet.workspace-agent.progress-board.enabled", true, undefined, { writeDefaults: false, flush: "sync" }))
+
 export function usesWorkspaceNavigation(client: DeskfleetDesktopApi, accountAvailable = true): boolean {
   return useWorkspaceAgentMode().value && supportsWorkspaceNavigation(client, accountAvailable)
 }

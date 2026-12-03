@@ -41,11 +41,16 @@ export interface SuperFeedbackHandle {
   initial: SuperFeedbackSubscribeResult
   unsubscribe(): Promise<void>
 }
-export type SuperAgentApi = Omit<SuperAgentActions, "stop" | "archiveTicket" | "archiveFollowUpRun" | "linkMessage" | "createTicket" | "followUpAuth" | "followUpSources" | "followUpUpdateSource" | "followUpRuns" | "feedbackSubscribe" | "feedbackUnsubscribe" | "feedbackProcess" | "summary" | "markRead" | "automationConfigure" | "automationRun" | "automationResume" | "automationDrain"> & {
+export type SuperAgentApi = Omit<SuperAgentActions, "stop" | "archiveTicket" | "archiveFollowUpRun" | "linkMessage" | "createTicket" | "createBacklogTicket" | "updateBacklogTicket" | "pauseTicket" | "resumeTicket" | "retryTicketDispatch" | "followUpAuth" | "followUpSources" | "followUpUpdateSource" | "followUpRuns" | "feedbackSubscribe" | "feedbackUnsubscribe" | "feedbackProcess" | "summary" | "markRead" | "automationConfigure" | "automationRun" | "automationResume" | "automationDrain"> & {
   archiveTicket?: SuperAgentActions["archiveTicket"]
   archiveFollowUpRun?: SuperAgentActions["archiveFollowUpRun"]
   linkMessage?: SuperAgentActions["linkMessage"]
   createTicket?: SuperAgentActions["createTicket"]
+  createBacklogTicket?: SuperAgentActions["createBacklogTicket"]
+  updateBacklogTicket?: SuperAgentActions["updateBacklogTicket"]
+  pauseTicket?: SuperAgentActions["pauseTicket"]
+  resumeTicket?: SuperAgentActions["resumeTicket"]
+  retryTicketDispatch?: SuperAgentActions["retryTicketDispatch"]
   stop?: SuperAgentActions["stop"]
   history?: (params: SuperHistoryRequest) => Promise<SuperHistory>
   followUpAuth?: SuperAgentActions["followUpAuth"]

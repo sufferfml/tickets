@@ -3,7 +3,7 @@ import { adhdCommand } from "@deskfleet/protocol/adhd-command"
 import type { AutomationRunOverrides } from "@deskfleet/protocol/automation-command"
 import type { ComposerReference, ComposerSkillReference } from "@deskfleet/protocol/composer-reference"
 import type { AgentActor } from "@deskfleet/protocol/agent"
-import { createEmptyAccentSlotCounts, isValidAccentSlot, resolveRoomTicketAccentSlots, type AutomationDeliveryRun, type AutomationPendingOnboarding, type AutomationWorkspaceConfig, type SaVisibleMarkerRef, type SuperCoordinator, type SuperCoordinatorUsage, type SuperFeedbackItem, type SuperFeedbackProcessIndex, type SuperMessage, type SuperMessageTicketLinks, type SuperModelSelection, type SuperSnapshot, type SuperStopState, type SuperTicket, type SuperTicketStatus, type SuperWorkerSelection, type SuperWorkspaceId } from "@deskfleet/protocol/super-agent"
+import { createEmptyAccentSlotCounts, inferLegacyArchiveSource, isValidAccentSlot, resolveRoomTicketAccentSlots, resolveTicketBoardState, type AutomationDeliveryRun, type AutomationPendingOnboarding, type AutomationWorkspaceConfig, type SaVisibleMarkerRef, type SuperCoordinator, type SuperCoordinatorUsage, type SuperFeedbackItem, type SuperFeedbackProcessIndex, type SuperMessage, type SuperMessageTicketLinks, type SuperModelSelection, type SuperSnapshot, type SuperStopState, type SuperTicket, type SuperTicketExecutionState, type SuperTicketLegacyOrigin, type SuperTicketPauseState, type SuperTicketStage, type SuperTicketStatus, type SuperWorkerSelection, type SuperWorkspaceId } from "@deskfleet/protocol/super-agent"
 import { recordRoomRecentTicketAccent } from "./accent.ts"
 import { resolveRoomMessageLinks } from "./message-links.ts"
 import type { WorkerTurnOutputState } from "./worker-projection.ts"
@@ -34,6 +34,13 @@ export interface StoredSuperTicket extends SuperTicket {
   turnOutput?: WorkerTurnOutputState
   /** Internal bookkeeping: whether this ticket currently holds +1 in `room.accentSlotCounts[accentSlot]`. */
   accentCounted?: boolean
+  /** Prior Worker session IDs replaced when continuing a non-resumable session on the same ticket ID. */
+  previousSessionIds?: string[]
+  /** Idempotency request IDs (internal only; never exposed on public snapshots). */
+  backlogRequestId?: string
+  lastRetryOperationId?: string
+  lastResumeDecisionOpId?: string
+  lastArchiveOperationId?: string
 }
 export interface SuperRoom {
   adhdEnabled?: boolean
@@ -69,6 +76,8 @@ export interface SuperRoom {
   /** Canonical persisted message-to-ticket association map shared by coloring and ticket focus filtering. */
   messageLinks?: SuperMessageTicketLinks
   pendingQuestion?: { ticketId: string; options: string[]; optionDisposition?: "continue" }
+  /** Explicit resume confirmation prompt scoped to one or more paused/stopped tickets. */
+  pendingResumeConfirmation?: { ticketIds: string[]; messageId: string; options?: string[]; awaitingDecision?: boolean }
   /** Persisted per-workspace `automation` shared skill settings. */
   automationConfig?: AutomationWorkspaceConfig
   /** Persisted pending first-time onboarding prompt awaiting user choice. */
@@ -108,8 +117,22 @@ export interface DispatchIntent {
   adoptHistory?: boolean
   /** null restores an existing ticket with no status; a new ticket has no prior state. */
   priorTicketStatus?: SuperTicketStatus | null
+  priorStage?: SuperTicketStage
+  priorExecutionState?: SuperTicketExecutionState
+  priorPauseState?: SuperTicketPauseState
   priorAcceptance?: string
   priorAcceptanceMessageId?: string
+  /** Execution round metadata for stale-event fencing and rework tracking. */
+  round?: number
+  roundId?: string
+  /** Unique dispatch request identifier for idempotency & duplicate prevention. */
+  dispatchRequestId?: string
+  /** True when resuming a paused card (card only leaves paused zone once scheduling/delivery succeeds). */
+  resumingFromPaused?: boolean
+  /** True when replacing a non-resumable session on the same ticket ID so precheck keeps sessionId empty. */
+  replaceSession?: boolean
+  /** True when explicitly reworking a Completed card on a new round. */
+  rework?: boolean
   createId: string
   submitId: string
   phase: "planned" | "working" | "sent" | "failed" | "uncertain" | "withdrawn"
@@ -222,6 +245,23 @@ export function superTaskText(message: StoredSuperMessage): string {
   return adhdCommand(message.text)?.task ?? message.text
 }
 
+/** Return the ticket's latest non-withdrawn dispatch intent only if it belongs to the current round and is failed/uncertain. */
+export function latestRetryableDispatchIntent(
+  ticket: Pick<StoredSuperTicket, "id" | "roundId">,
+  intents: readonly DispatchIntent[],
+  roomId?: SuperWorkspaceId,
+): DispatchIntent | undefined {
+  const latest = intents.findLast(intent =>
+    (roomId === undefined || intent.roomId === roomId)
+    && intent.ticketId === ticket.id
+    && intent.operation !== "stop"
+    && intent.phase !== "withdrawn")
+  if (!latest) return undefined
+  if (latest.phase !== "failed" && latest.phase !== "uncertain") return undefined
+  if (ticket.roundId && latest.roundId !== ticket.roundId) return undefined
+  return latest
+}
+
 export function publicRoom(room: SuperRoom, coordinator: SuperCoordinator | undefined, provider: string, intents: DispatchIntent[],
   phaseFor?: (message: SuperMessage) => SuperMessage["coordinatorPhase"], stopUnconfirmedMs = STOP_UNCONFIRMED_MS): SuperSnapshot {
   const recoverable = dispatchRecovery(room, intents)
@@ -263,14 +303,87 @@ export function publicRoom(room: SuperRoom, coordinator: SuperCoordinator | unde
         message.retryable = recoverable.has(message.id)
       } else if (message.role === "user" && message.state === "failed" && message.reason === missingCoordinatorProvider) {
         message.failureCode = "coordinator_unconfigured"
+      } else if (message.role === "user" && message.state === "failed" && (message.failureCode === "policy_rejected" || message.failureCode === "stopped_resume_required")) {
+        message.retryable = false
       } else if (message.role === "user" && message.state === "failed" && recoverable.has(message.id)) {
         message.retryable = true
       }
       return message
     }),
-    tickets: room.tickets.map(({ executionWorkspaceId, acceptanceMessageId, lastEventSeq, lastDeliveredSeq, output, turnOutput, accentCounted, ...ticket }) => {
+    tickets: room.tickets.map(({ executionWorkspaceId, acceptanceMessageId, lastEventSeq, lastDeliveredSeq, output, turnOutput, accentCounted, backlogRequestId, lastRetryOperationId, lastResumeDecisionOpId, lastArchiveOperationId, ...ticket }) => {
       const slot = isValidAccentSlot(ticket.accentSlot) ? ticket.accentSlot : resolvedLegacySlots?.get(ticket.id)
-      return { ...ticket, ...(slot !== undefined ? { accentSlot: slot } : {}), summary: withoutWorkerLink(ticket.summary) }
+      const ticketIntents = intents.filter(intent => intent.roomId === room.workspaceId && intent.ticketId === ticket.id)
+      const latestRetryable = latestRetryableDispatchIntent(ticket, ticketIntents)
+      const hasRetryableDispatch = Boolean(latestRetryable)
+      let projected: SuperTicket = {
+        ...ticket,
+        ...(slot !== undefined ? { accentSlot: slot } : {}),
+        ...(hasRetryableDispatch ? { canRetryDispatch: true } : {}),
+        summary: withoutWorkerLink(ticket.summary),
+      }
+      if (!projected.stage || !projected.executionState) {
+        const activeStop = ticketIntents.findLast(intent => intent.stop)
+        if (projected.status === "stopped" && !projected.pauseState && !projected.legacyOrigin && !projected.archiveState) {
+          if (activeStop?.stop) {
+            const stopVisible = visibleStopState(activeStop.stop, stopUnconfirmedMs)
+            if (stopVisible === "stopping") {
+              projected = {
+                ...projected,
+                stage: "in_progress",
+                executionState: "pausing",
+                pauseState: { state: "pausing", requestedAt: new Date(activeStop.stop.requestedAt).toISOString(), actor: "user" },
+              }
+            } else if (stopVisible === "unconfirmed") {
+              projected = {
+                ...projected,
+                stage: "in_progress",
+                executionState: "pause_unconfirmed",
+                pauseState: { state: "unconfirmed", requestedAt: new Date(activeStop.stop.requestedAt).toISOString(), actor: "user", unconfirmedReason: "Stop confirmation has not arrived yet." },
+              }
+            } else if (stopVisible === "stopped" && (projected.sessionId || projected.deliveries?.length || projected.summary.trim())) {
+              projected = { ...projected, stage: "in_progress", executionState: "paused", legacyOrigin: "confirmed_user_stop" }
+            }
+          }
+          if (!projected.stage || !projected.executionState) {
+            const origin: SuperTicketLegacyOrigin = !projected.sessionId && !projected.deliveries?.length && !projected.summary.trim()
+              ? "pre_dispatch_stopped"
+              : "legacy_stopped_unclassified"
+            const resolved = resolveTicketBoardState({ ...projected, legacyOrigin: origin })
+            projected = { ...projected, stage: resolved.stage, executionState: resolved.executionState, legacyOrigin: origin }
+          }
+        } else {
+          const resolved = resolveTicketBoardState(projected)
+          projected = {
+            ...projected,
+            stage: projected.stage ?? resolved.stage,
+            executionState: projected.executionState ?? resolved.executionState,
+            ...(projected.archiveState && !projected.archivedFrom ? { archivedFrom: inferLegacyArchiveSource(projected) } : {}),
+            ...(resolved.legacyOrigin && !projected.legacyOrigin ? { legacyOrigin: resolved.legacyOrigin } : {}),
+          }
+        }
+      } else {
+        if (projected.archiveState && !projected.archivedFrom) {
+          projected = { ...projected, archivedFrom: inferLegacyArchiveSource(projected) }
+        }
+        if (!projected.archiveState && projected.executionState === "pausing") {
+          const requestedMs = projected.pauseState?.requestedAt ? Date.parse(projected.pauseState.requestedAt) : NaN
+          const activeStop = ticketIntents.findLast(intent => intent.stop)
+          const timedOut = (Number.isFinite(requestedMs) && Date.now() - requestedMs >= stopUnconfirmedMs)
+            || Boolean(activeStop?.stop && visibleStopState(activeStop.stop, stopUnconfirmedMs) === "unconfirmed")
+          if (timedOut) {
+            projected = {
+              ...projected,
+              executionState: "pause_unconfirmed",
+              pauseState: {
+                ...(projected.pauseState ?? { requestedAt: new Date().toISOString(), actor: "user" as const }),
+                state: "unconfirmed",
+                unconfirmedReason: projected.pauseState?.unconfirmedReason || "Stop confirmation timed out.",
+              },
+            }
+          }
+        }
+      }
+      return projected
     }),
   }
   for (const intent of intents) {

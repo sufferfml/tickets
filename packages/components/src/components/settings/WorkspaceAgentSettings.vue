@@ -16,7 +16,7 @@ import {
   type FollowUpScope,
 } from "../../services/workspace-agent-follow-up.ts"
 import { createFollowUpMachineResolver } from "../../services/workspace-agent-follow-up-resolver.ts"
-import { projectDirectoryName, useWorkspaceAgentMode } from "../../services/workspace-agent-navigation.ts"
+import { projectDirectoryName, useProgressBoardEnabled, useWorkspaceAgentMode } from "../../services/workspace-agent-navigation.ts"
 import { useFleetStore } from "../../stores/fleet.ts"
 import UiButton from "../common/UiButton.vue"
 import UiSelect from "../common/UiSelect.vue"
@@ -26,6 +26,7 @@ import SettingsRow from "./SettingsRow.vue"
 
 const { t } = useI18n()
 const enabled = useWorkspaceAgentMode()
+const progressBoardEnabled = useProgressBoardEnabled()
 const { customName: savedDisplayName } = useWorkspaceAgentDisplayName(() => t("superAgent.role.assistant"))
 const displayNameDraft = ref(savedDisplayName.value)
 let displayNameComposing = false
@@ -257,6 +258,10 @@ async function organize(group?: SuperHistoryGroup) {
       </SettingsRow>
       <p v-if="!enabled && pendingRevocation" role="status" class="mx-4 mb-3 text-sm text-ui-text-muted">{{ t("superAgent.followUp.pendingRevocation", { machine: machineName }) }}</p>
       <p v-else-if="followUpNotice" role="status" class="mx-4 mb-3 text-sm text-ui-text-muted">{{ followUpNotice }}</p>
+      <SettingsRow v-if="enabled" :label="t('superAgent.mode.progressBoardLabel')" label-id="workspace-agent-progress-board" description-id="workspace-agent-progress-board-description">
+        <template #description>{{ t("superAgent.mode.progressBoardDescription") }}</template>
+        <UiSwitch v-model="progressBoardEnabled" data-progress-board-setting aria-labelledby="workspace-agent-progress-board" aria-describedby="workspace-agent-progress-board-description" name="super-agent-progress-board" />
+      </SettingsRow>
       <SettingsRow v-if="enabled" :label="t('superAgent.mode.displayName')" label-id="workspace-agent-display-name" description-id="workspace-agent-display-name-description">
         <template #description>{{ t("superAgent.mode.displayNameDescription") }}</template>
         <input

@@ -3,7 +3,7 @@ import type { ComposerSkillReference } from "@deskfleet/protocol/composer-refere
 import { selectedSkills } from "./mentions.ts"
 import type { AgentActor } from "@deskfleet/protocol/agent"
 import { superWorkerCommandName, type SuperWorkerCommandTarget } from "@deskfleet/protocol/super-agent"
-import { hasExplicitResumeIntent, stoppedTicketContinuationError, type SuperRouteResult } from "./router.ts"
+import { hasExplicitResumeIntent, PolicyRejectionError, stoppedTicketContinuationError, type SuperRouteResult } from "./router.ts"
 import type { StoredSuperMessage, SuperRoom } from "./state.ts"
 import type { SuperWorkers } from "./worker.ts"
 
@@ -49,10 +49,15 @@ export async function routeWorkerCommand(workers: SuperWorkers, actor: AgentActo
       ...(target.provider === room.provider && room.workerSelection),
     })
   }
-  if (ticket?.status === "stopped" && !hasExplicitResumeIntent(source.text)) {
-    throw new Error(stoppedTicketContinuationError)
+  const isPausingBlocked = ticket?.executionState === "pausing" || ticket?.executionState === "pause_unconfirmed"
+  if (isPausingBlocked) {
+    throw new PolicyRejectionError("This ticket is pausing or waiting for stop confirmation and cannot accept a new command.")
+  }
+  const isStoppedOrPaused = ticket?.status === "stopped" || ticket?.executionState === "paused"
+  if (isStoppedOrPaused && !hasExplicitResumeIntent(source.text)) {
+    throw new PolicyRejectionError(stoppedTicketContinuationError)
   }
   return { reason: "Worker command", actions: [ticket
-    ? { kind: "continue", ticketId: ticket.id, prompt: source.text, delivery: "backlog", ...(ticket.status === "stopped" && { resumeStopped: true }) }
+    ? { kind: "continue", ticketId: ticket.id, prompt: source.text, delivery: "backlog", ...(isStoppedOrPaused && { resumeStopped: true }) }
     : { kind: "create", title: name ? `/${name}` : `$${skills[0]!.name}`, scope: source.text, prompt: source.text, provider: target.provider }] }
 }

@@ -40,6 +40,8 @@ export function buildEvidenceFallbackAck(
     if (req.kind === "ticket") {
       const title = context.tickets?.find(t => t.id === req.ticketId)?.title
       pushLabel(title || (lang === "zh" ? "相关事项记录" : lang === "ja" ? "関連チケット" : "related ticket records"))
+    } else if (req.kind === "backlog") {
+      pushLabel(lang === "zh" ? "当前项目 Backlog 摘要" : lang === "ja" ? "現在のプロジェクトの Backlog 概要" : "current project Backlog summary")
     } else if (req.kind === "read") {
       pushLabel(req.path?.split(/[\\/]/u).at(-1) || req.path)
     } else if (req.kind === "list") {
@@ -85,6 +87,8 @@ export function describeEvidenceActivity(request: SuperEvidenceRequest, userText
       return lang === "zh" ? "检索工作区内容" : lang === "ja" ? "ワークスペース内を検索" : "Searching workspace"
     case "ticket":
       return lang === "zh" ? "核对已有事项记录" : lang === "ja" ? "既存チケットの記録を確認" : "Checking existing ticket details"
+    case "backlog":
+      return lang === "zh" ? "按需查阅本项目 Backlog 摘要" : lang === "ja" ? "このプロジェクトの Backlog 概要を確認" : "Checking project Backlog summary"
     case "history":
       return lang === "zh" ? "查阅相关会话历史" : lang === "ja" ? "関連セッション履歴を確認" : "Reviewing related session history"
     case "schedule":

@@ -56,7 +56,7 @@ export function useWorkspaceConversation(
       : !items.some(item => item.reference.kind === "skill" && item.reference.id === selected.name)))) delete draft.selectedCommand
   }, { flush: "sync" })
   const plainOffer = ref<string>()
-  const draftKey = computed(() => JSON.stringify([draft.text.trim(), draft.replyTo, draft.reEdit?.sourceMessageId, sentMentions.value]))
+  const draftKey = computed(() => JSON.stringify([draft.text.trim(), draft.replyTo, draft.quotedTicketId, draft.reEdit?.sourceMessageId, sentMentions.value]))
   const canSendPlain = computed(() => plainOffer.value === draftKey.value)
   const key = JSON.stringify(workspaceId)
   function attachmentDisplayLabel(item: ComposerAttachment): string | undefined {
@@ -111,6 +111,7 @@ export function useWorkspaceConversation(
   function draftSignature(
     textValue: string,
     replyToValue: string | undefined,
+    quotedTicketIdValue: string | undefined,
     mentionsList: readonly ComposerMention[],
     items: readonly ComposerAttachment[],
     missingLabels: readonly { id: string; name?: string }[],
@@ -118,6 +119,7 @@ export function useWorkspaceConversation(
     return JSON.stringify([
       textValue,
       replyToValue ?? null,
+      quotedTicketIdValue ?? null,
       mentionsList,
       items.map(item => item.kind === "stored_workspace"
         ? ["stored", item.sourceMessageId, item.index, item.attachmentType, item.name]
@@ -130,13 +132,14 @@ export function useWorkspaceConversation(
     || attachments.value.length > 0
     || missingAttachments.value.length > 0
     || Boolean(draft.replyTo)
+    || Boolean(draft.quotedTicketId)
     || mentions.value.length > 0,
   )
   const reEdit = computed(() => draft.reEdit)
   const hasStashedDraft = computed(() => Boolean(draft.stashedDraft || drafts.stashedFiles[key]?.length))
   const isReEditModified = computed(() => {
     if (!draft.reEdit) return false
-    return draftSignature(draft.text, draft.replyTo, mentions.value, attachments.value, missingAttachments.value) !== draft.reEdit.initialSignature
+    return draftSignature(draft.text, draft.replyTo, draft.quotedTicketId, mentions.value, attachments.value, missingAttachments.value) !== draft.reEdit.initialSignature
   })
   function stashCurrentDraft(): void {
     const currentFiles = [...(drafts.files[key] ?? [])]
@@ -145,6 +148,7 @@ export function useWorkspaceConversation(
     draft.stashedDraft = {
       text: draft.text,
       ...(draft.replyTo ? { replyTo: draft.replyTo } : {}),
+      ...(draft.quotedTicketId ? { quotedTicketId: draft.quotedTicketId } : {}),
       ...(draft.selectedCommand ? { selectedCommand: { ...draft.selectedCommand, target: { ...draft.selectedCommand.target } } } : {}),
       ...(draft.mentions?.length ? { mentions: draft.mentions.map(item => ({ ...item, reference: { ...item.reference } })) } : {}),
       ...(draft.pending ? { pending: structuredClone(draft.pending) } : {}),
@@ -157,6 +161,7 @@ export function useWorkspaceConversation(
   function clearDraftContent(): void {
     draft.text = ""
     delete draft.replyTo
+    delete draft.quotedTicketId
     delete draft.mentions
     delete draft.selectedCommand
     delete draft.pending
@@ -173,6 +178,8 @@ export function useWorkspaceConversation(
     draft.text = stashed?.text ?? ""
     if (stashed?.replyTo) draft.replyTo = stashed.replyTo
     else delete draft.replyTo
+    if (stashed?.quotedTicketId) draft.quotedTicketId = stashed.quotedTicketId
+    else delete draft.quotedTicketId
     if (stashed?.mentions?.length) draft.mentions = stashed.mentions.map(item => ({ ...item, reference: { ...item.reference } }))
     else delete draft.mentions
     if (stashed?.selectedCommand) draft.selectedCommand = { ...stashed.selectedCommand, target: { ...stashed.selectedCommand.target } }
@@ -206,6 +213,8 @@ export function useWorkspaceConversation(
     draft.text = source.text
     if (source.replyTo) draft.replyTo = source.replyTo
     else delete draft.replyTo
+    if (source.quotedTicketId) draft.quotedTicketId = source.quotedTicketId
+    else delete draft.quotedTicketId
     if (restoredMentions.length) draft.mentions = restoredMentions
     else delete draft.mentions
     delete draft.selectedCommand
@@ -222,7 +231,7 @@ export function useWorkspaceConversation(
     actionError.value = ""
     draft.reEdit = {
       sourceMessageId: source.id,
-      initialSignature: draftSignature(draft.text, draft.replyTo, restoredMentions, restoredAttachments, []),
+      initialSignature: draftSignature(draft.text, draft.replyTo, draft.quotedTicketId, restoredMentions, restoredAttachments, []),
       ...(hasStashedDraft.value ? { hasStashedDraft: true } : {}),
     }
   }
@@ -505,7 +514,7 @@ export function useWorkspaceConversation(
       const current = draft.attachmentLabels ?? []
       const sameAttachments = current.length === submitted.length && current.every((item, index) => item.id === submitted[index])
       const sameReEdit = draft.reEdit?.sourceMessageId === pending.reEditOf
-      if (draft.text.trim() === pending.text && draft.replyTo === pending.replyTo && sameReEdit && sameAttachments && JSON.stringify(sentMentions.value) === JSON.stringify(pending.mentions ?? [])) {
+      if (draft.text.trim() === pending.text && draft.replyTo === pending.replyTo && draft.quotedTicketId === pending.quotedTicketId && sameReEdit && sameAttachments && JSON.stringify(sentMentions.value) === JSON.stringify(pending.mentions ?? [])) {
         if (pending.reEditOf) {
           delete draft.reEdit
           if (!restoreStashedDraft()) clearDraftContent()
@@ -515,6 +524,7 @@ export function useWorkspaceConversation(
           delete draft.mentions
           delete draft.selectedCommand
           delete draft.replyTo
+          delete draft.quotedTicketId
           if (submitted.length) {
             const remaining = attachments.value.filter(item => !submitted.includes(item.id))
             drafts.files[key] = remaining
@@ -618,6 +628,7 @@ export function useWorkspaceConversation(
   async function send(asPlain = false) {
     const text = draft.text.trim()
     const replyTo = draft.replyTo
+    const quotedTicketId = draft.quotedTicketId
     const reEditOf = draft.reEdit?.sourceMessageId
     const items = attachments.value
     const reused = workspaceReusedAttachments(items)
@@ -628,7 +639,7 @@ export function useWorkspaceConversation(
     if (asPlain && !canSendPlain.value) return
     const ids = items.map(item => item.id)
     const pending = draft.pending
-    const matches = pending?.text === text && pending.replyTo === replyTo && pending.reEditOf === reEditOf
+    const matches = pending?.text === text && pending.replyTo === replyTo && pending.quotedTicketId === quotedTicketId && pending.reEditOf === reEditOf
       && JSON.stringify(pending.reusedAttachments ?? []) === JSON.stringify(reused)
       && JSON.stringify(pending.mentions ?? []) === JSON.stringify(references)
       && (pending.attachmentIds?.length ?? 0) === ids.length && ids.every((id, i) => id === pending.attachmentIds?.[i])
@@ -670,6 +681,7 @@ export function useWorkspaceConversation(
         messageId: matches ? pending.messageId : crypto.randomUUID(),
         text,
         ...(replyTo && { replyTo }),
+        ...(quotedTicketId && { quotedTicketId }),
         ...(reEditOf && { reEditOf }),
         ...(reused.length && { reusedAttachments: reused }),
         ...(command && { command }),
@@ -723,11 +735,31 @@ export function useWorkspaceConversation(
     stop, localStops, feedbackMap, feedbackConnected, loadProcess,
     hasExistingDraft, reEdit, hasStashedDraft, isReEditModified, beginReEdit, hydrateReEditImagePreview, cancelReEdit,
     manuallyFoldedIds, foldStoppedTurn, unfoldStoppedTurn,
-    archiveTicket: async (ticketId: string, sessionId: string | null, archived: boolean, operationId: string) => {
+    archiveTicket: async (ticketId: string, sessionId: string | null, archived: boolean, operationId: string, expectedVersion?: number) => {
       const archive = api.archiveTicket
       if (!archive || !snapshot.value?.supportsTicketArchive) throw new Error(t("superAgent.archiveUnavailable"))
-      await change(() => archive({ workspaceId, ticketId, sessionId, archived, operationId }), "dialog")
+      await change(() => archive({ workspaceId, ticketId, sessionId, archived, operationId, ...(expectedVersion !== undefined ? { expectedVersion } : {}) }), "dialog")
     },
+    createBacklogTicket: (params: { title: string; scope?: string; acceptance?: string; requestId?: string }) =>
+      api.createBacklogTicket
+        ? change(() => api.createBacklogTicket!({ workspaceId, requestId: params.requestId ?? crypto.randomUUID(), title: params.title, ...(params.scope ? { scope: params.scope } : {}), ...(params.acceptance ? { acceptance: params.acceptance } : {}) }))
+        : Promise.resolve(false),
+    updateBacklogTicket: (params: { ticketId: string; title?: string; scope?: string; acceptance?: string; expectedVersion?: number }) =>
+      api.updateBacklogTicket
+        ? change(() => api.updateBacklogTicket!({ workspaceId, ...params }))
+        : Promise.resolve(false),
+    pauseTicket: (ticketId: string, expectedVersion?: number, reason?: string) =>
+      api.pauseTicket
+        ? change(() => api.pauseTicket!({ workspaceId, ticketId, operationId: crypto.randomUUID(), ...(expectedVersion !== undefined ? { expectedVersion } : {}), ...(reason ? { reason } : {}) }))
+        : Promise.resolve(false),
+    resumeTicket: (ticketId: string, options?: { prompt?: string; acceptanceUpdate?: string; expectedVersion?: number }) =>
+      api.resumeTicket
+        ? change(() => api.resumeTicket!({ workspaceId, ticketId, operationId: crypto.randomUUID(), ...(options?.prompt ? { prompt: options.prompt } : {}), ...(options?.acceptanceUpdate ? { acceptanceUpdate: options.acceptanceUpdate } : {}), ...(options?.expectedVersion !== undefined ? { expectedVersion: options.expectedVersion } : {}) }))
+        : Promise.resolve(false),
+    retryTicketDispatch: (ticketId: string, expectedVersion?: number) =>
+      api.retryTicketDispatch
+        ? change(() => api.retryTicketDispatch!({ workspaceId, ticketId, operationId: crypto.randomUUID(), ...(expectedVersion !== undefined ? { expectedVersion } : {}) }))
+        : Promise.resolve(false),
     archiveFollowUpRun: async (runRecordId: string, archived: boolean) => {
       const archive = api.archiveFollowUpRun
       if (!archive || !snapshot.value?.supportsFollowUpRunArchive) throw new Error(t("superAgent.archiveUnavailable"))
@@ -736,7 +768,7 @@ export function useWorkspaceConversation(
     snapshot, draft, attachments, mentions, missingAttachments, discardMissing, error, sending, saving, send, refresh, commandMenu: commands.menu, canSendPlain, canRefresh: computed(() => !!readingError.value && !actionError.value),
     retry: (message: SuperMessage) => canRoute(message.text, !!message.attachments?.length, !message.command && !missingWorker(message)) && change(() => {
       lastSentId = message.id
-      return api.send({ workspaceId, messageId: message.id, text: message.text, replyTo: message.replyTo, ...(message.command && { command: message.command }), ...(message.mentions?.length && { mentions: message.mentions }), retry: true })
+      return api.send({ workspaceId, messageId: message.id, text: message.text, replyTo: message.replyTo, ...(message.quotedTicketId && { quotedTicketId: message.quotedTicketId }), ...(message.command && { command: message.command }), ...(message.mentions?.length && { mentions: message.mentions }), retry: true })
     }),
     correct: (messageId: string, ticketId: string) => change(() => api.correct({ workspaceId, messageId, ticketId })),
     linkMessage: (messageId: string, ticketIds: string[]) => api.linkMessage ? change(() => api.linkMessage!({ workspaceId, messageId, ticketIds })) : Promise.resolve(false),

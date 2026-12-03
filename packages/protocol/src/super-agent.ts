@@ -118,6 +118,49 @@ export {
 } from "./super-agent-accent.ts"
 
 import type {
+  SuperCreateBacklogTicketParams,
+  SuperPauseTicketParams,
+  SuperResumeTicketParams,
+  SuperRetryTicketDispatchParams,
+  SuperTicketArchiveSource,
+  SuperTicketDeliveryRecord,
+  SuperTicketExecutionState,
+  SuperTicketLegacyOrigin,
+  SuperTicketPauseState,
+  SuperTicketStage,
+  SuperUpdateBacklogTicketParams,
+} from "./super-agent-board.ts"
+
+export type {
+  BoardTicketLike,
+  ResolvedTicketBoardState,
+  SuperBoardColumn,
+  SuperCreateBacklogTicketParams,
+  SuperPauseTicketParams,
+  SuperResumeTicketParams,
+  SuperRetryTicketDispatchParams,
+  SuperTicketArchiveSource,
+  SuperTicketDeliveryRecord,
+  SuperTicketExecutionState,
+  SuperTicketLegacyOrigin,
+  SuperTicketPauseState,
+  SuperTicketStage,
+  SuperUpdateBacklogTicketParams,
+} from "./super-agent-board.ts"
+
+export {
+  canArchiveTicketFromState,
+  canRestoreTicketFromState,
+  inferLegacyArchiveSource,
+  parseSuperCreateBacklogTicket,
+  parseSuperPauseTicket,
+  parseSuperResumeTicket,
+  parseSuperRetryTicketDispatch,
+  parseSuperUpdateBacklogTicket,
+  resolveTicketBoardState,
+} from "./super-agent-board.ts"
+
+import type {
   SuperCreateTicketParams,
   SuperLinkMessageParams,
   SuperMessageTicketLinks,
@@ -237,6 +280,8 @@ export interface SuperMessage {
   /** This input was delivered into an existing turn along with another input. */
   sharedTurn?: boolean
   replyTo?: string
+  /** Explicit ticket reference quoted from the Progress board or ticket list (context only, never auto-dispatches). */
+  quotedTicketId?: string
   /** Explicit user message ID of the confirmed-stopped turn revised by this message. */
   reEditOf?: string
   /** The execution target chosen when submitting a provider slash command. */
@@ -256,7 +301,7 @@ export interface SuperMessage {
   reason?: string
   historySources?: SuperHistorySource[]
   kind?: "dispatch" | "delivery"
-  failureCode?: "worker_unconfigured" | "coordinator_unconfigured"
+  failureCode?: "worker_unconfigured" | "coordinator_unconfigured" | "policy_rejected" | "stopped_resume_required"
   retryable?: boolean
   /** Provenance when this message originates from a schedule command, schedule run, or followed ordinary Worker. */
   provenance?: FollowUpProvenance
@@ -280,10 +325,38 @@ export interface SuperTicket {
   readOnly?: boolean
   /** Only active work, interruptions and failures have a status. Results remain in the conversation. */
   status?: SuperTicketStatus
+  /** Explicit Progress board workflow stage (all new tickets start in "backlog"). */
+  stage?: SuperTicketStage
+  /** Explicit execution state within `in_progress`, separate from stage and Worker liveness. */
+  executionState?: SuperTicketExecutionState
+  /** Prior location before archiving so restore returns to Backlog, Completed, or Paused zone without dispatching. */
+  archivedFrom?: SuperTicketArchiveSource
+  /** Monotonic execution round number on this ticket (increments on initial claim and rework). */
+  round?: number
+  /** Current execution round identifier to fence stale completion events from older rounds. */
+  roundId?: string
+  /** Persisted delivery summaries, evidence, and human checks across rounds (preserved across rework). */
+  deliveries?: SuperTicketDeliveryRecord[]
+  /** Originating OA message ID for creation or latest claim. */
+  sourceMessageId?: string
+  /** Unique dispatch request ID / idempotency token for the current or latest round. */
+  dispatchRequestId?: string
+  /** Monotonic state version for optimistic concurrency control across updates. */
+  stateVersion?: number
+  /** Pause lifecycle metadata when pausing, paused, or unconfirmed. */
+  pauseState?: SuperTicketPauseState
+  /** Last confirmed dispatch failure reason written back to the original card for safe retry. */
+  dispatchError?: string
+  /** True only when an actual failed or unconfirmed dispatch intent exists and can be retried via retryTicketDispatch. */
+  canRetryDispatch?: boolean
+  /** Non-destructive classification hint when projecting pre-board legacy records. */
+  legacyOrigin?: SuperTicketLegacyOrigin
   /** Permanent 0..47 accent slot assigned once on ticket creation; absent on legacy records. */
   accentSlot?: number
   provider: string
   sessionId?: string
+  /** Prior execution sessions superseded on the same ticket ID when a provider/session could not resume in place. */
+  previousSessionIds?: string[]
   referenceTicketId?: string
   /** Bound tickets reflect the native Session lifecycle. Unbound tickets keep only their own archive flag. */
   archiveState?: "archiving" | "archived"
@@ -320,6 +393,10 @@ export interface SuperWorkspace { id: string; name: string; roots: string[] }
 
 export interface SuperSnapshot {
   supportsTicketArchive?: boolean
+  /** Host enables the four-column Progress board (controlled by grayscale feature flag). */
+  supportsProgressBoard?: boolean
+  /** Host supports board ticket lifecycle operations (backlog create/update, pause, resume, dispatch retry). */
+  supportsTicketBoardActions?: boolean
   /** Host supports archiving and restoring individual follow-up run records in the ticket panel. */
   supportsFollowUpRunArchive?: boolean
   supportsTicketLinks?: boolean
@@ -393,7 +470,11 @@ export function superWorkerCommandTarget(room: Pick<SuperSnapshot, "messages" | 
     ? (quote?.ticketId ?? linkedSingle ?? quotedFeedback?.ticketId ?? (sourceId && room.messages.find(message => message.id === sourceId)?.ticketId))
     : room.focusTicketId
   const ticket = ticketId ? room.tickets.find(item => item.id === ticketId) : undefined
-  if (ticket?.archiveState || !replyTo && ticket?.status === "stopped") return { provider: room.provider }
+  const isStoppedOrPausing = ticket?.status === "stopped"
+    || ticket?.executionState === "paused"
+    || ticket?.executionState === "pausing"
+    || ticket?.executionState === "pause_unconfirmed"
+  if (ticket?.archiveState || (!replyTo && isStoppedOrPausing)) return { provider: room.provider }
   return ticket ? { provider: ticket.provider || room.provider, ticketId: ticket.id, ...(ticket.sessionId && { sessionId: ticket.sessionId }) } : { provider: room.provider }
 }
 
@@ -410,6 +491,8 @@ export interface SuperSend {
   messageId: string
   text: string
   replyTo?: string
+  /** Explicit ticket ID quoted into the composer (context only, never auto-dispatches or changes focus). */
+  quotedTicketId?: string
   /** Explicit user message ID of the confirmed-stopped turn that this message revises. */
   reEditOf?: string
   retry?: boolean
@@ -441,7 +524,12 @@ export interface SuperSettings {
   provider?: string
 }
 export interface SuperMethods {
-  "_deskfleet/super-agent/archiveTicket": { params: { workspaceId: SuperWorkspaceId; ticketId: string; sessionId: string | null; archived: boolean; operationId: string }; result: SuperSnapshot }
+  "_deskfleet/super-agent/archiveTicket": { params: { workspaceId: SuperWorkspaceId; ticketId: string; sessionId: string | null; archived: boolean; operationId: string; expectedVersion?: number }; result: SuperSnapshot }
+  "_deskfleet/super-agent/createBacklogTicket": { params: SuperCreateBacklogTicketParams; result: SuperSnapshot }
+  "_deskfleet/super-agent/updateBacklogTicket": { params: SuperUpdateBacklogTicketParams; result: SuperSnapshot }
+  "_deskfleet/super-agent/pauseTicket": { params: SuperPauseTicketParams; result: SuperSnapshot }
+  "_deskfleet/super-agent/resumeTicket": { params: SuperResumeTicketParams; result: SuperSnapshot }
+  "_deskfleet/super-agent/retryTicketDispatch": { params: SuperRetryTicketDispatchParams; result: SuperSnapshot }
   "_deskfleet/super-agent/archiveFollowUpRun": { params: FollowUpRunArchiveRequest; result: SuperSnapshot }
   "_deskfleet/super-agent/snapshot": { params: { workspaceId: SuperWorkspaceId; attachment?: SuperAttachmentRequest }; result: SuperSnapshot }
   "_deskfleet/super-agent/send": { params: SuperSend; result: SuperSnapshot }

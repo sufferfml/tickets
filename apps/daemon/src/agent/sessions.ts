@@ -33,7 +33,7 @@ import {
   type SessionDefaultsStore,
 } from "./session-defaults.ts"
 import { markSessionRead, markSessionUnread, rememberSessionViewer, renameSession } from "./session-metadata.ts"
-import { SessionTransitions } from "./session-transitions.ts"
+import { SessionTransitions, type SessionTransitionGuards } from "./session-transitions.ts"
 import { AgentJournal, errorMessage, requireActiveSession, timestamp, type AgentPersistence } from "./store.ts"
 
 export interface AgentSessionDefaultsHost {
@@ -86,6 +86,7 @@ export class AgentSessions {
   readonly #unsubscribeProviders?: () => void
   readonly #closing = new AbortController()
   readonly #isClosed = () => this.#closed
+  #transitionGuards?: SessionTransitionGuards
   #closed = false
 
   constructor(catalog: DaemonCatalog, native: AgentPersistence, provider: AgentProvider = codexProvider, providers?: AgentProviders, mcp?: AgentMcp, terminals?: TerminalSessions, quotas: AgentQuotaAuthority = unavailableAgentQuotas, sessionDefaults?: AgentSessionDefaultsHost) {
@@ -130,6 +131,7 @@ export class AgentSessions {
           )
         : undefined,
       closed: this.#isClosed,
+      guards: () => this.#transitionGuards,
       runtime: (sessionId: string) => this.#runtime(sessionId),
       existingRuntime: (sessionId: string) => this.#runtimes.get(sessionId),
       forget: (sessionId: string) => { this.#runtimes.delete(sessionId) },
@@ -216,6 +218,9 @@ export class AgentSessions {
 
   /** Listeners close resources bound to a Worktree before its Session is archived. */
   onSessionArchive(listener: (worktreeId: string) => Promise<void>): () => void { return this.#transitions.onArchive(listener) }
+
+  /** Optional policy guard invoked before native archive/restore transitions (e.g. SA Progress Board rules). */
+  setTransitionGuards(guards?: SessionTransitionGuards): void { this.#transitionGuards = guards }
 
   cleanupWorktree(sessionId: string, sequence: string, settings: WorktreePreferences["cleanup"], git?: string): Promise<void> {
     return this.#transitions.cleanupWorktree(sessionId, sequence, settings, git)

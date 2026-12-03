@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { turnSteering, type AgentActor, type AgentInput, type AgentSnapshot } from "@deskfleet/protocol/agent"
 import type { SuperStop, SuperStopState } from "@deskfleet/protocol/super-agent"
+import { bumpTicketVersion } from "./board.ts"
 import { visibleStopState, type DispatchIntent, type SuperRoom, type SuperUserState } from "./state.ts"
 import { activeTurn, type SuperWorkers } from "./worker.ts"
 
@@ -12,14 +13,54 @@ export function withdrawDispatch(state: SuperUserState, room: SuperRoom, intent:
     ticket.latestAcceptance = intent.priorAcceptance
     ticket.acceptanceMessageId = intent.priorAcceptanceMessageId
   }
-  if (!ticket || ticket.status !== "queued" || state.intents.some(other => other.ticketId === ticket.id && !other.stop && ["planned", "working"].includes(other.phase))) return
+  if (!ticket || state.intents.some(other => other.id !== intent.id && other.ticketId === ticket.id && !other.stop && ["planned", "working"].includes(other.phase))) return
+  if (intent.resumingFromPaused && ticket.executionState === "paused") return
+  if (ticket.status !== "queued" && ticket.executionState !== "pending_dispatch" && ticket.executionState !== "pausing") return
   if (snapshot) {
     if (BigInt(ticket.lastEventSeq ?? "0") > BigInt(snapshot.session.lastEventSeq)) return
-    if ([...snapshot.permissions, ...snapshot.elicitations].some(item => item.state === "pending")) { ticket.status = "attention"; return }
-    if (snapshot.turns.some(activeTurn)) { ticket.status = "working"; return }
+    if ([...snapshot.permissions, ...snapshot.elicitations].some(item => item.state === "pending")) {
+      ticket.status = "attention"
+      ticket.stage = "in_progress"
+      ticket.executionState = "waiting_input"
+      return
+    }
+    if (snapshot.turns.some(activeTurn)) {
+      ticket.status = "working"
+      ticket.stage = "in_progress"
+      ticket.executionState = ticket.executionState === "pausing" ? "pausing" : "running"
+      return
+    }
     if (snapshot.inputs.some(item => item.state === "pending" || item.state === "dispatching")) return
   }
-  ticket.status = intent.priorTicketStatus === undefined ? "stopped" : intent.priorTicketStatus ?? undefined
+  if (ticket.executionState === "pausing") {
+    ticket.status = "stopped"
+    ticket.stage = "in_progress"
+    ticket.executionState = "paused"
+    if (ticket.pauseState) {
+      ticket.pauseState = { ...ticket.pauseState, state: "paused", confirmedAt: new Date().toISOString() }
+    }
+  } else if (intent.resumingFromPaused) {
+    ticket.stage = intent.priorStage ?? "in_progress"
+    ticket.executionState = intent.priorExecutionState ?? "paused"
+    if (intent.priorPauseState) {
+      ticket.pauseState = intent.priorPauseState
+    } else if (!ticket.pauseState) {
+      ticket.pauseState = { state: "paused", requestedAt: new Date().toISOString(), confirmedAt: new Date().toISOString(), actor: "user" }
+    }
+    ticket.status = "stopped"
+  } else {
+    ticket.status = intent.priorTicketStatus === undefined ? "stopped" : intent.priorTicketStatus ?? undefined
+    if (intent.priorStage) {
+      ticket.stage = intent.priorStage
+      ticket.executionState = intent.priorExecutionState ?? (intent.priorStage === "in_progress" ? "paused" : "idle")
+      if (intent.priorPauseState) ticket.pauseState = intent.priorPauseState
+    } else if (ticket.status === "stopped" && !ticket.sessionId && !ticket.deliveries?.length) {
+      ticket.stage = "backlog"
+      ticket.executionState = "idle"
+      ticket.legacyOrigin = "pre_dispatch_stopped"
+    }
+  }
+  bumpTicketVersion(ticket)
   if (ticket.status === "stopped" && room.pendingQuestion?.ticketId === ticket.id) room.pendingQuestion = undefined
 }
 

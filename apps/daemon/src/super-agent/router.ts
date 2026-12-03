@@ -1,10 +1,20 @@
 import type { AgentSessionRecord } from "@deskfleet/protocol/agent"
-import { superTaskText, type StoredSuperMessage, type SuperRoom } from "./state.ts"
+import { superTaskText, type DispatchIntent, type StoredSuperMessage, type SuperRoom } from "./state.ts"
+import { classifyTicketWithIntents } from "./board.ts"
 import { resolveRoomMessageLinks } from "./message-links.ts"
 import { adhdReplyInstructions } from "../agent/adhd-skill.ts"
-import type { SuperWorkspace } from "@deskfleet/protocol/super-agent"
+import type {
+  SuperCoordinatorPhase,
+  SuperCoordinatorUsage,
+  SuperModelSelection,
+  SuperTicketExecutionState,
+  SuperTicketPauseState,
+  SuperTicketStage,
+  SuperTicketStatus,
+  SuperWorkspace,
+} from "@deskfleet/protocol/super-agent"
+import { resolveTicketBoardState } from "@deskfleet/protocol/super-agent"
 import { basename, dirname } from "node:path"
-import type { SuperCoordinatorPhase, SuperCoordinatorUsage, SuperModelSelection, SuperTicketStatus } from "@deskfleet/protocol/super-agent"
 import type { SuperImage, SuperAttachmentContext } from "./attachments.ts"
 import type { SuperEvidenceRequest } from "./evidence.ts"
 import { scheduleTrigger, type ScheduleTrigger } from "@deskfleet/protocol/schedule"
@@ -37,8 +47,38 @@ export {
   type SuperEvidenceEntry,
 } from "./evidence-handoff.ts"
 
+export class StoppedResumeBlockedError extends Error {
+  readonly ticketIds: string[]
+  constructor(ticketIds: string[], message = "Cannot reopen a stopped ticket unless the user explicitly asks to resume or rerun it. Answer, clarify, or create a new ticket instead.") {
+    super(message)
+    this.name = "StoppedResumeBlockedError"
+    this.ticketIds = ticketIds
+  }
+}
+
+export class PolicyRejectionError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "PolicyRejectionError"
+  }
+}
+
 export interface SuperRouteTicket {
-  id: string; title: string; scope: string; readOnly?: boolean; status?: SuperTicketStatus; latestAcceptance?: string; summary?: string; sessionId?: string; terms?: string[]
+  id: string
+  title: string
+  scope: string
+  readOnly?: boolean
+  status?: SuperTicketStatus
+  stage?: SuperTicketStage
+  executionState?: SuperTicketExecutionState
+  round?: number
+  deliveriesCount?: number
+  pauseState?: SuperTicketPauseState
+  dispatchError?: string
+  latestAcceptance?: string
+  summary?: string
+  sessionId?: string
+  terms?: string[]
 }
 export interface SuperRouteSchedule {
   id: string
@@ -58,6 +98,7 @@ export interface SuperRouteSchedule {
 }
 export interface SuperRouteContext {
   workspaceId: string | null
+  progressBoardEnabled?: boolean
   adhdEnabled?: boolean
   coordinator?: string
   coordinatorSelection?: SuperModelSelection
@@ -68,6 +109,8 @@ export interface SuperRouteContext {
   focusTicketId?: string
   recentTicketIds?: string[]
   pendingQuestion?: { ticketId: string; options: string[]; optionDisposition?: "continue" }
+  pendingResumeConfirmation?: { ticketIds: string[]; messageId: string; options?: string[]; awaitingDecision?: boolean }
+  boardHints?: { backlogCount: number; inProgressCount: number; pausedCount: number; completedCount: number }
   recent: { id?: string; role: "user" | "assistant" | "worker"; text: string; ticketId?: string; ticketIds?: string[]; sourceMessageId?: string; replyTo?: string }[]
   tickets: SuperRouteTicket[]
   workspaces: { id: string; name: string; rootCount?: number; folderHint?: string }[]
@@ -77,9 +120,12 @@ export interface SuperRouteContext {
   followUp?: { authorized: boolean; adoptAllSchedules: boolean; pendingAuthScheduleCount: number }
 }
 export type SuperRouteAction =
-  | { kind: "answer" | "clarify"; text: string; ticketId?: string; options?: string[]; optionDisposition?: "continue" }
+  | { kind: "answer" | "clarify"; text: string; ticketId?: string; options?: string[]; optionDisposition?: "continue"; resumeTicketIds?: string[] }
+  | { kind: "record_backlog"; title: string; scope: string; acceptance?: string }
+  | { kind: "claim"; ticketId: string; prompt: string; acceptanceUpdate?: string }
+  | { kind: "deliver"; ticketId: string; summary: string; evidence: string[]; humanChecks: string[] }
   | { kind: "create"; title: string; scope: string; prompt: string; ticketId?: string; sessionId?: string; provider?: string; context?: "directory"; readOnly?: boolean; quoteRole?: "source" | "background"; sourceDiscussionMessageIds?: string[] }
-  | { kind: "continue"; ticketId: string; prompt: string; acceptanceUpdate?: string; delivery?: "backlog" | "steer"; resumeStopped?: boolean }
+  | { kind: "continue"; ticketId: string; prompt: string; acceptanceUpdate?: string; delivery?: "backlog" | "steer"; resumeStopped?: boolean; rework?: boolean }
   | { kind: "stop"; ticketId: string; prompt: string }
   | { kind: "handoff"; workspaceId: string; prompt: string; context: string }
   | SuperScheduleAction
@@ -128,6 +174,10 @@ function known(value: unknown, choices: readonly { id: string }[], field: string
 function requestFor(value: unknown, ctx: SuperRouteContext): SuperEvidenceRequest {
   const obj = record(value)
   if (obj.kind === "ticket") return { kind: "ticket", ticketId: known(obj.ticketId, ctx.tickets, "ticket") }
+  if (obj.kind === "backlog") {
+    if (!ctx.progressBoardEnabled) throw new PolicyRejectionError("Progress board Backlog lookup is disabled.")
+    return { kind: "backlog" }
+  }
   if (obj.kind === "schedule") return { kind: "schedule", scheduleId: known(obj.scheduleId, ctx.schedules ?? [], "schedule") }
   if (obj.kind === "scheduleRuns") {
     const scheduleId = known(obj.scheduleId, ctx.schedules ?? [], "schedule")
@@ -164,24 +214,44 @@ export const stoppedTicketContinuationError = "This ticket was stopped. Explicit
 const resumeClauses = /[\r\n。！？!?;；，,]+/u
 const zhNegatedResume = /(?:不要|不用|不必|不再|不需要|不想|不打算|不准备|不准|不许|不得|(?<![能可])不(?:能|可以)?|别|勿|无需|无须|没必要|暂不|先不|还未|还没|没有|尚未|未|并非|不是|已经|已)\s*(?:去|再|继续|接着|帮我|给我|自动|直接|顺便|偷偷|擅自|隐式|把[^，,。！？!?]{1,16})?\s*$/u
 const enNegatedResume = /\b(?:don['’]?t|do\s+not|doesn['’]?t|does\s+not|didn['’]?t|did\s+not|never|not|no\s+need\s+to|without|avoid|stop|cancel|haven['’]?t|hasn['’]?t|won['’]?t|cannot|can['’]?t)\s+(?:[\w'-]+\s+){0,2}$/iu
-const nonCommandResumeClause = /(?:为什么|为何|为啥|怎么(?:没|还没|不)|要不要|是否(?:要|需要)|需不需要|该不该|应该.{0,12}吗|要(?:恢复|重跑|重启|重开|重新).{0,12}吗)|\b(?:why\b|should\s+(?:i|we)\b|do\s+(?:i|we)\s+need\s+to\b|has\s+it\s+(?:resumed|restarted|reopened)\b|is\s+it\s+(?:resumed|restarted|reopened)\b)/iu
-const resumeSignal = /恢复(?!正常|了(?:吗|没|没有)?(?:\s|$))|重跑|重新(?:跑|运行|执行|开始|启动|做|排查|检查|测试|验证|处理|试|打开|开启)|重启|重开|再(?:跑|运行|执行)(?:一[遍次下])?|再试一[次遍下]|(?:停掉|已停止|停止|暂停)(?:的|了)?.{0,8}(?:继续|接着)(?:跑|执行|运行|做|查|处理|完成)?|(?:继续|接着)(?:跑|执行|运行).{0,8}(?:停掉|已停止|停止|暂停)|\b(?:resume|re-?run|re-?start|re-?open|re-?execute|unpause)\b|\b(?:run|execute|start|try)\b(?:\s+[\w-]+){0,4}\s+\bagain\b|\bcontinue\s+(?:the\s+|this\s+)?stopped\b|\bpick\s+(?:this|it|that)\s+back\s+up\b/giu
+const nonCommandResumeClause = /(?:为什么|为何|为啥|怎么(?:没|还没|不)|要不要|是否(?:要|需要)?|需不需要|该不该|应该.{0,12}吗|要(?:恢复|重跑|重启|重开|重新|继续).{0,12}吗)|\b(?:why\b|should\s+(?:i|we)\b|do\s+(?:i|we)\s+need\s+to\b|has\s+it\s+(?:resumed|restarted|reopened)\b|is\s+it\s+(?:resumed|restarted|reopened)\b)/iu
+const resumeSignal = /恢复(?!正常|了(?:吗|没|没有)?(?:\s|$))|重跑|重新(?:跑|运行|执行|开始|启动|做|排查|检查|测试|验证|处理|试|打开|开启)|重启|重开|再(?:跑|运行|执行)(?:一[遍次下])?|再试一[次遍下]|(?:停掉|已停止|停止|暂停)(?:的|了)?.{0,8}(?:继续|接着)(?:跑|执行|运行|做|查|处理|完成)?|(?:继续|接着)(?:跑|执行|运行).{0,8}(?:停掉|已停止|停止|暂停)|(?:继续|接着)(?:执行|原事项|这个事项|该事项|此事项|原卡|这张卡|该卡|当前事项|暂停(?:的)?(?:事项|任务|卡))|\b(?:resume|re-?run|re-?start|re-?open|re-?execute|unpause)\b|\b(?:run|execute|start|try)\b(?:\s+[\w-]+){0,4}\s+\bagain\b|\bcontinue\s+(?:the\s+|this\s+)?(?:stopped|paused|original|existing)?\s*(?:ticket|task|card|execution|executing)\b|\bcontinue\s+(?:the\s+|this\s+)?stopped\b|\bpick\s+(?:this|it|that)\s+back\s+up\b/giu
+const stopContextMention = /(?:停止|停掉|取消|暂停|中断)|\b(?:stopped|paused|cancelled|canceled|interrupted)\b/iu
+const crossClauseContinueSignal = /(?:发送|发|回复|输入)\s*[「『"'“]?继续[」』"'”]?|让(?:它|它们|其|会话|执行)继续|(?:继续|接着)(?:进行|执行|运行|跑|做|处理|工作|完成)|\b(?:continue|keep\s+going|proceed)\b/giu
+const affirmativeConfirmReply = /^(?:确认|确定|是的|是|好|好的|可以|同意|继续|恢复|行|没问题|yes|y|confirm|confirmed|ok|okay|proceed|resume|continue)[\s。！!.]*$/iu
 
-/** Require an explicit, non-negated user request to resume or rerun a stopped ticket. */
+/** Require an explicit, non-negated user request to resume or rerun a stopped/paused ticket. */
 export function hasExplicitResumeIntent(text: string): boolean {
-  for (const raw of text.split(resumeClauses)) {
-    const clause = raw.trim()
-    if (!clause || nonCommandResumeClause.test(clause)) continue
+  const rawClauses = text.split(resumeClauses).map(part => part.trim()).filter(Boolean)
+  let hasDeclarativeStopMention = false
+  for (const clause of rawClauses) {
+    const isQuestion = nonCommandResumeClause.test(clause) || /[？?]\s*$/u.test(clause)
+    if (!isQuestion && stopContextMention.test(clause)) {
+      hasDeclarativeStopMention = true
+    }
+    if (isQuestion) continue
     for (const match of clause.matchAll(resumeSignal)) {
       const before = clause.slice(0, match.index)
       if (!zhNegatedResume.test(before) && !enNegatedResume.test(before)) return true
     }
   }
+  // Session 145 fix: support multi-clause sentences where one clause states it was stopped/cancelled
+  // and another non-negated imperative clause directs continuing (e.g. "被不小心停止了。两个执行会话都发送「继续」。").
+  if (hasDeclarativeStopMention && rawClauses.length >= 2) {
+    for (const clause of rawClauses) {
+      const isQuestion = nonCommandResumeClause.test(clause) || /[？?]\s*$/u.test(clause)
+      if (isQuestion) continue
+      for (const match of clause.matchAll(crossClauseContinueSignal)) {
+        const before = clause.slice(0, match.index)
+        if (!zhNegatedResume.test(before) && !enNegatedResume.test(before)) return true
+      }
+    }
+  }
   return false
 }
 
-function matchPendingOption(question: SuperRouteContext["pendingQuestion"], text: string): string | undefined {
-  if (!question?.options.length) return
+function matchPendingOption(question: { options?: string[] } | undefined, text: string): string | undefined {
+  if (!question?.options?.length) return
   const trimmed = text.trim()
   const index = /^[1-9]\d?$/u.test(trimmed) ? Number(trimmed) - 1 : question.options.findIndex(option => option.trim() === trimmed)
   return question.options[index]
@@ -193,8 +263,25 @@ export function allowsStoppedResume(
   focusTicketId: string | undefined,
   quote: { ticketId?: string } | undefined,
   ticketId: string,
+  pendingResumeConfirmation?: SuperRouteContext["pendingResumeConfirmation"],
 ): boolean {
   if (hasExplicitResumeIntent(text)) return true
+  if (pendingResumeConfirmation?.ticketIds.includes(ticketId)) {
+    const trimmed = text.trim()
+    if (affirmativeConfirmReply.test(trimmed)) return true
+    const selected = matchPendingOption(pendingResumeConfirmation, text)
+    if (selected && (hasExplicitResumeIntent(selected) || affirmativeConfirmReply.test(selected))) return true
+    if (
+      pendingResumeConfirmation.awaitingDecision
+      && trimmed.length > 0
+      && !nonCommandResumeClause.test(trimmed)
+      && !/[？?]\s*$/u.test(trimmed)
+      && !zhNegatedResume.test(trimmed)
+      && !enNegatedResume.test(trimmed)
+    ) {
+      return true
+    }
+  }
   if (pendingQuestion?.ticketId === ticketId && (quote?.ticketId === ticketId || (!quote && focusTicketId === ticketId))) {
     const selected = matchPendingOption(pendingQuestion, text)
     if (selected && hasExplicitResumeIntent(selected)) return true
@@ -202,19 +289,103 @@ export function allowsStoppedResume(
   return false
 }
 
+function isTicketPausedOrStopped(ticket: SuperRouteTicket): boolean {
+  return ticket.status === "stopped" || ticket.executionState === "paused"
+}
+
+function isTicketPausingBlocked(ticket: SuperRouteTicket): boolean {
+  return ticket.executionState === "pausing" || ticket.executionState === "pause_unconfirmed"
+}
+
 function parseAction(value: unknown, ctx: SuperRouteContext, readSessions: Set<string>): ModelAction {
   const obj = record(value)
   const ticketId = obj.ticketId === undefined ? undefined : known(obj.ticketId, ctx.tickets, "ticket")
   switch (obj.kind) {
     case "evidence": return { kind: "evidence", request: requestFor(obj.request, ctx) }
+    case "archive":
+    case "restore":
+      throw new PolicyRejectionError("Only a human user can archive or restore tickets.")
     case "answer": case "clarify": {
       if (obj.options !== undefined && (!Array.isArray(obj.options) || !obj.options.length || obj.options.length > 12)) throw new Error("Invalid options")
       const options = (obj.options as unknown[] | undefined)?.map(item => string(item, "option", 1000))
-      if (obj.optionDisposition !== undefined && (obj.optionDisposition !== "continue" || !ticketId || !options?.length)) throw new Error("Option continuation requires a ticket and in-scope choices")
-      if (obj.optionDisposition === "continue" && ctx.tickets.find(item => item.id === ticketId)?.status === "stopped") {
-        throw new Error("Stopped tickets cannot pre-authorize option continuation")
+      let resumeTicketIds: string[] | undefined
+      if (obj.resumeTicketIds !== undefined) {
+        if (!Array.isArray(obj.resumeTicketIds) || !obj.resumeTicketIds.length || obj.resumeTicketIds.length > 6) throw new Error("Invalid resumeTicketIds")
+        resumeTicketIds = obj.resumeTicketIds.map(item => known(item, ctx.tickets, "ticket"))
       }
-      return { kind: obj.kind, text: string(obj.text, "reply"), ticketId, options, optionDisposition: obj.optionDisposition }
+      if (obj.optionDisposition !== undefined && (obj.optionDisposition !== "continue" || !ticketId || !options?.length)) throw new Error("Option continuation requires a ticket and in-scope choices")
+      const targetTicket = ticketId ? ctx.tickets.find(item => item.id === ticketId) : undefined
+      if (obj.optionDisposition === "continue" && targetTicket && (isTicketPausedOrStopped(targetTicket) || isTicketPausingBlocked(targetTicket))) {
+        throw new PolicyRejectionError("Stopped tickets cannot pre-authorize option continuation")
+      }
+      return {
+        kind: obj.kind,
+        text: string(obj.text, "reply"),
+        ticketId,
+        options,
+        optionDisposition: obj.optionDisposition,
+        ...(resumeTicketIds ? { resumeTicketIds } : {}),
+      }
+    }
+    case "record_backlog": {
+      if (!ctx.progressBoardEnabled) throw new PolicyRejectionError("Progress board Backlog recording is disabled.")
+      const acceptance = obj.acceptance === undefined ? undefined : string(obj.acceptance, "acceptance", 6000)
+      return {
+        kind: "record_backlog",
+        title: string(obj.title, "title", 200),
+        scope: string(obj.scope, "scope", 6000),
+        ...(acceptance ? { acceptance } : {}),
+      }
+    }
+    case "claim": {
+      if (!ctx.progressBoardEnabled) throw new PolicyRejectionError("Progress board Backlog claiming is disabled.")
+      if (!ticketId) throw new Error("Claiming a Backlog card requires a ticketId")
+      const ticket = ctx.tickets.find(item => item.id === ticketId)!
+      if (isTicketPausingBlocked(ticket)) {
+        throw new PolicyRejectionError("This ticket is pausing or waiting for stop confirmation and cannot accept a new dispatch.")
+      }
+      if (isTicketPausedOrStopped(ticket)) {
+        throw new StoppedResumeBlockedError([ticketId])
+      }
+      const resolved = resolveTicketBoardState(ticket)
+      if (resolved.column !== "backlog") {
+        throw new PolicyRejectionError("Only Backlog tickets can be claimed; use continue for active or Completed tickets.")
+      }
+      const acceptanceUpdate = obj.acceptanceUpdate === undefined ? undefined : string(obj.acceptanceUpdate, "updated acceptance", 6000)
+      return {
+        kind: "claim",
+        ticketId,
+        prompt: string(obj.prompt, "worker prompt"),
+        ...(acceptanceUpdate ? { acceptanceUpdate } : {}),
+      }
+    }
+    case "deliver": {
+      if (!ctx.progressBoardEnabled) throw new PolicyRejectionError("Progress board delivery action is disabled.")
+      if (!ticketId) throw new Error("Delivering requires a ticketId")
+      const ticket = ctx.tickets.find(item => item.id === ticketId)!
+      const resolved = resolveTicketBoardState(ticket)
+      if (
+        resolved.column !== "in_progress"
+        || resolved.isPausedZone
+        || isTicketPausingBlocked(ticket)
+        || resolved.executionState === "dispatch_failed"
+      ) {
+        throw new PolicyRejectionError("Only an active in-progress ticket can record delivery and move to Completed.")
+      }
+      if (!Array.isArray(obj.evidence) || obj.evidence.length > 12) throw new Error("Invalid delivery evidence")
+      if (!Array.isArray(obj.humanChecks) || obj.humanChecks.length > 12) throw new Error("Invalid delivery humanChecks")
+      const evidenceItems = obj.evidence.map(item => string(item, "delivery evidence item", 1000))
+      const checkItems = obj.humanChecks.map(item => string(item, "human check item", 1000))
+      if (!evidenceItems.length && !checkItems.length) {
+        throw new PolicyRejectionError("Delivery requires verifiable evidence or human check items before moving to Completed.")
+      }
+      return {
+        kind: "deliver",
+        ticketId,
+        summary: string(obj.summary, "delivery summary", 2000),
+        evidence: evidenceItems,
+        humanChecks: checkItems,
+      }
     }
     case "create": {
       const sessionId = obj.sessionId === undefined ? undefined : known(obj.sessionId, ctx.history ?? [], "history session")
@@ -249,17 +420,29 @@ function parseAction(value: unknown, ctx: SuperRouteContext, readSessions: Set<s
       if (!ticketId) throw new Error("Continuation requires a ticket")
       if (obj.delivery !== undefined && obj.delivery !== "backlog" && obj.delivery !== "steer") throw new Error("Unknown delivery")
       if (obj.resumeStopped !== undefined && typeof obj.resumeStopped !== "boolean") throw new Error("Invalid resumeStopped")
+      if (obj.rework !== undefined && typeof obj.rework !== "boolean") throw new Error("Invalid rework flag")
       const ticket = ctx.tickets.find(item => item.id === ticketId)!
-      if (ticket.status === "stopped") {
-        if (!allowsStoppedResume(ctx.text, ctx.pendingQuestion, ctx.focusTicketId, ctx.quote, ticketId)) {
-          throw new Error("Cannot reopen a stopped ticket unless the user explicitly asks to resume or rerun it. Answer, clarify, or create a new ticket instead.")
+      if (isTicketPausingBlocked(ticket)) {
+        throw new PolicyRejectionError("This ticket is pausing or waiting for stop confirmation and cannot accept new work.")
+      }
+      if (isTicketPausedOrStopped(ticket)) {
+        if (!allowsStoppedResume(ctx.text, ctx.pendingQuestion, ctx.focusTicketId, ctx.quote, ticketId, ctx.pendingResumeConfirmation)) {
+          throw new StoppedResumeBlockedError([ticketId])
         }
         if (obj.resumeStopped !== true) {
           throw new Error("Resuming a stopped ticket requires resumeStopped: true when the user explicitly asked to resume or rerun it.")
         }
       }
       const acceptanceUpdate = obj.acceptanceUpdate === undefined ? undefined : string(obj.acceptanceUpdate, "updated acceptance", 6000)
-      return { kind: "continue", ticketId, prompt: string(obj.prompt, "worker prompt"), acceptanceUpdate, delivery: obj.delivery, ...(obj.resumeStopped ? { resumeStopped: true } : {}) }
+      return {
+        kind: "continue",
+        ticketId,
+        prompt: string(obj.prompt, "worker prompt"),
+        acceptanceUpdate,
+        delivery: obj.delivery,
+        ...(obj.resumeStopped ? { resumeStopped: true } : {}),
+        ...(obj.rework === true ? { rework: true } : {}),
+      }
     }
     case "stop":
       if (!ticketId) throw new Error("Stopping requires a ticket")
@@ -358,12 +541,28 @@ function exactOption(ctx: SuperRouteContext): SuperRouteResult | undefined {
   const question = ctx.pendingQuestion
   const ticket = question ? ctx.tickets.find(item => item.id === question.ticketId) : undefined
   if (!question || question.optionDisposition !== "continue" || !question.options.length || question.ticketId !== ctx.focusTicketId
-    || ctx.quote && ctx.quote.ticketId !== question.ticketId || !ticket || ticket.status === "stopped") return
+    || ctx.quote && ctx.quote.ticketId !== question.ticketId || !ticket || isTicketPausedOrStopped(ticket) || isTicketPausingBlocked(ticket)) return
   const selected = matchPendingOption(question, ctx.text)
   if (selected === undefined) return
   return { reason: "The user selected an option from the foreground question.", actions: [{
     kind: "continue", ticketId: question.ticketId, prompt: `${ctx.text}\n\nSelected option: ${selected}`, delivery: "backlog",
   }] }
+}
+
+function referencedBoardCards(ctx: SuperRouteContext): SuperRouteTicket[] {
+  const selected = new Set<string>()
+  if (ctx.quote?.ticketId) selected.add(ctx.quote.ticketId)
+  for (const id of ctx.quote?.ticketIds ?? []) selected.add(id)
+  if (ctx.pendingQuestion?.ticketId) selected.add(ctx.pendingQuestion.ticketId)
+  for (const id of ctx.pendingResumeConfirmation?.ticketIds ?? []) selected.add(id)
+  return ctx.tickets
+    .filter(ticket => selected.has(ticket.id))
+    .map(ticket => ({
+      ...ticket,
+      scope: ticket.scope.slice(0, 1600),
+      latestAcceptance: ticket.latestAcceptance?.slice(0, 1600),
+      summary: ticket.summary?.slice(0, 2000),
+    }))
 }
 
 export async function routeSuperMessage(ctx: SuperRouteContext, options: SuperRouterOptions): Promise<SuperRouteResult> {
@@ -376,14 +575,25 @@ export async function routeSuperMessage(ctx: SuperRouteContext, options: SuperRo
   const packet = {
     ...(ctx.adhdEnabled && { replyStyle: adhdReplyInstructions() }),
     workspaceId: ctx.workspaceId, clientTimeZone: resolvedClientTimeZone, message: ctx.text, attachments: ctx.attachments?.previews, quote: ctx.quote, workspaces: ctx.workspaces, providers: ctx.providers,
-    focusTicketId: ctx.focusTicketId, pendingQuestion: ctx.pendingQuestion, recent: ctx.recent.filter(message => message.role !== "worker").slice(-12)
+    focusTicketId: ctx.focusTicketId, pendingQuestion: ctx.pendingQuestion,
+    ...(ctx.pendingResumeConfirmation ? { pendingResumeConfirmation: ctx.pendingResumeConfirmation } : {}),
+    recent: ctx.recent.filter(message => message.role !== "worker").slice(-12)
       .map(message => ({ ...message, text: message.text.slice(0, 2400) })),
-    directory: ctx.tickets.map(ticket => ({
-      id: ticket.id, title: ticket.title, status: ticket.status,
-      ...(ticket.readOnly ? { readOnly: true } : {}),
-      scope: ticket.scope.slice(0, 190), latestAcceptance: ticket.latestAcceptance?.slice(0, 190), terms: ticket.terms?.slice(0, 8),
-    })),
-    cards: superCandidateCards(ctx), historyDirectory: ctx.history ?? [], schedules: ctx.schedules ?? [],
+    ...(ctx.progressBoardEnabled
+      ? {
+          progressBoardMode: true,
+          boardHints: ctx.boardHints,
+          cards: referencedBoardCards(ctx),
+        }
+      : {
+          directory: ctx.tickets.map(ticket => ({
+            id: ticket.id, title: ticket.title, status: ticket.status,
+            ...(ticket.readOnly ? { readOnly: true } : {}),
+            scope: ticket.scope.slice(0, 190), latestAcceptance: ticket.latestAcceptance?.slice(0, 190), terms: ticket.terms?.slice(0, 8),
+          })),
+          cards: superCandidateCards(ctx),
+        }),
+    historyDirectory: ctx.history ?? [], schedules: ctx.schedules ?? [],
     ...(ctx.followUp ? { followUp: ctx.followUp } : {}),
   }
   const evidence: SuperEvidenceEntry[] = []
@@ -434,7 +644,7 @@ export async function routeSuperMessage(ctx: SuperRouteContext, options: SuperRo
       const reads = actions.filter(action => action.kind === "evidence")
       if (!reads.length) {
         if (actions.length > 1 && actions.some(a => ["handoff", "clarify"].includes(a.kind))) throw new Error("Clarifications and handoffs must be decided before any dispatch")
-        const ownedTargets = actions.flatMap(a => a.kind === "continue" || a.kind === "stop" ? [a.ticketId] : [])
+        const ownedTargets = actions.flatMap(a => a.kind === "continue" || a.kind === "stop" || a.kind === "claim" || a.kind === "deliver" ? [a.ticketId] : [])
         if (new Set(ownedTargets).size !== ownedTargets.length) throw new Error("Combine instructions to the same ticket")
         const evidenceSummary = evidence.length ? formatEvidenceHandoffSummary(evidence) : undefined
         return {
@@ -481,6 +691,12 @@ export async function routeSuperMessage(ctx: SuperRouteContext, options: SuperRo
         let result: string
         try {
           if (request.kind === "ticket" && !options.evidence) result = JSON.stringify(ctx.tickets.find(t => t.id === request.ticketId))
+          else if (request.kind === "backlog" && !options.evidence) {
+            const backlog = ctx.tickets
+              .filter(t => resolveTicketBoardState(t).column === "backlog")
+              .map(t => ({ id: t.id, title: t.title, scope: t.scope.slice(0, 300), latestAcceptance: t.latestAcceptance?.slice(0, 300) }))
+            result = JSON.stringify({ workspaceId: ctx.workspaceId, count: backlog.length, backlog })
+          }
           else if (options.evidence) result = await options.evidence(request)
           else throw new Error("Evidence source unavailable")
           if (request.kind === "history") {
@@ -500,7 +716,15 @@ export async function routeSuperMessage(ctx: SuperRouteContext, options: SuperRo
     } catch (error) {
       consecutiveInvalid++
       totalInvalid++
-      if (consecutiveInvalid > 1 || totalInvalid > 3) throw new Error(`Invalid Super Agent decision: ${(error as Error).message}`)
+      if (consecutiveInvalid > 1 || totalInvalid > 3) {
+        if (error instanceof StoppedResumeBlockedError) {
+          throw new StoppedResumeBlockedError(error.ticketIds, `Invalid Super Agent decision: ${error.message}`)
+        }
+        if (error instanceof PolicyRejectionError) {
+          throw new PolicyRejectionError(`Invalid Super Agent decision: ${error.message}`)
+        }
+        throw new Error(`Invalid Super Agent decision: ${(error as Error).message}`)
+      }
       validationError = (error as Error).message
     }
   }
@@ -533,10 +757,12 @@ export function frontendContext(
   history: AgentSessionRecord[],
   schedules?: SuperRouteSchedule[],
   followUp?: SuperRouteContext["followUp"],
+  options?: { progressBoardEnabled?: boolean; intents?: readonly DispatchIntent[] },
 ): SuperRouteContext {
   const quoted = room.messages.find(item => item.id === message.replyTo)
   const quotedFeedback = !quoted ? quotedFeedbackItem(room, message.replyTo) : undefined
-  const quotedTicket = ticketOfQuote(room, quoted, message.replyTo)
+  const quotedTicket = message.quotedTicketId ?? ticketOfQuote(room, quoted, message.replyTo)
+  const quotedCard = message.quotedTicketId ? room.tickets.find(item => item.id === message.quotedTicketId) : undefined
   const archived = new Set(room.tickets.filter(ticket => ticket.archiveState).map(ticket => ticket.id))
   const archivedWorkers = new Set(room.tickets.filter(ticket => ticket.archiveState).map(ticket => ticket.sessionId))
   const limit = room.messages.findIndex(item => item.id === message.id)
@@ -568,20 +794,46 @@ export function frontendContext(
     return { id, name, rootCount: roots.length, folderHint }
   })
   const links = resolveRoomMessageLinks(room)
+  const activeTickets = room.tickets
+    .filter(ticket => !ticket.archiveState)
+    .map(ticket => options?.intents ? classifyTicketWithIntents(ticket, options.intents) : ticket)
+  const boardHints = options?.progressBoardEnabled
+    ? activeTickets.reduce((acc, ticket) => {
+        const resolved = resolveTicketBoardState(ticket)
+        if (resolved.column === "backlog") acc.backlogCount++
+        else if (resolved.column === "completed") acc.completedCount++
+        else if (resolved.isPausedZone) acc.pausedCount++
+        else if (resolved.column === "in_progress") acc.inProgressCount++
+        return acc
+      }, { backlogCount: 0, inProgressCount: 0, pausedCount: 0, completedCount: 0 })
+    : undefined
   return {
-    workspaceId: room.workspaceId, clientTimeZone: message.clientTimeZone, text: superTaskText(message), adhdEnabled: message.adhdEnabled,
+    workspaceId: room.workspaceId,
+    ...(options?.progressBoardEnabled ? { progressBoardEnabled: true, boardHints } : {}),
+    clientTimeZone: message.clientTimeZone, text: superTaskText(message), adhdEnabled: message.adhdEnabled,
     quote: message.correctedTicketId ? { ticketId: message.correctedTicketId, text: "The user explicitly corrected the ownership of this message." }
-      : quoted ? { messageId: quoted.id, ...(quoted.sourceMessageId ? { sourceMessageId: quoted.sourceMessageId } : {}), ticketId: quotedTicket, ...(links[quoted.id]?.length ? { ticketIds: links[quoted.id] } : {}), text: quoted.text }
-        : quotedFeedback ? { ticketId: quotedTicket, text: quotedFeedback.text } : undefined,
+      : message.quotedTicketId ? { ticketId: message.quotedTicketId, text: quotedCard ? `Quoted ticket: ${quotedCard.title}` : "The user explicitly quoted this ticket." }
+        : quoted ? { messageId: quoted.id, ...(quoted.sourceMessageId ? { sourceMessageId: quoted.sourceMessageId } : {}), ticketId: quotedTicket, ...(links[quoted.id]?.length ? { ticketIds: links[quoted.id] } : {}), text: quoted.text }
+          : quotedFeedback ? { ticketId: quotedTicket, text: quotedFeedback.text } : undefined,
     focusTicketId: room.focusTicketId, recentTicketIds: room.recentTicketIds, pendingQuestion: room.pendingQuestion,
+    ...(room.pendingResumeConfirmation ? { pendingResumeConfirmation: room.pendingResumeConfirmation } : {}),
     recent: [...recent.map(({ id, role, text, ticketId, sourceMessageId, replyTo }) => ({
       id, role, text, ticketId,
       ...(sourceMessageId ? { sourceMessageId } : {}),
       ...(replyTo ? { replyTo } : {}),
       ...(links[id]?.length ? { ticketIds: links[id] } : {}),
     })), ...(message.context ? [{ role: "assistant" as const, text: message.context }] : [])],
-    tickets: room.tickets.filter(ticket => !ticket.archiveState).map(({ id, title, scope, readOnly, latestAcceptance, status, summary, sessionId }) => ({
-      id, title, scope, ...(readOnly ? { readOnly: true } : {}), latestAcceptance, status, summary, sessionId,
+    tickets: activeTickets.map(({ id, title, scope, readOnly, latestAcceptance, status, stage, executionState, round, deliveries, pauseState, dispatchError, summary, sessionId }) => ({
+      id, title, scope,
+      ...(readOnly ? { readOnly: true } : {}),
+      latestAcceptance, status,
+      ...(stage ? { stage } : {}),
+      ...(executionState ? { executionState } : {}),
+      ...(round !== undefined ? { round } : {}),
+      ...(deliveries?.length ? { deliveriesCount: deliveries.length } : {}),
+      ...(pauseState ? { pauseState } : {}),
+      ...(dispatchError ? { dispatchError } : {}),
+      summary, sessionId,
     })),
     workspaces, providers,
     history: history.filter(session => !archivedWorkers.has(session.id)).map(({ id, title, archiveState }) => ({ id, title, archiveState })),

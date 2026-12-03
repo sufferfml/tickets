@@ -11,12 +11,16 @@ import { randomUUID } from "node:crypto"
 import { executeGit, GitPolicyError } from "../git/execution.ts"
 import { parseWorkerReference } from "@deskfleet/client/worker-reference"
 import { HistoricalSessionUnavailable, inspectHistoricalWorker, resolveWorkerTarget, type WorkerRegistration } from "./target.ts"
-import type { AgentActor, AgentSessionRecord } from "@deskfleet/protocol/agent"
+import type { AgentActor, AgentSessionRecord, AgentSnapshot } from "@deskfleet/protocol/agent"
 import type { AgentConfiguration } from "@deskfleet/protocol/agent-configuration"
 import { createSuperEvidence, superHistoryExcerpt } from "./evidence.ts"
-import { allowsStoppedResume, attachedKeys, frontendContext, quotedAttachmentSource, stoppedTicketContinuationError, ticketOfQuote, routeSuperMessage, type SuperDecisionModel, type SuperRouteResult } from "./router.ts"
-import { computeSaWorkspaceSummary, isConfirmedStoppedTurn, isValidAccentSlot, mergeSaMarkerRef, parseSuperCreateTicket, parseSuperLinkMessage, parseSuperMarkRead, parseSuperReusedAttachments, superRequestObject as object, superResourceId as identifier, parseSuperCommandTarget as commandTarget, superMessageText as text, superWorkerCommandName, superWorkerCommandTarget, type SuperCoordinatorOptions, type SuperCoordinatorPhase, type SuperHistorySource, type SuperMachineSummary, type SuperSend, type SuperSessionArchiveState, type SuperSnapshot, type SuperWorkerRequest, type SuperWorkspaceId, type SuperWorkspaceSummary } from "@deskfleet/protocol/super-agent"
-import { bumpVisibleSeq, dispatchRecovery, effectiveWorkerSelection, emptyState, errorText, missingCoordinatorProvider, missingWorkerDispatch, missingWorkerProvider, note, publicRoom, roomFor, STOP_UNCONFIRMED_MS, superTaskText, userFocus, visibleStopState, type DispatchIntent, type StoredSuperTicket, type SuperRoom, type SuperStateStore, type SuperUserState } from "./state.ts"
+import { allowsStoppedResume, attachedKeys, frontendContext, hasExplicitResumeIntent, PolicyRejectionError, quotedAttachmentSource, StoppedResumeBlockedError, stoppedTicketContinuationError, ticketOfQuote, routeSuperMessage, type SuperDecisionModel, type SuperRouteResult } from "./router.ts"
+import { computeSaWorkspaceSummary, inferLegacyArchiveSource, isConfirmedStoppedTurn, isValidAccentSlot, mergeSaMarkerRef, parseSuperCreateBacklogTicket, parseSuperCreateTicket, parseSuperLinkMessage, parseSuperMarkRead, parseSuperPauseTicket, parseSuperResumeTicket, parseSuperRetryTicketDispatch, parseSuperReusedAttachments, parseSuperUpdateBacklogTicket, resolveTicketBoardState, superRequestObject as object, superResourceId as identifier, parseSuperCommandTarget as commandTarget, superMessageText as text, superWorkerCommandName, superWorkerCommandTarget, type SuperCoordinatorOptions, type SuperCoordinatorPhase, type SuperHistorySource, type SuperMachineSummary, type SuperSend, type SuperSessionArchiveState, type SuperSnapshot, type SuperWorkerRequest, type SuperWorkspaceId, type SuperWorkspaceSummary } from "@deskfleet/protocol/super-agent"
+import { bumpVisibleSeq, dispatchRecovery, effectiveWorkerSelection, emptyState, errorText, latestRetryableDispatchIntent, missingCoordinatorProvider, missingWorkerDispatch, missingWorkerProvider, note, publicRoom, roomFor, STOP_UNCONFIRMED_MS, superTaskText, userFocus, visibleStopState, type DispatchIntent, type StoredSuperTicket, type SuperRoom, type SuperStateStore, type SuperUserState } from "./state.ts"
+import { applyRestoredTicketState, assertCanArchiveTicket, assertCanRestoreTicket, assertHumanBoardActor, assertHumanNativeSessionActor, assertTicketVersion, BoardPolicyError, bumpTicketVersion, classifyTicketWithIntents, createBacklogTicketInRoom, hasBlockingPause, hasOtherLiveRoundIntents, prepareTicketClaimForRound, recordTicketDeliveryAndComplete, requireWorkspaceTicket, updateBacklogTicketInRoom } from "./board.ts"
+import { executeTicketPause, requestTicketPause, settleTicketPauseOutcome } from "./pause.ts"
+import { buildBoardEvidenceBacklog, buildBoardEvidenceTicket, buildReplacementSessionPrompt, buildStoppedResumeClarifyReply, inspectTicketSessionResumability, pendingDecisionQuestionForResume } from "./board-actions.ts"
+import type { RoundDeliveryEvaluator } from "./delivery.ts"
 import { adhdCommand } from "@deskfleet/protocol/adhd-command"
 import { automationCommand, type AutomationOnboardingChoice, type AutomationRunOverrides } from "@deskfleet/protocol/automation-command"
 import { SuperAutomationService, type AutomationAcceptanceRunner, type AutomationCheckRunner } from "./automation-service.ts"
@@ -72,6 +76,10 @@ interface Dependencies {
   route?: typeof routeSuperMessage
   /** Feature/rollback toggle for real-time main-conversation feedback; defaults to enabled unless DESKFLEET_DISABLE_REPLY_FEEDBACK=1. */
   enableReplyFeedback?: boolean
+  /** Grayscale rollout switch for Progress Board and full board lifecycle capabilities; enabled unless DESKFLEET_PROGRESS_BOARD=0 or DESKFLEET_DISABLE_PROGRESS_BOARD=1. */
+  enableProgressBoard?: boolean
+  /** Optional round-delivery evaluator override for tests. */
+  evaluateDelivery?: RoundDeliveryEvaluator
   /** Override stop confirmation timeout before emitting snapshot_dirty for unconfirmed stops (default 15s). */
   stopUnconfirmedMs?: number
   /** Shared self-update drain controller coordinated with the daemon scheduler. */
@@ -95,11 +103,60 @@ function knownWorkspace(catalog: SuperWorkspace[], id: string): SuperWorkspace {
   if (!project) throw new Error("Workspace not found in this registration")
   return project
 }
-function bindWorker(room: SuperRoom, ticket: SuperRoom["tickets"][number], session: AgentSessionRecord) {
-  if (ticket.sessionId && ticket.sessionId !== session.id) throw new Error("The ticket already has a different worker")
+function bindWorker(
+  room: SuperRoom,
+  ticket: SuperRoom["tickets"][number],
+  session: AgentSessionRecord,
+  options: boolean | { allowReplace?: boolean; resetEventSeq?: boolean } = false,
+) {
+  const allowReplace = typeof options === "boolean" ? options : Boolean(options.allowReplace)
+  const resetEventSeq = typeof options === "boolean" ? false : Boolean(options.resetEventSeq)
+  if (ticket.sessionId && ticket.sessionId !== session.id) {
+    if (!allowReplace) throw new Error("The ticket already has a different worker")
+    ticket.previousSessionIds ??= []
+    if (!ticket.previousSessionIds.includes(ticket.sessionId)) ticket.previousSessionIds.push(ticket.sessionId)
+    ticket.provider = session.provider
+    delete ticket.lastDeliveredSeq
+    delete ticket.output
+    delete ticket.turnOutput
+    ticket.lastEventSeq = resetEventSeq ? "0" : session.lastEventSeq
+  } else if (!ticket.sessionId) {
+    ticket.provider = session.provider
+    ticket.lastEventSeq = resetEventSeq ? "0" : (ticket.lastEventSeq ?? session.lastEventSeq)
+  } else {
+    ticket.lastEventSeq = resetEventSeq ? (ticket.lastDeliveredSeq ?? "0") : (ticket.lastEventSeq ?? session.lastEventSeq)
+  }
   ticket.sessionId = session.id
-  ticket.lastEventSeq ??= session.lastEventSeq
   for (const message of room.messages) if (message.ticketId === ticket.id && !message.sessionId) message.sessionId = session.id
+}
+function rewindTicketSeqForRecoveredDelivery(
+  room: SuperRoom,
+  ticket: StoredSuperTicket,
+  snapshot: AgentSnapshot | undefined,
+  inputId: string | undefined,
+): void {
+  if (!snapshot || !ticket.sessionId || snapshot.session.id !== ticket.sessionId) return
+  const input = inputId ? snapshot.inputs.find(item => item.id === inputId) : undefined
+  const turn = input
+    ? snapshot.turns.find(t => t.id === input.turnId || t.initialInputId === input.id)
+    : snapshot.turns.at(-1)
+  if (turn && room.messages.some(m => m.workerEvent === "result" && m.sessionId === ticket.sessionId && m.turnId === turn.id)) {
+    return
+  }
+  let targetSeq = ticket.lastDeliveredSeq && /^\d+$/u.test(ticket.lastDeliveredSeq) ? ticket.lastDeliveredSeq : "0"
+  if (input?.acceptedSeq && /^\d+$/u.test(input.acceptedSeq)) {
+    const accepted = BigInt(input.acceptedSeq)
+    if (accepted > 0n) {
+      const beforeInput = (accepted - 1n).toString()
+      if (BigInt(beforeInput) < BigInt(targetSeq) || targetSeq === "0") {
+        targetSeq = beforeInput
+      }
+    }
+  }
+  const current = ticket.lastEventSeq && /^\d+$/u.test(ticket.lastEventSeq) ? BigInt(ticket.lastEventSeq) : 0n
+  if (current > BigInt(targetSeq)) {
+    ticket.lastEventSeq = targetSeq
+  }
 }
 /** A personal front desk inside an existing authenticated machine registration. Workers retain their normal lifecycle. */
 export class SuperAgentService {
@@ -111,6 +168,7 @@ export class SuperAgentService {
   readonly #replays = new Map<string, { dirty: boolean }>()
   readonly #pendingRequests = new Map<string, { ticketId: string; requests: SuperWorkerRequest[] }>()
   readonly #failedReplays = new Set<string>()
+  readonly #rpcSessionArchives = new Set<string>()
   readonly #stop = new AbortController()
   readonly #routes = new Map<string, ActiveRoute>()
   readonly #stopTimers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -143,6 +201,9 @@ export class SuperAgentService {
   get feedbackEnabled(): boolean {
     return this.#deps.enableReplyFeedback ?? process.env.DESKFLEET_DISABLE_REPLY_FEEDBACK !== "1"
   }
+  get progressBoardEnabled(): boolean {
+    return this.#deps.enableProgressBoard ?? (process.env.DESKFLEET_PROGRESS_BOARD !== "0" && process.env.DESKFLEET_DISABLE_PROGRESS_BOARD !== "1")
+  }
   feedbackMetrics() { return this.#feedback.metrics() }
   notifySnapshotDirty(userId: string, workspaceId: SuperWorkspaceId, sourceMessageId?: string) {
     this.#feedback.notifySnapshotDirty(userId, workspaceId, sourceMessageId)
@@ -172,6 +233,25 @@ export class SuperAgentService {
       if (!live?.stop || live.stop.cancelId !== intent.stop!.cancelId) return
       if (visibleStopState(live.stop, timeoutMs) === "unconfirmed") {
         this.#feedback.notifySnapshotDirty(uid, live.roomId, live.messageId)
+      }
+    }, remaining)
+    timer.unref()
+    this.#stopTimers.set(timerKey, timer)
+  }
+  #scheduleTicketPauseTimeout(uid: string, workspaceId: SuperWorkspaceId, ticketId: string, operationId: string) {
+    if (this.#stop.signal.aborted) return
+    const timeoutMs = this.#stopUnconfirmedMs()
+    const timerKey = JSON.stringify(["pause", uid, ticketId, operationId])
+    if (this.#stopTimers.has(timerKey)) return
+    const ticket = this.#deps.store.get(uid)?.rooms.find(r => r.workspaceId === workspaceId)?.tickets.find(t => t.id === ticketId)
+    const requestedMs = ticket?.pauseState?.requestedAt ? Date.parse(ticket.pauseState.requestedAt) : Date.now()
+    const remaining = Math.max(0, (Number.isFinite(requestedMs) ? requestedMs : Date.now()) + timeoutMs + 1 - Date.now())
+    const timer = setTimeout(() => {
+      this.#stopTimers.delete(timerKey)
+      if (this.#stop.signal.aborted) return
+      const live = this.#deps.store.get(uid)?.rooms.find(r => r.workspaceId === workspaceId)?.tickets.find(t => t.id === ticketId)
+      if (live?.executionState === "pausing") {
+        this.#feedback.notifySnapshotDirty(uid, workspaceId)
       }
     }, remaining)
     timer.unref()
@@ -258,10 +338,49 @@ export class SuperAgentService {
     for (const uid of this.#deps.store.users()) {
       const state = this.#deps.store.get(uid)
       if (!state) continue
-      if (state.rooms.some(r => r.tickets.some(t => t.sessionId === sessionId))) return true
+      if (state.rooms.some(r => r.tickets.some(t => t.sessionId === sessionId || t.previousSessionIds?.includes(sessionId)))) return true
       if (creationOperationId && state.intents.some(i => i.createId === creationOperationId && i.phase !== "withdrawn")) return true
     }
     return false
+  }
+  #checkNativeSessionArchive(sessionId: string, context: { actor?: AgentActor; automatic: boolean; snapshot: AgentSnapshot }): boolean {
+    for (const uid of this.#deps.store.users()) {
+      const state = this.#deps.store.get(uid)
+      if (!state) continue
+      for (const room of state.rooms) {
+        const ticket = room.tickets.find(item => item.sessionId === sessionId)
+        if (!ticket) continue
+        if (context.automatic) {
+          // Automatic worktree cleanup must never auto-archive an active SA ticket;
+          // only already human-archived sessions remain eligible for checkout cleanup.
+          if (!ticketLifecycle(ticket, this.#workerSessions).archiveState) return false
+          continue
+        }
+        assertHumanNativeSessionActor(context.actor)
+        if (this.progressBoardEnabled && context.snapshot.session.archiveState !== "archived" && context.snapshot.session.archiveState !== "archiving") {
+          assertCanArchiveTicket({
+            actor: context.actor,
+            room,
+            ticket,
+            intents: state.intents,
+            workerSnapshot: context.snapshot,
+            allowLocalToken: true,
+          })
+        }
+      }
+    }
+    return true
+  }
+  #checkNativeSessionRestore(sessionId: string, context: { actor?: AgentActor; snapshot: AgentSnapshot }): void {
+    for (const uid of this.#deps.store.users()) {
+      const state = this.#deps.store.get(uid)
+      if (!state) continue
+      for (const room of state.rooms) {
+        const ticket = room.tickets.find(item => item.sessionId === sessionId)
+        if (!ticket) continue
+        assertHumanNativeSessionActor(context.actor)
+      }
+    }
   }
   async subscribeFeedback(value: unknown, actor: AgentActor, push: (event: SuperFeedbackPush) => void): Promise<{ initial: SuperFeedbackSubscribeResult; unsubscribe: () => void }> {
     if (this.#stop.signal.aborted) throw new Error("Workspace agent is stopping")
@@ -415,6 +534,8 @@ export class SuperAgentService {
     snapshot.supportsStop = true
     snapshot.supportsStoppedReEdit = true
     snapshot.supportsTicketArchive = true
+    snapshot.supportsProgressBoard = this.progressBoardEnabled
+    snapshot.supportsTicketBoardActions = this.progressBoardEnabled
     snapshot.supportsFollowUpRunArchive = typeof this.#deps.followUp?.archiveRun === "function"
     snapshot.supportsTicketLinks = true
     snapshot.supportsComposerMentions = true
@@ -471,6 +592,10 @@ export class SuperAgentService {
     users.add(uid); this.#watchers.set(sessionId, users)
   }
   async init() {
+    this.#deps.agents.setTransitionGuards?.({
+      canArchive: (sessionId, context) => this.#checkNativeSessionArchive(sessionId, context),
+      canRestore: (sessionId, context) => this.#checkNativeSessionRestore(sessionId, context),
+    })
     this.#unsubscribe = this.#deps.agents.onEvent(event => {
       if (event.kind === "command") return
       this.#attribution.observeEvent(event)
@@ -493,6 +618,10 @@ export class SuperAgentService {
               const ticket = room.tickets.find(item => item.sessionId === session.id)
               if (ticket) {
                 if (becameInactive || session.archiveState === "archived") {
+                  if (!ticket.archivedFrom) {
+                    const projected = classifyTicketWithIntents(ticket, state.intents)
+                    ticket.archivedFrom = inferLegacyArchiveSource(projected)
+                  }
                   ticket.archivedAt = session.updatedAt
                 }
                 if (becameInactive) {
@@ -506,15 +635,22 @@ export class SuperAgentService {
           }).then(changedRooms => {
             for (const wid of changedRooms) this.#feedback.notifySnapshotDirty(uid, wid)
           }))
-        } else if (session.archiveState === "active" && previous && previous.archiveState !== "active") {
+        } else if (session.archiveState === "active" && previous && previous.archiveState !== "active" && !this.#rpcSessionArchives.has(`${session.id}:restore`)) {
           for (const uid of this.#watchers.get(session.id) ?? []) this.#track(this.#transaction(uid, state => {
             const changedRooms: SuperWorkspaceId[] = []
             for (const room of state.rooms) {
               const ticket = room.tickets.find(item => item.sessionId === session.id)
               if (ticket) {
-                const hadArchivedAt = ticket.archivedAt !== undefined
-                delete ticket.archivedAt
-                if (restoreTicketAccentOccupancy(room, ticket) || hadArchivedAt) {
+                const needsBoardRestore = Boolean(ticket.archiveState || ticket.archivedAt !== undefined || ticket.archivedFrom || previous.archiveState === "archived")
+                if (needsBoardRestore) {
+                  if (this.progressBoardEnabled) {
+                    applyRestoredTicketState(ticket, ticket.archivedFrom ?? inferLegacyArchiveSource(ticket), session.updatedAt)
+                  } else {
+                    delete ticket.archivedAt
+                    delete ticket.archiveState
+                  }
+                }
+                if (restoreTicketAccentOccupancy(room, ticket) || needsBoardRestore) {
                   changedRooms.push(room.workspaceId)
                 }
               }
@@ -543,6 +679,10 @@ export class SuperAgentService {
         && (room.focusTicketId === ticket.id || room.pendingQuestion?.ticketId === ticket.id || room.recentTicketIds.includes(ticket.id)
           || state!.intents.some(intent => intent.ticketId === ticket.id && !intent.stop && (intent.phase === "planned" || intent.phase === "working"))))
         .map(ticket => ({ workspaceId: room.workspaceId, ticketId: ticket.id })))
+      const restoredOffline = state.rooms.flatMap(room => room.tickets.filter(ticket =>
+        !ticketLifecycle(ticket, this.#workerSessions).archiveState
+        && Boolean(ticket.archiveState || ticket.archivedAt !== undefined || ticket.archivedFrom))
+        .map(ticket => ({ workspaceId: room.workspaceId, ticketId: ticket.id })))
       const needsAccentSync = state.rooms.some(room =>
         roomNeedsTicketAccentBackfill(room)
         || room.tickets.some(ticket => {
@@ -550,9 +690,22 @@ export class SuperAgentService {
           const archived = Boolean(ticketLifecycle(ticket, this.#workerSessions).archiveState)
           return archived ? ticket.accentCounted !== false : ticket.accentCounted === false
         }))
-      if (inactive.length || needsAccentSync) {
+      if (inactive.length || restoredOffline.length || needsAccentSync) {
         await this.#transaction(uid, saved => {
           for (const { workspaceId, ticketId } of inactive) leaveArchivedTicket(saved, roomFor(saved, workspaceId), ticketId)
+          for (const { workspaceId, ticketId } of restoredOffline) {
+            const r = roomFor(saved, workspaceId)
+            const t = r.tickets.find(item => item.id === ticketId)
+            if (t) {
+              const workerSession = t.sessionId ? this.#workerSessions.get(t.sessionId) : undefined
+              if (this.progressBoardEnabled) {
+                applyRestoredTicketState(t, t.archivedFrom ?? inferLegacyArchiveSource(t), workerSession?.updatedAt)
+              } else {
+                delete t.archivedAt
+                delete t.archiveState
+              }
+            }
+          }
           for (const room of saved.rooms) {
             backfillRoomTicketAccents(room, this.#workerSessions)
             syncRoomAccentOccupancy(room, this.#workerSessions)
@@ -561,9 +714,18 @@ export class SuperAgentService {
         state = this.#deps.store.get(uid)!
       }
       for (const room of state.rooms) {
-        for (const ticket of room.tickets) if (ticket.sessionId) {
-          this.#watch(uid, ticket.sessionId)
-          if (ticketLifecycle(ticket, this.#workerSessions).workerContext) this.#replay(uid, ticket.sessionId)
+        for (const ticket of room.tickets) {
+          if (ticket.sessionId) {
+            this.#watch(uid, ticket.sessionId)
+            if (ticketLifecycle(ticket, this.#workerSessions).workerContext) this.#replay(uid, ticket.sessionId)
+          }
+          if (!ticketLifecycle(ticket, this.#workerSessions).archiveState && ticket.executionState === "pausing") {
+            const opId = ticket.pauseState?.operationId ?? randomUUID()
+            const pauseActor = room.messages.findLast(m => m.role === "user" && m.actor && (!m.ticketId || m.ticketId === ticket.id))?.actor
+              ?? { kind: "user", userId: uid, deviceId: "daemon-recovery" }
+            this.#scheduleTicketPauseTimeout(uid, room.workspaceId, ticket.id, opId)
+            this.#scheduleTicketPause(uid, room.workspaceId, ticket.id, opId, pauseActor)
+          }
         }
         for (const message of room.messages) if (message.role === "user" && message.state === "routing") this.#scheduleRoute(uid, room.workspaceId, message.id)
       }
@@ -611,6 +773,7 @@ export class SuperAgentService {
   }
   async close() {
     this.#stop.abort()
+    this.#deps.agents.setTransitionGuards?.(undefined)
     this.#unregisterDrainProbe?.()
     this.#unregisterDrainProbe = undefined
     await this.#automation.close()
@@ -865,25 +1028,61 @@ export class SuperAgentService {
       })
       this.#feedback.notifySnapshotDirty(uid, workspaceId)
     } else if (method === "_deskfleet/super-agent/archiveTicket") {
+      assertHumanBoardActor(actor)
       const ticketId = identifier(arg.ticketId)
       const sessionId = arg.sessionId === null ? undefined : identifier(arg.sessionId)
       const operationId = identifier(arg.operationId)
       const archived = arg.archived
       if (typeof archived !== "boolean") throw new Error("Choose whether to archive or restore the ticket")
+      if (arg.expectedVersion !== undefined && (typeof arg.expectedVersion !== "number" || !Number.isSafeInteger(arg.expectedVersion) || arg.expectedVersion < 1)) {
+        throw new Error("Invalid expectedVersion")
+      }
+      const expectedVersion = arg.expectedVersion as number | undefined
       const authority = await this.#deps.authorize(actor)
       const verifyTarget = (room: SuperRoom) => {
-        const ticket = room.tickets.find(item => item.id === ticketId)
-        if (!ticket) throw new Error("Unknown ticket in this workspace")
+        const ticket = requireWorkspaceTicket(room, ticketId)
         if (ticket.sessionId !== sessionId) throw new Error("The ticket's Worker has changed. Reopen the ticket and try again.")
         return ticket
       }
       if (sessionId) {
-        const ticket = verifyTarget(this.#room(uid, workspaceId))
+        const preState = this.#deps.store.get(uid)
+        const preRoom = this.#room(uid, workspaceId)
+        const ticket = verifyTarget(preRoom)
         const workers = await projectWorkers(this.#deps, uid)
-        const { session } = await workers.journal.read(sessionId)
+        const workerSnapshot = await workers.journal.read(sessionId)
+        const { session } = workerSnapshot
         if (session.workspaceId !== ticket.executionWorkspaceId) throw new Error("Worker is outside the ticket workspace")
         const wasArchived = session.archiveState === "archived"
-        await workers.handle(archived ? "_deskfleet/session/archive" : "_deskfleet/session/restore", { sessionId, operationId }, authority)
+        let archivedFrom = ticket.archivedFrom
+        let restoreTo: "backlog" | "completed" | "paused" | undefined
+        if (archived) {
+          if (this.progressBoardEnabled) {
+            const check = assertCanArchiveTicket({
+              actor, room: preRoom, ticket, intents: preState?.intents ?? [], workerSnapshot, expectedVersion, operationId,
+            })
+            if (check.alreadyArchived) return this.#snapshot(uid, workspaceId)
+            archivedFrom = check.archivedFrom
+          } else {
+            if (wasArchived) {
+              if (ticket.lastArchiveOperationId !== operationId) assertTicketVersion(ticket, expectedVersion)
+              return this.#snapshot(uid, workspaceId)
+            }
+            assertTicketVersion(ticket, expectedVersion)
+          }
+        } else {
+          const check = assertCanRestoreTicket({
+            actor, ticket, expectedVersion, operationId, currentlyArchived: wasArchived || Boolean(ticket.archiveState),
+          })
+          if (check.alreadyActive) return this.#snapshot(uid, workspaceId)
+          restoreTo = check.restoreTo
+        }
+        const rpcKey = `${sessionId}:${archived ? "archive" : "restore"}`
+        this.#rpcSessionArchives.add(rpcKey)
+        try {
+          await workers.handle(archived ? "_deskfleet/session/archive" : "_deskfleet/session/restore", { sessionId, operationId }, authority)
+        } finally {
+          this.#rpcSessionArchives.delete(rpcKey)
+        }
         const refreshed = await workers.journal.read(sessionId).catch(() => undefined)
         if (refreshed) this.#workerSessions.set(sessionId, refreshed.session)
         const transitionAt = refreshed?.session.updatedAt ?? new Date().toISOString()
@@ -891,38 +1090,70 @@ export class SuperAgentService {
           const room = roomFor(state, workspaceId)
           const liveTicket = room.tickets.find(item => item.id === ticketId)
           if (!liveTicket) return
+          liveTicket.lastArchiveOperationId = operationId
           if (archived) {
+            liveTicket.archivedFrom = archivedFrom ?? liveTicket.archivedFrom ?? inferLegacyArchiveSource(liveTicket)
             liveTicket.archivedAt = wasArchived ? (liveTicket.archivedAt ?? session.updatedAt ?? transitionAt) : transitionAt
-            liveTicket.updatedAt = liveTicket.archivedAt
+            bumpTicketVersion(liveTicket, liveTicket.archivedAt)
             leaveArchivedTicket(state, room, ticketId)
             releaseTicketAccentOccupancy(room, liveTicket)
           } else {
-            delete liveTicket.archivedAt
-            liveTicket.updatedAt = transitionAt
+            if (this.progressBoardEnabled) {
+              applyRestoredTicketState(liveTicket, restoreTo ?? liveTicket.archivedFrom ?? inferLegacyArchiveSource(liveTicket), transitionAt)
+            } else {
+              delete liveTicket.archiveState
+              delete liveTicket.archivedAt
+              bumpTicketVersion(liveTicket, transitionAt)
+            }
             restoreTicketAccentOccupancy(room, liveTicket)
           }
         })
-      } else await this.#transaction(uid, state => {
-        const room = roomFor(state, workspaceId)
-        const ticket = verifyTarget(room)
-        const now = new Date().toISOString()
-        if (archived) {
-          if (state.intents.some(intent => intent.ticketId === ticketId && ["planned", "working", "uncertain"].includes(intent.phase))) {
-            throw new Error("Worker assignment is still pending. Stop the request or wait for its outcome before archiving.")
+      } else {
+        const mutated = await this.#transaction(uid, state => {
+          const room = roomFor(state, workspaceId)
+          const ticket = verifyTarget(room)
+          const now = new Date().toISOString()
+          if (archived) {
+            if (this.progressBoardEnabled) {
+              const check = assertCanArchiveTicket({
+                actor, room, ticket, intents: state.intents, expectedVersion, operationId,
+              })
+              if (check.alreadyArchived) return false
+              ticket.archivedFrom = check.archivedFrom
+            } else {
+              if (ticket.archiveState === "archived") {
+                if (ticket.lastArchiveOperationId !== operationId) assertTicketVersion(ticket, expectedVersion)
+                return false
+              }
+              assertTicketVersion(ticket, expectedVersion)
+              ticket.archivedFrom = ticket.archivedFrom ?? inferLegacyArchiveSource(ticket)
+            }
+            ticket.lastArchiveOperationId = operationId
+            ticket.archiveState = "archived"
+            ticket.archivedAt = now
+            bumpTicketVersion(ticket, ticket.archivedAt)
+            leaveArchivedTicket(state, room, ticketId)
+            releaseTicketAccentOccupancy(room, ticket)
+            return true
+          } else {
+            const check = assertCanRestoreTicket({
+              actor, ticket, expectedVersion, operationId, currentlyArchived: Boolean(ticket.archiveState),
+            })
+            if (check.alreadyActive) return false
+            ticket.lastArchiveOperationId = operationId
+            if (this.progressBoardEnabled) {
+              applyRestoredTicketState(ticket, check.restoreTo, now)
+            } else {
+              delete ticket.archiveState
+              delete ticket.archivedAt
+              bumpTicketVersion(ticket, now)
+            }
+            restoreTicketAccentOccupancy(room, ticket)
+            return true
           }
-          const wasArchived = ticket.archiveState === "archived"
-          ticket.archiveState = "archived"
-          ticket.archivedAt = wasArchived ? (ticket.archivedAt ?? now) : now
-          ticket.updatedAt = ticket.archivedAt
-          leaveArchivedTicket(state, room, ticketId)
-          releaseTicketAccentOccupancy(room, ticket)
-        } else {
-          delete ticket.archiveState
-          delete ticket.archivedAt
-          ticket.updatedAt = now
-          restoreTicketAccentOccupancy(room, ticket)
-        }
-      })
+        })
+        if (!mutated) return this.#snapshot(uid, workspaceId)
+      }
       this.#feedback.notifySnapshotDirty(uid, workspaceId)
     } else if (method === "_deskfleet/super-agent/archiveFollowUpRun") {
       if (!this.#deps.followUp?.archiveRun) throw new Error("Proactive follow-up is unavailable on this host")
@@ -961,6 +1192,7 @@ export class SuperAgentService {
         workspaceId, messageId,
         text: arg.text === "" && (blocks.length || arg.retry) ? "" : text(arg.text),
         replyTo: arg.replyTo === undefined ? undefined : identifier(arg.replyTo),
+        quotedTicketId: arg.quotedTicketId === undefined ? undefined : identifier(arg.quotedTicketId),
         ...(reEditOf && { reEditOf }),
         command: commandTarget(arg.command),
         timeZone: validTimeZone(arg.timeZone),
@@ -979,7 +1211,7 @@ export class SuperAgentService {
         if (request.replyTo && !room?.messages.some(m => m.id === request.replyTo) && !room?.feedbackItems?.some(f => f.itemId === request.replyTo)) throw new Error("Quoted message is outside this workspace conversation")
         const accepted = room?.messages.find(m => m.id === request.messageId)
         if (arg.retry && !accepted) throw new Error("Unknown message to retry")
-        if (accepted && (accepted.attachmentKeys?.[0] !== key || accepted.text !== request.text || accepted.replyTo !== request.replyTo || accepted.reEditOf !== request.reEditOf)) throw new Error("Message ID already used for a different request")
+        if (accepted && (accepted.attachmentKeys?.[0] !== key || accepted.text !== request.text || accepted.replyTo !== request.replyTo || accepted.quotedTicketId !== request.quotedTicketId || accepted.reEditOf !== request.reEditOf)) throw new Error("Message ID already used for a different request")
         if (!accepted && request.reEditOf) {
           if (!room || !this.#isConfirmedStoppedTurn(room, existing?.intents ?? [], request.reEditOf)) {
             throw new Error("Only a confirmed stopped request can be re-edited")
@@ -1029,28 +1261,44 @@ export class SuperAgentService {
         }
       }
       let unconfirmedRetryError: string | undefined
+      const deliveredRetrySessions: string[] = []
       const accepted = await this.#transaction(uid, state => {
         const room = roomFor(state, workspaceId, this.#defaultExecutorProvider(uid))
         const prior = room.messages.find(message => message.id === request.messageId)
         if (prior) {
           if (prior.role !== "user" || prior.text !== request.text || prior.replyTo !== request.replyTo ||
+            prior.quotedTicketId !== request.quotedTicketId ||
             prior.reEditOf !== request.reEditOf ||
             ((!arg.retry || request.command) && !sameCommandTarget(prior.command, request.command)) ||
             ((!arg.retry || arg.mentions !== undefined) && !isDeepStrictEqual(prior.mentions, request.mentions)) ||
             ((!arg.retry || key !== undefined) && prior.attachmentKeys?.[0] !== key)) throw new Error("Message ID already used for a different request")
           if (arg.retry === true) {
             if (reconciledAlreadySent && prior.state === "assigned") return false
-            this.#checkTicketTarget(room, prior.correctedTicketId ?? ticketOfQuote(room, room.messages.find(item => item.id === prior.replyTo), prior.replyTo))
+            this.#checkMessageTicketTargets(room, prior)
             const recovery = prior.state === "failed" ? dispatchRecovery(room, state.intents).get(prior.id) : undefined
             if (recovery) {
               const configured = this.#deps.providers()
               const toSchedule: DispatchIntent[] = []
               for (const intent of recovery) {
                 const ticket = room.tickets.find(item => item.id === intent.ticketId)!
+                if (hasBlockingPause(classifyTicketWithIntents(ticket, state.intents))) {
+                  throw new BoardPolicyError("invalid_state", "Wait for pause confirmation to settle before retrying dispatch.")
+                }
                 const inspection = retryInspections.get(intent.id)
+                if (inspection?.rotateCreateId && intent.sessionId) {
+                  const deadSessionId = intent.sessionId
+                  intent.sessionId = undefined
+                  intent.workspaceId = undefined
+                  if (ticket.sessionId === deadSessionId) {
+                    ticket.previousSessionIds ??= []
+                    if (!ticket.previousSessionIds.includes(deadSessionId)) ticket.previousSessionIds.push(deadSessionId)
+                    delete ticket.sessionId
+                    delete ticket.executionWorkspaceId
+                  }
+                }
                 if (inspection?.session && !intent.sessionId) {
                   if (!this.#workerSessions.has(inspection.session.id)) this.#workerSessions.set(inspection.session.id, inspection.session)
-                  bindWorker(room, ticket, inspection.session)
+                  bindWorker(room, ticket, inspection.session, { allowReplace: Boolean(intent.resumingFromPaused || intent.replaceSession), resetEventSeq: true })
                   intent.sessionId = inspection.session.id
                   intent.workspaceId = inspection.session.workspaceId
                   ticket.executionWorkspaceId = inspection.session.workspaceId
@@ -1059,7 +1307,15 @@ export class SuperAgentService {
                   intent.phase = "sent"
                   intent.inputId = inspection.inputId
                   intent.error = undefined
-                  if (ticket.status === "blocked") delete ticket.status
+                  rewindTicketSeqForRecoveredDelivery(room, ticket, inspection.snapshot, inspection.inputId)
+                  ticket.stage = "in_progress"
+                  const isRunning = Boolean(inspection.snapshot?.turns.some(activeTurn))
+                  ticket.executionState = isRunning ? "running" : "pending_dispatch"
+                  ticket.status = isRunning ? "working" : "queued"
+                  delete ticket.dispatchError
+                  if (intent.resumingFromPaused) delete ticket.pauseState
+                  bumpTicketVersion(ticket)
+                  if (intent.sessionId) deliveredRetrySessions.push(intent.sessionId)
                   continue
                 }
                 if (inspection?.outcome === "unconfirmed") {
@@ -1077,8 +1333,14 @@ export class SuperAgentService {
                   if (!configured.some(p => p.id === provider)) throw new Error(missingWorkerProvider)
                 }
                 ticket.provider = provider
-                ticket.status = "queued"
+                if (!intent.resumingFromPaused) {
+                  ticket.stage = "in_progress"
+                  ticket.executionState = "pending_dispatch"
+                  ticket.status = "queued"
+                }
+                delete ticket.dispatchError
                 if (ticket.summary === intent.error) ticket.summary = ""
+                bumpTicketVersion(ticket)
                 intent.workerSelection = !intent.sessionId ? effectiveWorkerSelection(room, provider, readOnly) : undefined
                 if (!intent.sessionId && !readOnly && provider === room.provider && room.explicitWorkerMode === true && room.workerSelection?.mode === undefined) {
                   intent.explicitWorkerModeReset = true
@@ -1127,7 +1389,8 @@ export class SuperAgentService {
           throw new Error("Only a confirmed stopped request can be re-edited")
         }
         if (request.replyTo && !room.messages.some(message => message.id === request.replyTo) && !room.feedbackItems?.some(item => item.itemId === request.replyTo)) throw new Error("Quoted message is outside this workspace conversation")
-        this.#checkTicketTarget(room, ticketOfQuote(room, room.messages.find(item => item.id === request.replyTo), request.replyTo))
+        if (request.quotedTicketId && !room.tickets.some(ticket => ticket.id === request.quotedTicketId)) throw new Error("Quoted ticket is outside this workspace conversation")
+        this.#checkMessageTicketTargets(room, request)
         if (request.command) {
           const baseRoom = roomWithArchives(room, this.#workerSessions)
           const expected = superWorkerCommandTarget({ ...baseRoom, messageTicketLinks: resolveRoomMessageLinks(baseRoom), provider: this.#defaultProvider(uid, room), ...(room.feedbackItems?.length ? { feedback: { cursor: 0, previewGeneration: "", items: room.feedbackItems, processes: [] } } : {}) }, request.replyTo)
@@ -1142,7 +1405,7 @@ export class SuperAgentService {
         if (this.#drain.draining && !styleOnly) {
           throw new Error("DeskFleet SA is draining active tasks for self-update; new tasks are temporarily paused.")
         }
-        note(room, request.text, { id: request.messageId, role: "user", state: styleOnly ? "answered" : "routing", replyTo: request.replyTo, ...(request.reEditOf && { reEditOf: request.reEditOf }), actor, revision: 0,
+        note(room, request.text, { id: request.messageId, role: "user", state: styleOnly ? "answered" : "routing", replyTo: request.replyTo, ...(request.quotedTicketId && { quotedTicketId: request.quotedTicketId }), ...(request.reEditOf && { reEditOf: request.reEditOf }), actor, revision: 0,
           ...((style || room.adhdEnabled) && { adhdEnabled: !!room.adhdEnabled }),
           ...(request.timeZone && { clientTimeZone: request.timeZone }),
           ...(request.command && { command: request.command }), ...(request.mentions && { mentions: request.mentions }),
@@ -1158,6 +1421,12 @@ export class SuperAgentService {
       })
       this.#feedback.notifySnapshotDirty(uid, workspaceId, request.messageId)
       if (unconfirmedRetryError) throw new Error(unconfirmedRetryError)
+      if (deliveredRetrySessions.length) {
+        for (const sid of deliveredRetrySessions) {
+          this.#watch(uid, sid)
+          this.#replay(uid, sid)
+        }
+      }
       if (Array.isArray(accepted)) {
         for (const intent of accepted) {
           if (intent.sessionId) this.#watch(uid, intent.sessionId)
@@ -1165,7 +1434,7 @@ export class SuperAgentService {
         }
       } else if (accepted) {
         const roomNow = this.#room(uid, workspaceId)
-        const quotedTicketId = ticketOfQuote(roomNow, roomNow.messages.find(item => item.id === request.replyTo), request.replyTo) ?? roomNow.focusTicketId
+        const quotedTicketId = request.quotedTicketId ?? ticketOfQuote(roomNow, roomNow.messages.find(item => item.id === request.replyTo), request.replyTo) ?? roomNow.focusTicketId
         const autoHandled = !request.command
           ? await this.#automation.handleUserMessage({
               uid, workspaceId, messageId: request.messageId, text: request.text,
@@ -1250,6 +1519,11 @@ export class SuperAgentService {
           scope: parsed.scope ?? defaultScope,
           summary: "",
           provider: this.#defaultProvider(uid, room),
+          stage: "backlog",
+          executionState: "idle",
+          round: 0,
+          stateVersion: 1,
+          sourceMessageId: parsed.messageId,
           updatedAt: new Date().toISOString(),
         }
         allocateTicketAccent(room, ticket, this.#workerSessions)
@@ -1259,6 +1533,325 @@ export class SuperAgentService {
         appendMessageTicketLinks(room, groupIds, ticket.id)
       })
       this.#feedback.notifySnapshotDirty(uid, workspaceId, parsed.messageId)
+    } else if (method === "_deskfleet/super-agent/createBacklogTicket") {
+      if (!this.progressBoardEnabled) throw new BoardPolicyError("forbidden", "Progress board is disabled on this host.")
+      assertHumanBoardActor(actor)
+      const parsed = parseSuperCreateBacklogTicket(value)
+      if (parsed.workspaceId !== workspaceId) throw new Error("Workspace mismatch")
+      await this.#transaction(uid, state => {
+        const room = roomFor(state, workspaceId, this.#defaultExecutorProvider(uid))
+        createBacklogTicketInRoom(room, parsed, this.#defaultProvider(uid, room), (r, t) => allocateTicketAccent(r, t, this.#workerSessions))
+      })
+      this.#feedback.notifySnapshotDirty(uid, workspaceId)
+    } else if (method === "_deskfleet/super-agent/updateBacklogTicket") {
+      if (!this.progressBoardEnabled) throw new BoardPolicyError("forbidden", "Progress board is disabled on this host.")
+      assertHumanBoardActor(actor)
+      const parsed = parseSuperUpdateBacklogTicket(value)
+      if (parsed.workspaceId !== workspaceId) throw new Error("Workspace mismatch")
+      await this.#transaction(uid, state => {
+        const room = roomFor(state, workspaceId, this.#defaultExecutorProvider(uid))
+        updateBacklogTicketInRoom(room, parsed, state.intents)
+      })
+      this.#feedback.notifySnapshotDirty(uid, workspaceId)
+    } else if (method === "_deskfleet/super-agent/pauseTicket") {
+      if (!this.progressBoardEnabled) throw new BoardPolicyError("forbidden", "Progress board is disabled on this host.")
+      assertHumanBoardActor(actor)
+      const parsed = parseSuperPauseTicket(value)
+      if (parsed.workspaceId !== workspaceId) throw new Error("Workspace mismatch")
+      const authorized = await this.#deps.authorize(actor)
+      const pauseReq = await this.#transaction(uid, state => requestTicketPause(state, parsed, authorized))
+      this.#feedback.notifySnapshotDirty(uid, workspaceId)
+      if (!pauseReq.confirmedImmediately && !pauseReq.alreadyRequested) {
+        this.#scheduleTicketPauseTimeout(uid, workspaceId, parsed.ticketId, parsed.operationId)
+        this.#scheduleTicketPause(uid, workspaceId, parsed.ticketId, parsed.operationId, authorized)
+      }
+    } else if (method === "_deskfleet/super-agent/resumeTicket") {
+      if (!this.progressBoardEnabled) throw new BoardPolicyError("forbidden", "Progress board is disabled on this host.")
+      assertHumanBoardActor(actor)
+      const parsed = parseSuperResumeTicket(value)
+      if (parsed.workspaceId !== workspaceId) throw new Error("Workspace mismatch")
+      const authorized = await this.#deps.authorize(actor)
+      const workers = await projectWorkers(this.#deps, uid)
+      const existingState = this.#deps.store.get(uid)
+      const duplicateIntent = existingState?.intents.find(intent =>
+        intent.roomId === workspaceId && intent.ticketId === parsed.ticketId && intent.dispatchRequestId === parsed.operationId && intent.phase !== "withdrawn")
+      if (duplicateIntent) {
+        if (duplicateIntent.phase === "uncertain") await this.#reconcile(uid, duplicateIntent)
+        return this.#snapshot(uid, workspaceId)
+      }
+      const priorUncertainResume = existingState?.intents.findLast(intent =>
+        intent.roomId === workspaceId && intent.ticketId === parsed.ticketId && intent.resumingFromPaused === true && intent.phase === "uncertain")
+      if (priorUncertainResume) {
+        const inspection = await inspectDispatchRetryOutcome(workers, priorUncertainResume, uid)
+        if (inspection.outcome === "unconfirmed") {
+          throw new Error(inspection.error || "Delivery status is still unconfirmed. Inspect the worker session before retrying.")
+        }
+        if (inspection.outcome === "delivered") {
+          const recoveredSessionId = await this.#transaction(uid, state => {
+            const room = roomFor(state, workspaceId)
+            const ticket = room.tickets.find(t => t.id === parsed.ticketId)
+            const live = state.intents.find(i => i.id === priorUncertainResume.id)
+            if (!ticket || !live || live.phase !== "uncertain" || hasBlockingPause(ticket) || ticketLifecycle(ticket, this.#workerSessions).archiveState) return undefined
+            if (inspection.session && !live.sessionId) {
+              if (!this.#workerSessions.has(inspection.session.id)) this.#workerSessions.set(inspection.session.id, inspection.session)
+              bindWorker(room, ticket, inspection.session, { allowReplace: Boolean(live.resumingFromPaused || live.replaceSession), resetEventSeq: true })
+              live.sessionId = inspection.session.id
+              live.workspaceId = inspection.session.workspaceId
+              ticket.executionWorkspaceId = inspection.session.workspaceId
+            }
+            live.phase = "sent"
+            live.inputId = inspection.inputId
+            live.error = undefined
+            rewindTicketSeqForRecoveredDelivery(room, ticket, inspection.snapshot, inspection.inputId)
+            ticket.stage = "in_progress"
+            const isRunning = Boolean(inspection.snapshot?.turns.some(activeTurn))
+            ticket.executionState = isRunning ? "running" : "pending_dispatch"
+            ticket.status = isRunning ? "working" : "queued"
+            delete ticket.dispatchError
+            delete ticket.pauseState
+            bumpTicketVersion(ticket)
+            return live.sessionId
+          })
+          this.#feedback.notifySnapshotDirty(uid, workspaceId)
+          if (recoveredSessionId) {
+            this.#watch(uid, recoveredSessionId)
+            this.#replay(uid, recoveredSessionId)
+          }
+          return this.#snapshot(uid, workspaceId)
+        }
+        await this.#transaction(uid, state => {
+          const live = state.intents.find(i => i.id === priorUncertainResume.id)
+          if (live && live.phase === "uncertain") {
+            live.phase = "failed"
+            live.error = inspection.error || "Previous resume dispatch was rejected."
+          }
+        })
+      }
+      const preRoom = this.#room(uid, workspaceId)
+      const preTicket = requireWorkspaceTicket(preRoom, parsed.ticketId)
+      if (preTicket.archiveState) throw new BoardPolicyError("invalid_state", "Archived tickets must be restored before continuing.")
+      const projected = classifyTicketWithIntents(preTicket, this.#deps.store.get(uid)?.intents ?? [])
+      const resolved = resolveTicketBoardState(projected)
+      if (hasBlockingPause(projected)) {
+        throw new BoardPolicyError("invalid_state", "Wait for pause confirmation to settle before continuing this ticket.")
+      }
+      if (!resolved.isPausedZone) {
+        throw new BoardPolicyError("invalid_state", "Only a confirmed paused ticket can be resumed from the paused zone.")
+      }
+      assertTicketVersion(preTicket, parsed.expectedVersion)
+      const missingDecision = pendingDecisionQuestionForResume(preTicket, parsed.prompt)
+      if (missingDecision) {
+        await this.#transaction(uid, state => {
+          const room = roomFor(state, workspaceId)
+          const ticket = requireWorkspaceTicket(room, parsed.ticketId)
+          if (ticket.lastResumeDecisionOpId === parsed.operationId) return
+          ticket.lastResumeDecisionOpId = parsed.operationId
+          const reply = note(room, missingDecision, { ticketId: ticket.id, sessionId: ticket.sessionId })
+          bumpVisibleSeq(room, reply)
+          room.pendingQuestion = { ticketId: ticket.id, options: [] }
+          room.pendingResumeConfirmation = { ticketIds: [ticket.id], messageId: reply.id, awaitingDecision: true }
+        })
+        this.#feedback.notifySnapshotDirty(uid, workspaceId)
+        return this.#snapshot(uid, workspaceId)
+      }
+      const resumability = await inspectTicketSessionResumability(workers, preTicket)
+      const intentToSchedule = await this.#transaction(uid, state => {
+        const room = roomFor(state, workspaceId, this.#defaultExecutorProvider(uid))
+        const ticket = requireWorkspaceTicket(room, parsed.ticketId)
+        if (state.intents.some(i => i.roomId === workspaceId && i.ticketId === ticket.id && i.dispatchRequestId === parsed.operationId && i.phase !== "withdrawn")) {
+          return undefined
+        }
+        if (ticketLifecycle(ticket, this.#workerSessions).archiveState) {
+          throw new BoardPolicyError("invalid_state", "Archived tickets must be restored before continuing.")
+        }
+        const projectedNow = classifyTicketWithIntents(ticket, state.intents)
+        const resolvedNow = resolveTicketBoardState(projectedNow)
+        if (hasBlockingPause(projectedNow)) {
+          throw new BoardPolicyError("invalid_state", "Wait for pause confirmation to settle before continuing this ticket.")
+        }
+        if (!resolvedNow.isPausedZone) {
+          throw new BoardPolicyError("invalid_state", "Only a confirmed paused ticket can be resumed from the paused zone.")
+        }
+        assertTicketVersion(ticket, parsed.expectedVersion)
+        const priorPauseState = ticket.pauseState ? { ...ticket.pauseState } : undefined
+        const priorAcceptance = ticket.latestAcceptance
+        const priorAcceptanceMessageId = ticket.acceptanceMessageId
+        const basePrompt = parsed.prompt?.trim()
+          || `继续原事项「${ticket.title}」：${ticket.latestAcceptance || ticket.scope}`
+        const prompt = resumability.resumable
+          ? basePrompt
+          : buildReplacementSessionPrompt(ticket, basePrompt, resumability.reason)
+        const sourceMsg = note(room, basePrompt, {
+          id: `resume:${parsed.operationId}`,
+          role: "user",
+          state: "assigned",
+          ticketId: ticket.id,
+          quotedTicketId: ticket.id,
+          actor: authorized,
+          revision: 0,
+        })
+        const claim = prepareTicketClaimForRound({
+          ticket,
+          sourceMessageId: sourceMsg.id,
+          dispatchRequestId: parsed.operationId,
+          acceptanceUpdate: parsed.acceptanceUpdate,
+          resumingFromPaused: true,
+          intents: state.intents,
+        })
+        if (claim.duplicate) return undefined
+        const provider = resumability.resumable
+          ? (ticket.provider || this.#defaultProvider(uid, room))
+          : this.#defaultProvider(uid, room)
+        const intent: DispatchIntent = {
+          id: randomUUID(),
+          roomId: workspaceId,
+          messageId: sourceMsg.id,
+          ticketId: ticket.id,
+          actor: authorized,
+          provider,
+          workerSelection: !resumability.resumable ? effectiveWorkerSelection(room, provider, ticket.readOnly === true) : undefined,
+          ...(ticket.readOnly ? { readOnly: true } : {}),
+          sessionId: resumability.resumable ? ticket.sessionId : undefined,
+          workspaceId: resumability.resumable ? ticket.executionWorkspaceId : undefined,
+          prompt,
+          createId: randomUUID(),
+          submitId: randomUUID(),
+          operation: "submit",
+          priorTicketStatus: ticket.status ?? null,
+          priorStage: "in_progress",
+          priorExecutionState: "paused",
+          ...(priorPauseState ? { priorPauseState } : {}),
+          priorAcceptance,
+          priorAcceptanceMessageId,
+          round: claim.round,
+          roundId: claim.roundId,
+          dispatchRequestId: parsed.operationId,
+          resumingFromPaused: true,
+          ...(!resumability.resumable ? { replaceSession: true } : {}),
+          phase: "planned",
+        }
+        state.intents.push(intent)
+        note(room, ticket.title, { kind: "dispatch", ticketId: ticket.id, sessionId: intent.sessionId, sourceMessageId: sourceMsg.id, reason: "User resumed paused ticket." })
+        return intent
+      })
+      this.#feedback.notifySnapshotDirty(uid, workspaceId)
+      if (intentToSchedule) {
+        if (intentToSchedule.sessionId) this.#watch(uid, intentToSchedule.sessionId)
+        this.#scheduleDispatch(uid, intentToSchedule)
+      }
+    } else if (method === "_deskfleet/super-agent/retryTicketDispatch") {
+      if (!this.progressBoardEnabled) throw new BoardPolicyError("forbidden", "Progress board is disabled on this host.")
+      assertHumanBoardActor(actor)
+      const parsed = parseSuperRetryTicketDispatch(value)
+      if (parsed.workspaceId !== workspaceId) throw new Error("Workspace mismatch")
+      const authorized = await this.#deps.authorize(actor)
+      const stateNow = this.#deps.store.get(uid)
+      const roomNow = this.#room(uid, workspaceId)
+      const ticketNow = requireWorkspaceTicket(roomNow, parsed.ticketId)
+      if (ticketNow.lastRetryOperationId === parsed.operationId) {
+        return this.#snapshot(uid, workspaceId)
+      }
+      if (ticketNow.archiveState) throw new BoardPolicyError("invalid_state", "Archived tickets cannot retry dispatch.")
+      const projectedRetryNow = classifyTicketWithIntents(ticketNow, stateNow?.intents ?? [])
+      const resolvedRetryNow = resolveTicketBoardState(projectedRetryNow)
+      if (hasBlockingPause(projectedRetryNow)) {
+        throw new BoardPolicyError("invalid_state", "Wait for pause confirmation to settle before retrying dispatch.")
+      }
+      assertTicketVersion(ticketNow, parsed.expectedVersion)
+      const targetIntent = latestRetryableDispatchIntent(ticketNow, stateNow?.intents ?? [], workspaceId)
+      if (!targetIntent || (resolvedRetryNow.executionState !== "dispatch_failed" && !(resolvedRetryNow.isPausedZone && targetIntent.resumingFromPaused === true))) {
+        throw new BoardPolicyError("invalid_state", "No failed or unconfirmed dispatch found for this ticket.")
+      }
+      const workers = await projectWorkers(this.#deps, uid)
+      const inspection = await inspectDispatchRetryOutcome(workers, targetIntent, uid)
+      if (inspection.outcome === "unconfirmed") {
+        await this.#transaction(uid, state => {
+          const live = state.intents.find(i => i.id === targetIntent.id)
+          if (live) {
+            live.phase = "uncertain"
+            live.error = inspection.error || "Delivery status is still unconfirmed. Inspect the worker session before retrying."
+          }
+        })
+        this.#feedback.notifySnapshotDirty(uid, workspaceId)
+        throw new Error(inspection.error || "Delivery status is still unconfirmed. Inspect the worker session before retrying.")
+      }
+      const retryOutcome = await this.#transaction(uid, state => {
+        const room = roomFor(state, workspaceId, this.#defaultExecutorProvider(uid))
+        const ticket = requireWorkspaceTicket(room, parsed.ticketId)
+        if (ticket.lastRetryOperationId === parsed.operationId) return { kind: "noop" as const }
+        if (ticketLifecycle(ticket, this.#workerSessions).archiveState) {
+          throw new BoardPolicyError("invalid_state", "Archived tickets cannot retry dispatch.")
+        }
+        const projectedRetryTx = classifyTicketWithIntents(ticket, state.intents)
+        const resolvedRetryTx = resolveTicketBoardState(projectedRetryTx)
+        if (hasBlockingPause(projectedRetryTx)) {
+          throw new BoardPolicyError("invalid_state", "Wait for pause confirmation to settle before retrying dispatch.")
+        }
+        assertTicketVersion(ticket, parsed.expectedVersion)
+        const latestLive = latestRetryableDispatchIntent(ticket, state.intents, workspaceId)
+        if (!latestLive || latestLive.id !== targetIntent.id || (resolvedRetryTx.executionState !== "dispatch_failed" && !(resolvedRetryTx.isPausedZone && latestLive.resumingFromPaused === true))) {
+          throw new BoardPolicyError("invalid_state", "This dispatch is already being processed or settled.")
+        }
+        const live = latestLive
+        ticket.lastRetryOperationId = parsed.operationId
+        if (inspection.rotateCreateId && live.sessionId) {
+          const deadSessionId = live.sessionId
+          live.sessionId = undefined
+          live.workspaceId = undefined
+          if (ticket.sessionId === deadSessionId) {
+            ticket.previousSessionIds ??= []
+            if (!ticket.previousSessionIds.includes(deadSessionId)) ticket.previousSessionIds.push(deadSessionId)
+            delete ticket.sessionId
+            delete ticket.executionWorkspaceId
+          }
+        }
+        if (inspection.session && !live.sessionId) {
+          if (!this.#workerSessions.has(inspection.session.id)) this.#workerSessions.set(inspection.session.id, inspection.session)
+          bindWorker(room, ticket, inspection.session, { allowReplace: Boolean(live.resumingFromPaused || live.replaceSession), resetEventSeq: true })
+          live.sessionId = inspection.session.id
+          live.workspaceId = inspection.session.workspaceId
+          ticket.executionWorkspaceId = inspection.session.workspaceId
+        }
+        if (inspection.outcome === "delivered") {
+          live.phase = "sent"
+          live.inputId = inspection.inputId
+          live.error = undefined
+          rewindTicketSeqForRecoveredDelivery(room, ticket, inspection.snapshot, inspection.inputId)
+          ticket.stage = "in_progress"
+          const isRunning = Boolean(inspection.snapshot?.turns.some(activeTurn))
+          ticket.executionState = isRunning ? "running" : "pending_dispatch"
+          ticket.status = isRunning ? "working" : "queued"
+          delete ticket.dispatchError
+          delete ticket.pauseState
+          bumpTicketVersion(ticket)
+          const orig = room.messages.find(m => m.id === live.messageId)
+          if (orig) { orig.state = "assigned"; orig.reason = "The worker journal confirmed receipt."; orig.failureCode = undefined; orig.retryable = undefined }
+          return { kind: "delivered" as const, sessionId: live.sessionId }
+        }
+        if (inspection.rotateCreateId && !live.sessionId) live.createId = randomUUID()
+        if (inspection.rotateSubmitId) live.submitId = randomUUID()
+        live.actor = authorized
+        live.phase = "planned"
+        live.error = undefined
+        if (!live.resumingFromPaused) {
+          ticket.stage = "in_progress"
+          ticket.executionState = "pending_dispatch"
+          ticket.status = "queued"
+        }
+        delete ticket.dispatchError
+        bumpTicketVersion(ticket)
+        const orig = room.messages.find(m => m.id === live.messageId)
+        if (orig) { orig.state = "assigned"; orig.reason = undefined; orig.failureCode = undefined; orig.retryable = undefined }
+        return { kind: "schedule" as const, intent: live }
+      })
+      if (retryOutcome.kind !== "noop") this.#feedback.notifySnapshotDirty(uid, workspaceId)
+      if (retryOutcome.kind === "delivered" && retryOutcome.sessionId) {
+        this.#watch(uid, retryOutcome.sessionId)
+        this.#replay(uid, retryOutcome.sessionId)
+      } else if (retryOutcome.kind === "schedule") {
+        if (retryOutcome.intent.sessionId) this.#watch(uid, retryOutcome.intent.sessionId)
+        this.#scheduleDispatch(uid, retryOutcome.intent)
+      }
     } else throw new Error("Unknown workspace agent operation")
     return this.#snapshot(uid, workspaceId)
   }
@@ -1266,6 +1859,14 @@ export class SuperAgentService {
   #checkTicketTarget(room: SuperRoom, id: string | undefined) {
     const ticket = id && room.tickets.find(item => item.id === id)
     if (ticket && ticketLifecycle(ticket, this.#workerSessions).archiveState) throw new Error(archivedTicketError)
+  }
+
+  #checkMessageTicketTargets(room: SuperRoom, ref: { correctedTicketId?: string; quotedTicketId?: string; replyTo?: string }) {
+    this.#checkTicketTarget(room, ref.correctedTicketId)
+    this.#checkTicketTarget(room, ref.quotedTicketId)
+    if (ref.replyTo) {
+      this.#checkTicketTarget(room, ticketOfQuote(room, room.messages.find(item => item.id === ref.replyTo), ref.replyTo))
+    }
   }
 
   #isConfirmedStoppedTurn(room: SuperRoom, intents: DispatchIntent[], sourceMessageId: string): boolean {
@@ -1321,7 +1922,7 @@ export class SuperAgentService {
       let measurement: SuperRoom["coordinatorMeasurement"]
       let routeFailed = false
       try {
-        this.#checkTicketTarget(room, message.correctedTicketId ?? ticketOfQuote(room, room.messages.find(item => item.id === message.replyTo), message.replyTo))
+        this.#checkMessageTicketTargets(room, message)
         const actor = await this.#deps.authorize(message.actor)
         const workers = await projectWorkers(this.#deps, uid)
         const workspaces = await this.#deps.workspaces(uid)
@@ -1343,7 +1944,7 @@ export class SuperAgentService {
           const { decision, historicalWorkspace } = await resolveWorkerTarget({
             target: reference.target, prompt, actor, providers, registration: this.#deps.registration?.(), workers: workers, room,
             projects: workspaces, workspaces: workspaceId === null ? await this.#deps.workspaces(uid, true) : workspaces,
-            quotedTicketId: ticketOfQuote(room, quoted), correctedTicketId: message.correctedTicketId, quoteText: quoted?.text,
+            quotedTicketId: message.quotedTicketId ?? ticketOfQuote(room, quoted), correctedTicketId: message.correctedTicketId, quoteText: quoted?.text,
           })
           const historical = new Map<string, AgentSessionRecord>()
           const sessionId = reference.target.sessionId
@@ -1398,7 +1999,10 @@ export class SuperAgentService {
               }
             })()
           : undefined
-        const context = frontendContext(room, message, workspaces, providers, history, routeSchedules, followUpCtx)
+        const context = frontendContext(room, message, workspaces, providers, history, routeSchedules, followUpCtx, {
+          progressBoardEnabled: this.progressBoardEnabled,
+          intents: this.#deps.store.get(uid)?.intents ?? [],
+        })
         const keys = attachedKeys(room, message)
         const references = selectedReferences(message.mentions)
         if (keys.length || references.length) {
@@ -1419,11 +2023,15 @@ export class SuperAgentService {
         const evidence = createSuperEvidence({
           listRoots: async id => knownWorkspace(await this.#deps.workspaces(uid), id).roots,
           readTicket: async id => {
-            const t = this.#room(uid, workspaceId).tickets.find(t => t.id === id)
+            const latestRoom = this.#room(uid, workspaceId)
+            const t = latestRoom.tickets.find(t => t.id === id)
             if (!t) throw new Error("Unknown ticket")
             if (t.archiveState) throw new Error(archivedTicketError)
-            const { title, scope, readOnly, latestAcceptance, summary, status, sessionId, lastEventSeq, historySources, referenceTicketId } = t
-            return JSON.stringify({ title, scope, ...(readOnly ? { readOnly: true } : {}), latestAcceptance, summary, status, sessionId, lastEventSeq, historySources, referenceTicketId })
+            return buildBoardEvidenceTicket(latestRoom, t, this.#deps.store.get(uid)?.intents ?? [])
+          },
+          readBacklog: async () => {
+            const latestRoom = this.#room(uid, workspaceId)
+            return buildBoardEvidenceBacklog(latestRoom, this.#deps.store.get(uid)?.intents ?? [])
           },
           readHistory: async (id, after) => {
             const snapshot = await workers.journal.read(id)
@@ -1499,6 +2107,7 @@ export class SuperAgentService {
         if (decision.actions.every(action => action.kind === "answer" || action.kind === "clarify")) route.phase = "replying"
         const turnIds = new Map<string, string>(), legacy = new Map<string, AgentSessionRecord>()
         const scheduleResults = new Map<number, ScheduleExecutionResult>()
+        const resumeChecks = new Map<string, { resumable: boolean; reason?: string }>()
         for (const [index, action] of decision.actions.entries()) {
           if (action.kind === "schedule") {
             if (!scheduleHost) throw new Error("Scheduled tasks are unavailable on this machine")
@@ -1514,17 +2123,44 @@ export class SuperAgentService {
             const workspace = knownWorkspace(workspaces, workspaceId)
             legacy.set(action.sessionId, await inspectHistoricalWorker(workers, action.sessionId, workspace, actor))
           }
-          if (action.kind === "stop" || action.kind === "continue" && action.delivery === "steer") {
+          if (action.kind === "continue") {
             const ticket = room.tickets.find(item => item.id === action.ticketId)
-            if (!ticket?.sessionId) throw new Error("Ticket has no active worker to interrupt")
-            const snapshot = await workers.journal.read(ticket.sessionId)
-            if (snapshot.session.workspaceId !== ticket.executionWorkspaceId) throw new Error("Worker workspace changed")
-            const active = snapshot.turns.findLast(activeTurn)
-            if (!active) throw new HistoricalSessionUnavailable(ticket.sessionId, "The worker has no active turn to interrupt")
-            turnIds.set(ticket.id, active.id)
+            if (ticket && (ticket.status === "stopped" || ticket.executionState === "paused")) {
+              const check = await inspectTicketSessionResumability(workers, ticket)
+              resumeChecks.set(ticket.id, { resumable: check.resumable, reason: check.reason })
+            }
+          }
+          if (action.kind === "deliver") {
+            const ticket = room.tickets.find(item => item.id === action.ticketId)
+            if (ticket?.sessionId) {
+              const snapshot = await workers.journal.read(ticket.sessionId).catch(() => undefined)
+              if (snapshot && (snapshot.turns.some(activeTurn) || snapshot.inputs.some(inp => inp.state === "pending" || inp.state === "dispatching"))) {
+                throw new PolicyRejectionError("Cannot record delivery while a Worker turn or queued input is still active on this ticket.")
+              }
+            }
+          }
+          if ((action.kind === "stop" && !this.progressBoardEnabled) || (action.kind === "continue" && action.delivery === "steer")) {
+            const ticket = room.tickets.find(item => item.id === action.ticketId)
+            if (ticket?.sessionId) {
+              const snapshot = await workers.journal.read(ticket.sessionId).catch(() => undefined)
+              if (snapshot && snapshot.session.workspaceId !== ticket.executionWorkspaceId) throw new Error("Worker workspace changed")
+              const active = snapshot?.turns.findLast(activeTurn)
+              if (active) {
+                turnIds.set(ticket.id, active.id)
+              } else if (action.kind === "continue" && action.delivery === "steer") {
+                // Session 145 fix: do not crash when steer targets a session whose active turn already ended.
+                action.delivery = "backlog"
+              } else if (action.kind === "stop") {
+                throw new HistoricalSessionUnavailable(ticket.sessionId, "The worker has no active turn to interrupt")
+              }
+            } else if (action.kind === "continue" && action.delivery === "steer") {
+              action.delivery = "backlog"
+            } else if (action.kind === "stop") {
+              throw new Error("Ticket has no active worker to interrupt")
+            }
           }
         }
-        await this.#apply(uid, room.workspaceId, messageId, revision, decision, actor, workspaces, providers, legacy, turnIds, historySources, measurement, undefined, scheduleResults)
+        await this.#apply(uid, room.workspaceId, messageId, revision, decision, actor, workspaces, providers, legacy, turnIds, historySources, measurement, undefined, scheduleResults, resumeChecks)
       } catch (error) {
         if (signal.aborted) return
         routeFailed = await this.#transaction(uid, state => {
@@ -1532,9 +2168,36 @@ export class SuperAgentService {
           const current = failedRoom.messages.find(item => item.id === messageId)
           if (current?.state !== "routing" || current.revision !== revision) return false
           if (measurement) failedRoom.coordinatorMeasurement = measurement
+          // Session 145 fix: when stopped/paused resume policy blocks an implicit continue, turn into a clean
+          // clarification asking the user to confirm (0 dispatches, NO failed state, NO model-switch hint).
+          if (error instanceof StoppedResumeBlockedError) {
+            const clarify = buildStoppedResumeClarifyReply(failedRoom, error.ticketIds)
+            const reply = note(failedRoom, clarify.text, {
+              ticketId: clarify.ticketId,
+              sourceMessageId: current.id,
+              options: clarify.options,
+            })
+            bumpVisibleSeq(failedRoom, reply)
+            current.state = "answered"
+            current.reason = "Explicit confirmation required before resuming stopped/paused ticket(s)."
+            current.failureCode = undefined
+            current.retryable = undefined
+            failedRoom.pendingResumeConfirmation = {
+              ticketIds: [...error.ticketIds],
+              messageId: reply.id,
+              options: clarify.options,
+            }
+            if (clarify.ticketId) {
+              failedRoom.pendingQuestion = { ticketId: clarify.ticketId, options: clarify.options }
+            }
+            return true
+          }
+          const isStoppedResumeError = error instanceof PolicyRejectionError && error.message === stoppedTicketContinuationError
+          const isPolicyError = error instanceof PolicyRejectionError || error instanceof BoardPolicyError
           current.state = "failed"
           current.reason = errorText(error)
-          current.retryable = true
+          current.failureCode = isStoppedResumeError ? "stopped_resume_required" : isPolicyError ? "policy_rejected" : undefined
+          current.retryable = isPolicyError ? false : true
           if (historySources.length) current.historySources = historySources
           if (error instanceof HistoricalSessionUnavailable) current.sessionId = error.sessionId
           bumpVisibleSeq(failedRoom, current)
@@ -1549,19 +2212,25 @@ export class SuperAgentService {
 
   async #apply(uid: string, workspaceId: SuperWorkspaceId, messageId: string, revision: number | undefined, decision: SuperRouteResult,
     actor: AgentActor, catalog: SuperWorkspace[], providers: ReturnType<Dependencies["providers"]>,
-    historical: Map<string, AgentSessionRecord>, turns: Map<string, string>, historySources: SuperHistorySource[], measurement?: SuperRoom["coordinatorMeasurement"], direct?: { sessionId: string; prompt: string }, scheduleResults?: Map<number, ScheduleExecutionResult>) {
+    historical: Map<string, AgentSessionRecord>, turns: Map<string, string>, historySources: SuperHistorySource[], measurement?: SuperRoom["coordinatorMeasurement"], direct?: { sessionId: string; prompt: string }, scheduleResults?: Map<number, ScheduleExecutionResult>, resumeChecks?: Map<string, { resumable: boolean; reason?: string }>) {
     const next = await this.#transaction(uid, state => {
       const room = roomFor(state, workspaceId)
       const source = room.messages.find(message => message.id === messageId)
-        const schedule: { intents: DispatchIntent[]; handoff?: { workspaceId: string; messageId: string }; feedbackItems: SuperFeedbackItem[] } = { intents: [], feedbackItems: [] }
+      const schedule: {
+        intents: DispatchIntent[]
+        pauses: { ticketId: string; operationId: string }[]
+        handoff?: { workspaceId: string; messageId: string }
+        feedbackItems: SuperFeedbackItem[]
+      } = { intents: [], pauses: [], feedbackItems: [] }
       if (source?.state !== "routing" || source.revision !== revision) return schedule
-      this.#checkTicketTarget(room, source.correctedTicketId ?? ticketOfQuote(room, room.messages.find(item => item.id === source.replyTo), source.replyTo))
+      this.#checkMessageTicketTargets(room, source)
       if (measurement) room.coordinatorMeasurement = measurement
       if (!decision.actions.length) throw new Error("The front desk could not determine a response")
       source.historySources = historySources.length ? historySources : undefined
       const chosen = new Set<string>()
-      const split = decision.actions.filter(action => ["create", "continue", "stop"].includes(action.kind)).length > 1
+      const split = decision.actions.filter(action => ["create", "claim", "continue", "stop"].includes(action.kind)).length > 1
       let question: SuperRoom["pendingQuestion"]
+      let nextResumeConfirmation: SuperRoom["pendingResumeConfirmation"]
       for (const [actionIndex, action] of decision.actions.entries()) {
         if (action.kind === "schedule") {
           const outcome = scheduleResults?.get(actionIndex)
@@ -1610,9 +2279,104 @@ export class SuperAgentService {
           bumpVisibleSeq(room, reply)
           if (ticket) chosen.add(ticket.id)
           if (ticket && action.options?.length) question = { ticketId: ticket.id, options: [...action.options], optionDisposition: action.optionDisposition }
+          if (action.kind === "clarify") {
+            const explicitResumeIds = action.resumeTicketIds?.filter(id => room.tickets.some(t => t.id === id && (t.status === "stopped" || t.executionState === "paused")))
+            if (explicitResumeIds?.length) {
+              nextResumeConfirmation = { ticketIds: explicitResumeIds, messageId: reply.id, ...(action.options?.length ? { options: [...action.options] } : {}) }
+            } else if (ticket && (ticket.status === "stopped" || ticket.executionState === "paused") && action.options?.some(opt => hasExplicitResumeIntent(opt))) {
+              nextResumeConfirmation = { ticketIds: [ticket.id], messageId: reply.id, options: [...action.options] }
+            }
+          }
           continue
         }
-        if (action.kind !== "create" && action.kind !== "continue" && action.kind !== "stop") throw new Error("Unknown routing action")
+        if (action.kind === "record_backlog") {
+          const { ticket: backlogTicket } = createBacklogTicketInRoom(
+            room,
+            {
+              workspaceId,
+              requestId: `oa:${source.id}:${actionIndex}`,
+              title: text(action.title),
+              scope: text(action.scope),
+              ...(action.acceptance ? { acceptance: text(action.acceptance) } : {}),
+              sourceMessageId: source.id,
+            },
+            this.#defaultProvider(uid, room),
+            (r, t) => allocateTicketAccent(r, t, this.#workerSessions),
+          )
+          chosen.add(backlogTicket.id)
+          const reply = note(room, `已在 Backlog 记录事项「${backlogTicket.title}」（暂不派工）。`, {
+            ticketId: backlogTicket.id,
+            sourceMessageId: source.id,
+          })
+          bumpVisibleSeq(room, reply)
+          continue
+        }
+        if (action.kind === "deliver") {
+          if (!ticket) throw new Error("Delivering requires a ticket")
+          const projectedDeliver = classifyTicketWithIntents(ticket, state.intents)
+          const resolvedDeliver = resolveTicketBoardState(projectedDeliver)
+          if (
+            resolvedDeliver.column !== "in_progress"
+            || resolvedDeliver.isPausedZone
+            || hasBlockingPause(projectedDeliver)
+            || resolvedDeliver.executionState === "dispatch_failed"
+            || hasOtherLiveRoundIntents(state, ticket)
+          ) {
+            throw new PolicyRejectionError("Only an active in-progress ticket with no running dispatch can record delivery.")
+          }
+          const delivery = recordTicketDeliveryAndComplete(ticket, {
+            summary: action.summary,
+            evidence: action.evidence,
+            humanChecks: action.humanChecks,
+            sourceMessageId: source.id,
+          })
+          chosen.add(ticket.id)
+          const reply = note(room, `「${ticket.title}」第 ${delivery.round} 轮已记录交付并转入 Completed：${delivery.summary}`, {
+            ticketId: ticket.id,
+            sessionId: ticket.sessionId,
+            sourceMessageId: source.id,
+          })
+          bumpVisibleSeq(room, reply)
+          continue
+        }
+        if (action.kind === "stop" && this.progressBoardEnabled) {
+          if (!ticket) throw new Error("Stopping requires a ticket")
+          const projected = classifyTicketWithIntents(ticket, state.intents)
+          const resolved = resolveTicketBoardState(projected)
+          if (resolved.isPausedZone) {
+            const reply = note(room, `「${ticket.title}」已处于暂停状态。`, { ticketId: ticket.id, sessionId: ticket.sessionId, sourceMessageId: source.id })
+            bumpVisibleSeq(room, reply)
+            chosen.add(ticket.id)
+            continue
+          }
+          if (resolved.stage !== "in_progress") {
+            const reply = note(room, `「${ticket.title}」当前没有运行中的执行轮次。`, { ticketId: ticket.id, sessionId: ticket.sessionId, sourceMessageId: source.id })
+            bumpVisibleSeq(room, reply)
+            chosen.add(ticket.id)
+            continue
+          }
+          const operationId = `oa-pause:${source.id}:${actionIndex}`
+          const pauseReq = requestTicketPause(state, { workspaceId, ticketId: ticket.id, operationId, reason: action.prompt }, actor)
+          chosen.add(ticket.id)
+          if (!pauseReq.confirmedImmediately && !pauseReq.alreadyRequested) {
+            schedule.pauses.push({ ticketId: ticket.id, operationId })
+          }
+          const reply = note(room, pauseReq.confirmedImmediately ? `已暂停事项「${ticket.title}」。` : `正在暂停事项「${ticket.title}」，等待相关执行确认停止。`, {
+            ticketId: ticket.id,
+            sessionId: ticket.sessionId,
+            sourceMessageId: source.id,
+          })
+          bumpVisibleSeq(room, reply)
+          continue
+        }
+        if (action.kind !== "create" && action.kind !== "claim" && action.kind !== "continue" && action.kind !== "stop") throw new Error("Unknown routing action")
+        const dispatchRequestId = `dispatch:${source.id}:${actionIndex}`
+        let resumingFromPaused = false
+        let replaceSession = false
+        let replacementReason: string | undefined
+        let claimRound: { round: number; roundId: string; duplicate: boolean } | undefined
+        const priorStage = ticket ? classifyTicketWithIntents(ticket, state.intents).stage : undefined
+        const priorExecutionState = ticket ? classifyTicketWithIntents(ticket, state.intents).executionState : undefined
         if (action.kind === "create") {
           const old = action.sessionId ? historical.get(action.sessionId) : undefined
           if (old && !this.#workerSessions.has(old.id)) this.#workerSessions.set(old.id, old)
@@ -1622,14 +2386,24 @@ export class SuperAgentService {
           if (action.sessionId && (!old || ownedByAnother || state.rooms.some(r => r.tickets.some(t => t.sessionId === action.sessionId)))) throw new Error("Historical session is already assigned. Continue its existing ticket.")
           const provider = old?.provider || action.provider || this.#defaultProvider(uid, room)
           if (action.provider && !providers.some(p => p.id === action.provider)) throw new Error("Unknown worker provider")
+          const nowIso = new Date().toISOString()
+          // All new tickets start at Backlog, then are claimed into in_progress with persisted dispatchRequestId.
           ticket = {
             id: randomUUID(), title: text(action.title), scope: text(action.scope), summary: "",
             ...(action.readOnly ? { readOnly: true } : {}),
-            provider, status: "queued", historySources: source.historySources, updatedAt: new Date().toISOString(), referenceTicketId: ticket?.id,
+            provider, stage: "backlog", executionState: "idle", round: 0, stateVersion: 1,
+            sourceMessageId: source.id,
+            historySources: source.historySources, updatedAt: nowIso, referenceTicketId: ticket?.id,
             sessionId: old?.id, executionWorkspaceId: old?.workspaceId, lastEventSeq: old?.lastEventSeq,
           }
           allocateTicketAccent(room, ticket, this.#workerSessions)
           room.tickets.push(ticket)
+          claimRound = prepareTicketClaimForRound({
+            ticket,
+            sourceMessageId: source.id,
+            dispatchRequestId,
+            intents: state.intents,
+          })
           const discussionIds = resolveCreateDiscussionLinks(room, source, action)
           if (discussionIds.length) appendMessageTicketLinks(room, discussionIds, ticket.id)
         }
@@ -1639,23 +2413,76 @@ export class SuperAgentService {
           ticket.provider = source.command.provider
         }
         if (direct && ticket.sessionId !== direct.sessionId) throw new Error("The selected ticket no longer points to that worker.")
-        if (!ticket.sessionId && !source.command && !providers.some(p => p.id === ticket.provider)) ticket.provider = this.#defaultProvider(uid, room)
         if (source.correctedTicketId && ticket.id !== source.correctedTicketId) throw new Error("Routing disagreed with the user's correction. No work was sent.")
         if (chosen.has(ticket.id) && schedule.intents.some(intent => intent.ticketId === ticket!.id)) throw new Error("Duplicate worker action for a ticket")
         const originalText = direct?.prompt ?? superTaskText(source)
         const quoted = source.replyTo ? room.messages.find(m => m.id === source.replyTo) : undefined
-        if (action.kind === "continue" && ticket.status === "stopped") {
-          const quote = source.correctedTicketId ? { ticketId: source.correctedTicketId } : quoted ? { ticketId: ticketOfQuote(room, quoted) } : undefined
-          if (!allowsStoppedResume(originalText, room.pendingQuestion, room.focusTicketId, quote, ticket.id)) {
-            throw new Error(stoppedTicketContinuationError)
+        const projectedTicket = classifyTicketWithIntents(ticket, state.intents)
+        const resolvedTicket = resolveTicketBoardState(projectedTicket)
+        const priorPauseState = ticket.pauseState ? { ...ticket.pauseState } : undefined
+        const priorTicketStatus = action.kind === "create" ? undefined : ticket.status ?? null
+        if (action.kind === "claim") {
+          if (hasBlockingPause(projectedTicket)) {
+            throw new PolicyRejectionError("This ticket is pausing or waiting for stop confirmation and cannot accept a new dispatch.")
           }
+          if (ticket.status === "stopped" || resolvedTicket.isPausedZone) {
+            throw new StoppedResumeBlockedError([ticket.id])
+          }
+          if (resolvedTicket.column !== "backlog") {
+            throw new PolicyRejectionError("Only Backlog tickets can be claimed; use continue for active or Completed tickets.")
+          }
+        }
+        if (action.kind === "continue" && (ticket.status === "stopped" || resolvedTicket.isPausedZone)) {
+          const quote = source.correctedTicketId
+            ? { ticketId: source.correctedTicketId }
+            : source.quotedTicketId
+              ? { ticketId: source.quotedTicketId }
+              : quoted ? { ticketId: ticketOfQuote(room, quoted) } : undefined
+          if (!allowsStoppedResume(originalText, room.pendingQuestion, room.focusTicketId, quote, ticket.id, room.pendingResumeConfirmation)) {
+            throw new PolicyRejectionError(stoppedTicketContinuationError)
+          }
+          if (ticket.pauseState?.pendingDecision) {
+            const stripped = originalText.replace(/(?:请)?(?:继续|恢复|重启|重跑|确认|好的|可以|同意|执行|原事项|这个事项|这张卡|pause|resume|continue|confirm|yes|ok)[\s，,。！!、.]*/giu, "").trim()
+            if (!stripped) {
+              const missingQuestion = pendingDecisionQuestionForResume(ticket, undefined)
+              if (missingQuestion) {
+                const reply = note(room, missingQuestion, { ticketId: ticket.id, sessionId: ticket.sessionId, sourceMessageId: source.id })
+                bumpVisibleSeq(room, reply)
+                chosen.add(ticket.id)
+                question = { ticketId: ticket.id, options: [] }
+                nextResumeConfirmation = { ticketIds: [ticket.id], messageId: reply.id, awaitingDecision: true }
+                continue
+              }
+            }
+          }
+          resumingFromPaused = true
+          const check = resumeChecks?.get(ticket.id)
+          if (ticket.sessionId && check && !check.resumable) {
+            replaceSession = true
+            replacementReason = check.reason
+          }
+        }
+        if ((!ticket.sessionId || replaceSession) && !source.command && !providers.some(p => p.id === ticket.provider)) {
+          ticket.provider = this.#defaultProvider(uid, room)
         }
         chosen.add(ticket.id)
         const priorAcceptance = ticket.latestAcceptance
         const priorAcceptanceMessageId = ticket.acceptanceMessageId
-        if (action.kind === "continue" && action.acceptanceUpdate) {
+        if ((action.kind === "continue" || action.kind === "claim") && action.acceptanceUpdate) {
           ticket.latestAcceptance = text(action.acceptanceUpdate)
           ticket.acceptanceMessageId = source.id
+        }
+        if (action.kind === "claim" || action.kind === "continue") {
+          claimRound = prepareTicketClaimForRound({
+            ticket,
+            sourceMessageId: source.id,
+            dispatchRequestId,
+            acceptanceUpdate: action.acceptanceUpdate ? text(action.acceptanceUpdate) : undefined,
+            rework: action.kind === "continue" && (action.rework === true || resolvedTicket.stage === "completed"),
+            resumingFromPaused,
+            intents: state.intents,
+          })
+          if (claimRound.duplicate) continue
         }
         const workerPrompt = text(action.prompt)
         const evidenceSummary = action.kind !== "stop" ? decision.evidenceSummary : undefined
@@ -1670,6 +2497,9 @@ export class SuperAgentService {
             `You are the Worker assigned to this request. Carry out the assignment and return the result within the user's constraints.\n${workerPrompt === originalText ? "" : workerPrompt}`.trimEnd(),
           ].filter(Boolean).join("\n\n")
         }
+        if (replaceSession) {
+          prompt = buildReplacementSessionPrompt(ticket, prompt, replacementReason)
+        }
         // New workers cannot see the front desk. Carry the selected scope and the specific
         // quoted result (or cited ticket summary) alongside their assigned instruction.
         const reference = action.kind === "create" && ticket.referenceTicketId ? room.tickets.find(t => t.id === ticket!.referenceTicketId) : undefined
@@ -1678,12 +2508,14 @@ export class SuperAgentService {
         const parts = source.automationDispatchBrief && action.kind !== "stop"
           ? [source.automationDispatchBrief, prompt]
           : [prompt]
-        if (action.kind === "create" && readOnly && !prompt.includes(READ_ONLY_INVESTIGATION_BOUNDARY)) parts.push(READ_ONLY_INVESTIGATION_BOUNDARY)
-        if (action.kind === "create" && !prompt.includes(ticket.scope)) parts.push(`Ticket scope:\n${ticket.scope}`)
+        if ((action.kind === "create" || action.kind === "claim") && readOnly && !prompt.includes(READ_ONLY_INVESTIGATION_BOUNDARY)) parts.push(READ_ONLY_INVESTIGATION_BOUNDARY)
+        if ((action.kind === "create" || action.kind === "claim") && !prompt.includes(ticket.scope)) parts.push(`Ticket scope:\n${ticket.scope}`)
         if (evidenceSummary && !prompt.includes(evidenceSummary)) parts.push(`Collected foreground evidence:\n${evidenceSummary}`)
         if (action.kind !== "stop" && background && !prompt.includes(background)) parts.push(`Quoted background:\n${background}`)
         const keys = action.kind === "stop" ? [] : attachedKeys(room, source, relevantQuote && !source.command)
         const skills = selectedSkills(source.mentions), references = selectedReferences(source.mentions)
+        const intentSessionId = replaceSession ? undefined : ticket.sessionId
+        const intentWorkspaceId = replaceSession ? undefined : ticket.executionWorkspaceId
         const intent: DispatchIntent = {
           ...(source.adhdEnabled && !source.command && action.kind !== "stop" && { adhdEnabled: true }),
           ...(readOnly && { readOnly: true }),
@@ -1691,25 +2523,33 @@ export class SuperAgentService {
           ...(skills.length && { skills }), ...(references.length && { references }),
           ...(keys.length ? { attachmentKeys: keys } : {}),
           id: randomUUID(), roomId: workspaceId, messageId, ticketId: ticket.id, actor, provider: ticket.provider,
-          workerSelection: !ticket.sessionId ? effectiveWorkerSelection(room, ticket.provider, readOnly) : undefined,
-          ...(!ticket.sessionId && !readOnly && ticket.provider === room.provider && room.explicitWorkerMode === true && room.workerSelection?.mode === undefined
+          workerSelection: !intentSessionId ? effectiveWorkerSelection(room, ticket.provider, readOnly) : undefined,
+          ...(!intentSessionId && !readOnly && ticket.provider === room.provider && room.explicitWorkerMode === true && room.workerSelection?.mode === undefined
             ? { explicitWorkerModeReset: true }
             : {}),
-          sessionId: ticket.sessionId, workspaceId: ticket.executionWorkspaceId,
+          sessionId: intentSessionId, workspaceId: intentWorkspaceId,
           prompt: source.command ? composerSkillText(source.text, source.mentions ?? [], source.command.provider) : parts.join("\n\n"), commandName: source.command ? superWorkerCommandName(source.text) : undefined,
           createId: randomUUID(), submitId: randomUUID(),
           operation: action.kind === "stop" ? "stop" : action.kind === "continue" && action.delivery === "steer" ? "steer" : "submit",
           adoptHistory: action.kind === "create" && action.sessionId ? true : undefined,
-          priorTicketStatus: action.kind === "create" ? undefined : ticket.status ?? null, priorAcceptance, priorAcceptanceMessageId,
+          priorTicketStatus, priorAcceptance, priorAcceptanceMessageId,
+          ...(priorStage ? { priorStage } : {}),
+          ...(priorExecutionState ? { priorExecutionState } : {}),
+          ...(priorPauseState ? { priorPauseState } : {}),
+          ...(claimRound ? { round: claimRound.round, roundId: claimRound.roundId } : {}),
+          dispatchRequestId,
+          ...(resumingFromPaused ? { resumingFromPaused: true } : {}),
+          ...(replaceSession ? { replaceSession: true } : {}),
           turnId: turns.get(ticket.id), context: action.kind === "create" ? action.context : undefined, phase: "planned",
         }
         state.intents.push(intent); schedule.intents.push(intent)
         ticket.updatedAt = new Date().toISOString()
-        if (action.kind !== "stop" && ticket.status !== "working" && ticket.status !== "attention") ticket.status = "queued"
-        note(room, ticket.title, { kind: "dispatch", ticketId: ticket.id, sessionId: ticket.sessionId, sourceMessageId: source.id, reason: decision.reason })
+        if (action.kind !== "stop" && !resumingFromPaused && ticket.status !== "working" && ticket.status !== "attention") ticket.status = "queued"
+        note(room, ticket.title, { kind: "dispatch", ticketId: ticket.id, sessionId: intent.sessionId, sourceMessageId: source.id, reason: decision.reason })
       }
       const focus = chosen.size === 1 ? [...chosen][0] : undefined
       userFocus(room, focus); room.pendingQuestion = question
+      room.pendingResumeConfirmation = nextResumeConfirmation
       source.ticketId = focus; source.sessionId = room.tickets.find(item => item.id === focus)?.sessionId
       source.state = schedule.intents.length ? "assigned" : "answered"; source.reason = decision.reason
       schedule.feedbackItems.push(...recordAppliedRouteFeedback({ room, source, focus, intents: schedule.intents, publicFeedback: decision.publicFeedback }))
@@ -1717,6 +2557,10 @@ export class SuperAgentService {
     })
     for (const item of next.feedbackItems) this.#feedback.upsertItem(uid, workspaceId, item)
     this.#feedback.notifySnapshotDirty(uid, workspaceId, messageId)
+    for (const pause of next.pauses) {
+      this.#scheduleTicketPauseTimeout(uid, workspaceId, pause.ticketId, pause.operationId)
+      this.#scheduleTicketPause(uid, workspaceId, pause.ticketId, pause.operationId, actor)
+    }
     if (next.handoff) {
       this.#feedback.notifySnapshotDirty(uid, next.handoff.workspaceId, next.handoff.messageId)
       this.#scheduleRoute(uid, next.handoff.workspaceId, next.handoff.messageId)
@@ -1752,13 +2596,13 @@ export class SuperAgentService {
     const rejected = inspection.outcome === "retry"
     const reconciled = await this.#transaction(uid, state => {
       const live = state.intents.find(item => item.id === intent.id)
-      if (live?.phase !== "uncertain") return false
+      if (live?.phase !== "uncertain") return undefined
       const room = roomFor(state, intent.roomId)
       const ticket = room.tickets.find(item => item.id === intent.ticketId)
       const original = room.messages.find(item => item.id === intent.messageId)
       if (inspection.session && ticket && !live.sessionId) {
         if (!this.#workerSessions.has(inspection.session.id)) this.#workerSessions.set(inspection.session.id, inspection.session)
-        bindWorker(room, ticket, inspection.session)
+        bindWorker(room, ticket, inspection.session, { allowReplace: Boolean(live.resumingFromPaused || live.replaceSession), resetEventSeq: true })
         live.sessionId = inspection.session.id
         live.workspaceId = inspection.session.workspaceId
         ticket.executionWorkspaceId = inspection.session.workspaceId
@@ -1772,19 +2616,92 @@ export class SuperAgentService {
         if (rejected) bumpVisibleSeq(room, original)
       }
       const snapshot = inspection.snapshot
-      if (ticket && ticket.status === "blocked" && !rejected && snapshot) {
-        if (snapshot.turns.some(activeTurn)) ticket.status = "working"
-        else if (snapshot.inputs.some(i => i.state === "pending" || i.state === "dispatching")) ticket.status = "queued"
-        else if (snapshot.turns.at(-1)?.state === "completed") delete ticket.status
-        if ([...snapshot.permissions, ...snapshot.elicitations].some(req => req.state === "pending")) ticket.status = "attention"
+      if (ticket) {
+        const canMutateTicketState = !live.stop && !hasBlockingPause(ticket) && (live.resumingFromPaused === true || ticket.executionState !== "paused")
+        if (!rejected && snapshot) {
+          rewindTicketSeqForRecoveredDelivery(room, ticket, snapshot, inspection.inputId)
+          if (canMutateTicketState && (ticket.status === "blocked" || ticket.executionState === "dispatch_failed" || live.resumingFromPaused)) {
+            if (snapshot.turns.some(activeTurn)) {
+              ticket.status = "working"
+              ticket.executionState = "running"
+            } else if (snapshot.inputs.some(i => i.state === "pending" || i.state === "dispatching")) {
+              ticket.status = "queued"
+              ticket.executionState = "pending_dispatch"
+            } else if (!this.progressBoardEnabled && snapshot.turns.at(-1)?.state === "completed") {
+              delete ticket.status
+            } else {
+              ticket.status = "queued"
+              ticket.executionState = "pending_dispatch"
+            }
+            if ([...snapshot.permissions, ...snapshot.elicitations].some(req => req.state === "pending")) {
+              ticket.status = "attention"
+              ticket.executionState = "waiting_input"
+            }
+            delete ticket.dispatchError
+            if (live.resumingFromPaused) delete ticket.pauseState
+            bumpTicketVersion(ticket)
+          }
+        } else if (rejected && canMutateTicketState) {
+          if (live.resumingFromPaused) {
+            ticket.stage = "in_progress"
+            ticket.executionState = "paused"
+            ticket.status = "stopped"
+            ticket.dispatchError = live.error
+          } else {
+            ticket.stage = "in_progress"
+            ticket.executionState = "dispatch_failed"
+            ticket.status = "blocked"
+            ticket.dispatchError = live.error
+          }
+          bumpTicketVersion(ticket)
+        }
       }
       note(room, live.error || "The worker journal confirmed the original delivery.", { kind: "delivery", role: "worker", ticketId: intent.ticketId, sessionId: live.sessionId, sourceMessageId: intent.messageId })
-      return true
+      return { sessionId: live.sessionId, confirmed }
     })
     if (reconciled) {
-      if (inspection.session) this.#watch(uid, inspection.session.id)
+      const watchSessionId = reconciled.sessionId ?? inspection.session?.id
+      if (watchSessionId) {
+        this.#watch(uid, watchSessionId)
+        if (reconciled.confirmed) this.#replay(uid, watchSessionId)
+      }
       this.#feedback.notifySnapshotDirty(uid, intent.roomId, intent.messageId)
     }
+  }
+
+  #scheduleTicketPause(uid: string, workspaceId: SuperWorkspaceId, ticketId: string, operationId: string, actor: AgentActor) {
+    this.#queue(JSON.stringify(["dispatch", uid, ticketId]), async () => {
+      const stateBefore = this.#deps.store.get(uid)
+      const roomBefore = stateBefore?.rooms.find(r => r.workspaceId === workspaceId)
+      const ticketBefore = roomBefore?.tickets.find(t => t.id === ticketId)
+      if (!ticketBefore || ticketBefore.archiveState || ticketBefore.executionState === "paused") return
+      const ticketIntents = (stateBefore?.intents ?? []).filter(i => i.roomId === workspaceId && i.ticketId === ticketId && i.operation !== "stop")
+      const workers = await projectWorkers(this.#deps, uid)
+      const outcome = await executeTicketPause({
+        workers,
+        ticket: ticketBefore,
+        intents: ticketIntents,
+        actor,
+        authorize: this.#deps.authorize,
+        operationId,
+      })
+      await this.#transaction(uid, state => {
+        const liveRoom = roomFor(state, workspaceId)
+        const liveTicket = liveRoom.tickets.find(t => t.id === ticketId)
+        if (!liveTicket || liveTicket.archiveState) return
+        if (!liveTicket.sessionId && outcome.snapshot) {
+          if (!this.#workerSessions.has(outcome.snapshot.session.id)) this.#workerSessions.set(outcome.snapshot.session.id, outcome.snapshot.session)
+          bindWorker(liveRoom, liveTicket, outcome.snapshot.session)
+          liveTicket.executionWorkspaceId = outcome.snapshot.session.workspaceId
+        }
+        settleTicketPauseOutcome(state, liveRoom, liveTicket, outcome)
+      })
+      this.#feedback.notifySnapshotDirty(uid, workspaceId)
+      if (outcome.snapshot) {
+        this.#watch(uid, outcome.snapshot.session.id)
+        this.#replay(uid, outcome.snapshot.session.id)
+      }
+    })
   }
 
   #scheduleStop(uid: string, intent: DispatchIntent) {
@@ -1847,7 +2764,7 @@ export class SuperAgentService {
         const room = roomFor(state, intent.roomId)
         const ticket = room.tickets.find(item => item.id === intent.ticketId)
         if (!live || !ticket || live.phase !== "planned") return false
-        if (ticketLifecycle(ticket, this.#workerSessions).archiveState) {
+        if (ticketLifecycle(ticket, this.#workerSessions).archiveState || hasBlockingPause(ticket)) {
           withdrawDispatch(state, room, live)
           return true
         }
@@ -1859,11 +2776,23 @@ export class SuperAgentService {
             source.state = "failed"; source.reason = live.error
             bumpVisibleSeq(room, source)
           }
-          ticket.status = "blocked"; ticket.summary = live.error
+          if (live.resumingFromPaused) {
+            ticket.stage = "in_progress"
+            ticket.executionState = "paused"
+            ticket.status = "stopped"
+            ticket.dispatchError = live.error
+          } else {
+            ticket.stage = "in_progress"
+            ticket.executionState = "dispatch_failed"
+            ticket.status = "blocked"
+            ticket.dispatchError = live.error
+            ticket.summary = live.error
+          }
+          bumpTicketVersion(ticket)
           note(room, live.error, { kind: "delivery", role: "worker", ticketId: ticket.id, sourceMessageId: live.messageId })
           return true
         }
-        if (!live.sessionId && ticket.sessionId) live.sessionId = ticket.sessionId
+        if (!live.sessionId && !live.replaceSession && ticket.sessionId) live.sessionId = ticket.sessionId
         return false
       })
       if (precheckDirty) this.#feedback.notifySnapshotDirty(uid, intent.roomId, intent.messageId)
@@ -1905,7 +2834,24 @@ export class SuperAgentService {
             if (patch.provider && ticket.sessionId === saved.sessionId) ticket.provider = patch.provider
             if (bound) {
               if (!this.#workerSessions.has(bound.id)) this.#workerSessions.set(bound.id, bound)
-              bindWorker(room, ticket, bound)
+              bindWorker(room, ticket, bound, Boolean(saved.resumingFromPaused || saved.replaceSession))
+            }
+            if (saved.phase === "sent" && !saved.stop && !hasBlockingPause(ticket)) {
+              if (saved.resumingFromPaused && (ticket.executionState === "paused" || ticket.status === "stopped")) {
+                ticket.stage = "in_progress"
+                ticket.executionState = ticket.status === "working" ? "running" : "pending_dispatch"
+                ticket.status = ticket.status === "working" ? "working" : "queued"
+                delete ticket.pauseState
+                delete ticket.dispatchError
+                delete ticket.legacyOrigin
+                bumpTicketVersion(ticket)
+              } else if (ticket.executionState === "dispatch_failed") {
+                ticket.stage = "in_progress"
+                ticket.executionState = ticket.status === "working" ? "running" : "pending_dispatch"
+                ticket.status = ticket.status === "working" ? "working" : "queued"
+                delete ticket.dispatchError
+                bumpTicketVersion(ticket)
+              }
             }
             if (saved.inputId && saved.sessionId) {
               const original = room.messages.find(m => m.id === saved.messageId && m.ticketId === saved.ticketId)
@@ -1927,8 +2873,28 @@ export class SuperAgentService {
                 original.state = saved.phase; original.reason = saved.error
                 bumpVisibleSeq(room, original)
               }
-              ticket.status = "blocked"; ticket.summary = saved.error || "Dispatch failed"
-              note(room, ticket.summary, { kind: "delivery", role: "worker", ticketId: ticket.id, sessionId: ticket.sessionId, sourceMessageId: saved.messageId })
+              const errMsg = saved.error || "Dispatch failed"
+              if (saved.resumingFromPaused) {
+                // Failed resume MUST remain in the Paused zone on the original card with the failure reason.
+                ticket.stage = "in_progress"
+                ticket.executionState = "paused"
+                ticket.status = "stopped"
+                ticket.dispatchError = errMsg
+                ticket.pauseState = {
+                  ...(ticket.pauseState ?? { requestedAt: new Date().toISOString(), actor: "user" as const }),
+                  state: "paused",
+                  confirmedAt: ticket.pauseState?.confirmedAt ?? new Date().toISOString(),
+                  actor: "user",
+                }
+              } else {
+                ticket.stage = "in_progress"
+                ticket.executionState = "dispatch_failed"
+                ticket.status = "blocked"
+                ticket.dispatchError = errMsg
+                if (!ticket.summary) ticket.summary = errMsg
+              }
+              bumpTicketVersion(ticket)
+              note(room, errMsg, { kind: "delivery", role: "worker", ticketId: ticket.id, sessionId: ticket.sessionId, sourceMessageId: saved.messageId })
             }
           })
           if (patch.phase === "failed" || patch.phase === "uncertain" || patch.phase === "sent" || bound || patch.inputId) {
@@ -1995,14 +2961,22 @@ export class SuperAgentService {
                 }
                 ticket.provider = snapshot.session.provider
                 observeWorkerInputs(state.intents, snapshot)
-                projectSuperEvents(liveRoom, ticket, page, snapshot, state.intents, feedback => { projectedFeedback = feedback })
+                projectSuperEvents(liveRoom, ticket, page, snapshot, state.intents, feedback => { projectedFeedback = feedback }, {
+                  evaluateDelivery: this.#deps.evaluateDelivery,
+                  enforceDeliveryGate: this.progressBoardEnabled,
+                })
                 syncTicketSnapshotStatus(ticket, snapshot, state.intents)
                 const newResult = liveRoom.messages.slice(priorMsgCount).findLast(m => m.workerEvent === "result" && m.ticketId === ticket.id && m.turnId)
                 if (newResult?.turnId) {
                   const turn = snapshot.turns.find(t => t.id === newResult.turnId)
+                  const matchingIntent = state.intents.find(i =>
+                    i.ticketId === ticket.id
+                    && i.sessionId === sessionId
+                    && (i.deliveredTurnId === newResult.turnId || (newResult.inputId && i.inputId === newResult.inputId)))
+                  const staleResultRound = Boolean(ticket.roundId && matchingIntent && matchingIntent.roundId !== ticket.roundId)
                   const sourceActor = liveRoom.messages.findLast(m => m.role === "user" && m.actor && (!m.ticketId || m.ticketId === ticket.id))?.actor
                     ?? { kind: "user", userId: uid, deviceId: "worker-event" }
-                  if (turn?.state === "completed") {
+                  if (turn?.state === "completed" && !staleResultRound) {
                     completedTurnHandback = {
                       turnId: turn.id,
                       eventSeq: ticket.lastDeliveredSeq ?? ticket.lastEventSeq ?? snapshot.session.lastEventSeq,
@@ -2032,11 +3006,11 @@ export class SuperAgentService {
           const pending = snapshot.inputs.some(i => i.state === "pending" || i.state === "dispatching")
           const observed = this.#room(uid, room.workspaceId).tickets.find(t => t.id === bound.id)
           let tailDirty = false
-          if (last && !activeTurn(last) && !pending && observed?.status === "queued" && from === snapshot.session.lastEventSeq) {
+          if (!this.progressBoardEnabled && last && !activeTurn(last) && !pending && observed?.status === "queued" && from === snapshot.session.lastEventSeq) {
             const settled = await this.#transaction(uid, current => {
               const r = roomFor(current, room.workspaceId)
               const t = r.tickets.find(t => t.id === bound.id)
-              if (!t || t.status !== "queued" || t.lastEventSeq !== from || current.intents.some(i => i.ticketId === t.id && (i.phase === "planned" || i.phase === "working"))) return false
+              if (!t || t.status !== "queued" || hasBlockingPause(t) || t.lastEventSeq !== from || current.intents.some(i => i.ticketId === t.id && (i.phase === "planned" || i.phase === "working"))) return false
               if (r.messages.some(m => m.workerEvent === "result" && m.sessionId === sessionId && m.turnId === last.id)) {
                 t.status = last.state === "completed" ? undefined : last.state === "cancelled" ? "stopped" : "blocked"
                 if (t.status === "stopped" && r.pendingQuestion?.ticketId === t.id) r.pendingQuestion = undefined

@@ -1,4 +1,5 @@
 import type { AgentSessionRecord } from "@deskfleet/protocol/agent"
+import { inferLegacyArchiveSource } from "@deskfleet/protocol/super-agent"
 import { withdrawDispatch } from "./stop.ts"
 import type { StoredSuperTicket, SuperRoom, SuperUserState } from "./state.ts"
 
@@ -34,12 +35,20 @@ export function roomWithArchives(room: SuperRoom, workers: ReadonlyMap<string, W
   const tickets = room.tickets.map(ticket => {
     const next = { ...ticket, ...ticketLifecycle(ticket, workers) }
     if (!next.archiveState) delete next.archivedAt
+    else if (!next.archivedFrom) next.archivedFrom = inferLegacyArchiveSource(ticket)
     return next
   })
   const inactive = new Set(tickets.filter(ticket => ticket.archiveState).map(ticket => ticket.id))
+  const nextResumeConfirm = room.pendingResumeConfirmation
+    ? (() => {
+        const remaining = room.pendingResumeConfirmation.ticketIds.filter(id => !inactive.has(id))
+        return remaining.length ? { ...room.pendingResumeConfirmation, ticketIds: remaining } : undefined
+      })()
+    : undefined
   return { ...room, tickets,
     focusTicketId: room.focusTicketId && !inactive.has(room.focusTicketId) ? room.focusTicketId : undefined,
     pendingQuestion: room.pendingQuestion && !inactive.has(room.pendingQuestion.ticketId) ? room.pendingQuestion : undefined,
+    pendingResumeConfirmation: nextResumeConfirm,
     recentTicketIds: room.recentTicketIds.filter(id => !inactive.has(id)),
   }
 }
@@ -48,6 +57,11 @@ export function roomWithArchives(room: SuperRoom, workers: ReadonlyMap<string, W
 export function leaveArchivedTicket(state: SuperUserState, room: SuperRoom, id: string) {
   if (room.focusTicketId === id) delete room.focusTicketId
   if (room.pendingQuestion?.ticketId === id) delete room.pendingQuestion
+  if (room.pendingResumeConfirmation) {
+    const remaining = room.pendingResumeConfirmation.ticketIds.filter(ticketId => ticketId !== id)
+    if (remaining.length) room.pendingResumeConfirmation.ticketIds = remaining
+    else delete room.pendingResumeConfirmation
+  }
   room.recentTicketIds = room.recentTicketIds.filter(recent => recent !== id)
   for (const intent of state.intents) {
     if (intent.roomId !== room.workspaceId || intent.ticketId !== id || intent.stop) continue

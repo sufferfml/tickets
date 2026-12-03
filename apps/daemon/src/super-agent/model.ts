@@ -10,7 +10,7 @@ import type { SuperDecisionModel, SuperModelLaunch } from "./router.ts"
 const str = { type: "string" }
 const id = (value: string) => ({ type: "string", const: value })
 const object = (properties: Record<string, unknown>, required: string[]) => ({ type: "object", properties, required, additionalProperties: false })
-const question = { ticketId: str, optionDisposition: id("continue"), options: { type: "array", items: str } }
+const question = { ticketId: str, optionDisposition: id("continue"), options: { type: "array", items: str }, resumeTicketIds: { type: "array", items: str } }
 const scheduleTriggerSchema = { anyOf: [
   object({ kind: id("manual") }, ["kind"]),
   object({ kind: id("interval"), minutes: { type: "integer" } }, ["kind", "minutes"]),
@@ -19,13 +19,16 @@ const scheduleTriggerSchema = { anyOf: [
 ] }
 const actionSchema = { anyOf: [
   object({ kind: { enum: ["answer", "clarify"] }, text: str, ...question }, ["kind", "text"]),
+  object({ kind: id("record_backlog"), title: str, scope: str, acceptance: str }, ["kind", "title", "scope"]),
+  object({ kind: id("claim"), ticketId: str, prompt: str, acceptanceUpdate: str }, ["kind", "ticketId", "prompt"]),
+  object({ kind: id("deliver"), ticketId: str, summary: str, evidence: { type: "array", items: str }, humanChecks: { type: "array", items: str } }, ["kind", "ticketId", "summary", "evidence", "humanChecks"]),
   object({
     kind: id("create"), title: str, scope: str, prompt: str, ticketId: str, sessionId: str, provider: str, context: id("directory"),
     readOnly: { type: "boolean" },
     quoteRole: { enum: ["source", "background"] },
     sourceDiscussionMessageIds: { type: "array", items: str },
   }, ["kind", "title", "scope", "prompt"]),
-  object({ kind: id("continue"), ticketId: str, prompt: str, acceptanceUpdate: str, delivery: { enum: ["steer", "backlog"] }, resumeStopped: { type: "boolean" } }, ["kind", "ticketId", "prompt"]),
+  object({ kind: id("continue"), ticketId: str, prompt: str, acceptanceUpdate: str, delivery: { enum: ["steer", "backlog"] }, resumeStopped: { type: "boolean" }, rework: { type: "boolean" } }, ["kind", "ticketId", "prompt"]),
   object({ kind: id("stop"), ticketId: str, prompt: str }, ["kind", "ticketId", "prompt"]),
   object({ kind: id("handoff"), workspaceId: str, prompt: str, context: str }, ["kind", "workspaceId", "prompt", "context"]),
   object({
@@ -44,6 +47,7 @@ const actionSchema = { anyOf: [
     object({ kind: { enum: ["list", "search", "read"] }, workspaceId: str, rootIndex: { type: "integer" }, path: str, query: str, line: { type: "integer" } }, ["kind", "workspaceId", "rootIndex"]),
     object({ kind: id("history"), sessionId: str, afterSeq: str }, ["kind", "sessionId"]),
     object({ kind: id("ticket"), ticketId: str }, ["kind", "ticketId"]),
+    object({ kind: id("backlog") }, ["kind"]),
     object({ kind: id("schedule"), scheduleId: str }, ["kind", "scheduleId"]),
     object({ kind: id("scheduleRuns"), scheduleId: str, runId: str, limit: { type: "integer" } }, ["kind", "scheduleId"]),
   ] } }, ["kind", "request"]),
@@ -67,7 +71,7 @@ Use the original scope for authority and latestAcceptance, where present, for th
 Read-only questions about OTHER projects are answered RIGHT HERE with evidence. A request to MODIFY another named project uses handoff ONLY, with its exact workspaceId, original prompt, and minimum relevant plan or snippets explaining references such as 'the second option'. Do not call a different workspace for local writes yourself. If an instruction refers to multiple write destinations and scope is unclear, ask first.
 The selected project owns its conversation and requests by default. Workspace IDs distinguish projects even when their names or folders are identical. Before choosing another project with a repeated name, use the user's folder hint, explicit project ID or clear conversational reference. If multiple projects still fit, ask which one; offer their folder hints and IDs. A shared folder does not authorize resuming the other project's tickets or sessions.
 For recurring or scheduled tasks, distinguish questions about scheduling ("can this run daily?" -> answer), immediate execution (create/continue), and real schedule management (kind="schedule"). Use kind="schedule" directly for creating, listing, inspecting, updating, pausing, resuming, running now, deleting, adopting one schedule (adopt), taking over all owned schedules at once (adopt_all — covers existing and future schedules from either form or SA), or stopping SA follow-up on one schedule (stop_follow_up) or all schedules (stop_all_follow_up) — never dispatch a Worker just to call MCP schedule creation when native kind="schedule" applies. Expand "weekdays / 工作日" to weekly weekdays=[1,2,3,4,5]. For unsupported calendar rules (such as statutory holidays or a one-shot future date), set unsupportedRule instead of silently converting to daily. Always keep schedule title and prompt minimal and standalone — never copy private chat transcripts, private attachments, or private investigation evidence into schedule prompts. Distinguish "stop this run" (stop), "do not run anymore / pause schedule" (schedule pause), and "stop notifying me / stop SA follow-up" (schedule stop_follow_up or stop_all_follow_up). When asked which schedules are still running or what a specific run found ("哪条还在跑", "上一次查到了什么"), read scheduleRuns (passing runId when a specific run is targeted) and answer directly with that run's live progress or substantive conclusion — never substitute another run's conclusion, never answer with only a session link, and explicitly distinguish in-progress or progress-only runs from completed final conclusions.
-Return a short factual reason (routing evidence, not internal thoughts). Use answer/clarify text for replies to the user; optionally include ticketId and actual foreground question options. Set optionDisposition="continue" ONLY when every option is explicitly prevalidated to continue the SAME non-stopped ticket within its existing authorized scope. A choice of ticket, clarification of scope, approval, change of authority, provider or destination must omit optionDisposition. Never set optionDisposition="continue" on a ticket with status "stopped". Evidence actions are read-only and must form a separate response from any final decision. IDs MUST be literal identifiers present in the supplied context. Never guess IDs.`
+Return a short factual reason (routing evidence, not internal thoughts). Use answer/clarify text for replies to the user; optionally include ticketId and actual foreground question options. Set optionDisposition="continue" ONLY when every option is explicitly prevalidated to continue the SAME non-stopped ticket within its existing authorized scope. A choice of ticket, clarification of scope, approval, change of authority, provider or destination must omit optionDisposition. Never set optionDisposition="continue" on a ticket with status "stopped". When progressBoardMode is true: (1) if the user only asks to record an idea or Backlog card without dispatching work, emit kind="record_backlog" (no Worker is launched); (2) if key goal or acceptance info is missing even when a card is quoted, emit kind="clarify" asking only the missing critical question without moving or dispatching; (3) when execution goal and authorization are clear, use an explicitly targeted suitable card first (kind="claim" for Backlog or kind="continue" for active/completed rework), otherwise request read-only evidence kind="backlog" on demand to inspect ONLY this workspace's Backlog candidates—claim the unique match with kind="claim" keeping its original title, emit kind="create" if none match, or emit kind="clarify" if multiple candidates fit; (4) on Completed cards, answer questions without moving the card, and set rework=true on kind="continue" with updated acceptanceUpdate only for explicit rework; (5) quoting a paused card is read-only context—never resume unless the user explicitly requests continuing it (set resumeStopped=true), and when asking the user to confirm resuming paused/stopped tickets, list their IDs in clarify.resumeTicketIds; (6) never attempt to archive or restore tickets—only humans have archive/restore authority. Evidence actions are read-only and must form a separate response from any final decision. IDs MUST be literal identifiers present in the supplied context. Never guess IDs.`
 
 export async function superModelBinary(cli: "claude" | "codex", launch?: SuperModelLaunch): Promise<string> {
   const requested = launch?.binaryPath ?? cli

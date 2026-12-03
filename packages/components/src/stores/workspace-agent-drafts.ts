@@ -18,6 +18,7 @@ export interface StoredWorkspaceAttachmentDraft {
 export interface StashedWorkspaceDraft {
   text: string
   replyTo?: string
+  quotedTicketId?: string
   selectedCommand?: { kind: "command" | "skill"; name: string; replyTo?: string; target: SuperWorkerCommandTarget }
   mentions?: ComposerMention[]
   pending?: Omit<SuperSend, "attachments"> & { attachmentIds?: string[] }
@@ -34,6 +35,7 @@ export interface ReEditDraftState {
 export interface WorkspaceAgentDraft {
   text: string
   replyTo?: string
+  quotedTicketId?: string
   selectedCommand?: { kind: "command" | "skill"; name: string; replyTo?: string; target: SuperWorkerCommandTarget }
   mentions?: ComposerMention[]
   /** Retain the original id until the daemon acknowledges the submitted content. */

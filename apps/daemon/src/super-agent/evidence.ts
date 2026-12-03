@@ -9,6 +9,7 @@ export type SuperEvidenceRequest =
   | { kind: "read" | "list" | "search"; workspaceId: string; rootIndex: number; path?: string; query?: string; line?: number }
   | { kind: "history"; sessionId: string; afterSeq?: string }
   | { kind: "ticket"; ticketId: string }
+  | { kind: "backlog" }
   | { kind: "schedule"; scheduleId: string }
   | { kind: "scheduleRuns"; scheduleId: string; runId?: string; limit?: number }
 
@@ -17,6 +18,7 @@ export interface SuperEvidenceSources {
   listRoots: (workspaceId: string) => Promise<string[]>
   readHistory?: (sessionId: string, afterSeq?: string) => Promise<string>
   readTicket?: (ticketId: string) => Promise<string>
+  readBacklog?: () => Promise<string>
   readSchedule?: (scheduleId: string) => Promise<string>
   readScheduleRuns?: (scheduleId: string, limit?: number, runId?: string) => Promise<string>
 }
@@ -113,6 +115,10 @@ export function createSuperEvidence(sources: SuperEvidenceSources): (request: Su
     if (request.kind === "ticket") {
       if (!sources.readTicket) throw new Error("Ticket information is unavailable")
       return (await sources.readTicket(request.ticketId)).slice(0, maxExcerpt)
+    }
+    if (request.kind === "backlog") {
+      if (!sources.readBacklog) throw new Error("Backlog summary is unavailable")
+      return (await sources.readBacklog()).slice(0, maxExcerpt)
     }
     if (request.kind === "schedule") {
       if (!sources.readSchedule) throw new Error("Schedule information is unavailable")

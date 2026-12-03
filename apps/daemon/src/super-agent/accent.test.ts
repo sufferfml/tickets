@@ -166,6 +166,10 @@ test("core acceptance (service end-to-end): archive A -> only free slot -> creat
     id: "turn-a", sessionId: ticketA.sessionId!, dispatchCommandId: intentA.submitId, runGeneration: 1,
     state: "completed", initialInputId: intentA.inputId!, startedAt: now(), endedAt: now(),
   })
+  f.emit(ticketA.sessionId!, "acp", {
+    sessionId: snapA.session.providerSessionId!,
+    update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Completed ticket A and verified output." } },
+  }, "turn-a")
   f.emit(ticketA.sessionId!, "turn", snapA.turns[0]!)
   await until(() => f.store.get("user")?.rooms.find(r => r.workspaceId === workspaceA)?.tickets.find(x => x.id === ticketA.id)?.status === undefined)
 
