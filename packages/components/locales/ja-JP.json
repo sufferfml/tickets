@@ -241,8 +241,25 @@
         "completed": "Completed",
         "archived": "Archived"
       },
+      "summaryLabel": "ボード概要",
+      "jumpHint": "最初の項目へ移動",
+      "summary": {
+        "running": "実行中",
+        "needsYou": "要対応",
+        "awaitingAcceptance": "確認待ち",
+        "paused": "一時停止済み"
+      },
       "pausedZone": "一時停止中",
-      "emptyColumn": "チケットなし",
+      "empty": {
+        "backlog": "Backlog は空です",
+        "backlogHint": "「新規」でアイデアを記録できます。ワーカーは起動しません。",
+        "inProgress": "実行中のチケットはありません",
+        "inProgressHint": "Backlog のカードを引用して目標を書くと開始できます。",
+        "completed": "納品はまだありません",
+        "completedHint": "ラウンドの納品が完了したチケットがここに表示されます。",
+        "archived": "アーカイブはありません",
+        "archivedHint": "アーカイブしたチケットはここに表示され、いつでも復元できます。"
+      },
       "newCard": "新規",
       "newCardHeading": "Backlog に記録",
       "titleLabel": "タイトル",
@@ -262,7 +279,8 @@
         "resumeTicket": "実行を継続",
         "retryDispatch": "割り当てを再試行",
         "archive": "アーカイブ",
-        "restore": "復元"
+        "restore": "復元",
+        "quoted": "引用済み"
       },
       "execState": {
         "idle": "未着手",
@@ -275,7 +293,9 @@
         "paused": "一時停止済み"
       },
       "roundBadge": "第 {round} ラウンド",
-      "deliverySummary": "納品概要",
+      "awaitingAcceptance": "要確認 · {count} 件",
+      "latestAcceptance": "最新の受け入れ条件",
+      "moreChecks": "ほか {count} 件は「成果を確認」に表示",
       "deliveryEvidence": "証跡",
       "deliveryChecks": "確認項目",
       "deliveryHistory": "納品履歴（{count}）",
@@ -285,6 +305,7 @@
         "paused": "アーカイブ元：一時停止中"
       },
       "quotedTicketChip": "引用チケット：{title}",
+      "entryBadge": "{count} 件が要対応",
       "clearQuotedTicket": "引用チケットをクリア",
       "legacyStoppedHint": "過去の停止記録（ユーザー一時停止へ未自動分類）",
       "pendingDecisionHint": "判断待ち：{text}",

@@ -209,6 +209,87 @@ describe("WorkspaceProgressBoard & Progress Lifecycle UI", () => {
     expect(sendCalls.length).toBe(0)
   })
 
+  it("surfaces what needs the human: entry count, overview chips, acceptance callout, labelled states, and quoted card", async () => {
+    const snap = ref(makeSnapshot())
+    const { wrapper } = await mountWorkspaceView(snap)
+
+    // Entry: cards waiting on the human are counted with the board closed (dispatch failure + pending human check).
+    expect(wrapper.get("[data-progress-board-attention]").text()).toBe("2")
+
+    await wrapper.get("[data-progress-board-toggle]").trigger("click")
+    await nextTick()
+
+    // Overview: one chip per non-zero count, each naming its state in words rather than by color.
+    const chips = wrapper.findAll("[data-board-jump]").map(el => `${el.attributes("data-board-jump")}:${el.text().replace(/\s+/g, " ").trim()}`)
+    expect(chips).toEqual(["running:执行中 1", "needs-you:待你处理 1", "awaiting-acceptance:待验收 1", "paused:已暂停 1"])
+
+    // A delivered card shows the checks the human still owes, without expanding.
+    const checks = wrapper.get("[data-board-card='t-done'] [data-board-card-checks]")
+    expect(checks.text()).toContain("待你验收")
+    expect(checks.text()).toContain("检查深色模式下次级按钮可读性")
+
+    // Every active in Progress card carries a labelled state badge; the paused zone is labelled by its header.
+    expect(wrapper.get("[data-board-card='t-running'] [data-board-card-badge]").text().trim()).toBe("执行中")
+    expect(wrapper.get("[data-board-card='t-failed'] [data-board-card-badge]").text().trim()).toBe("派发失败")
+    expect(wrapper.get("[data-board-paused-zone]").text()).toContain("暂停区")
+
+    // Quoting marks the card it came from; clearing the quote clears the card.
+    const runningCard = wrapper.get("[data-board-card='t-running']")
+    expect(runningCard.attributes("data-board-card-quoted")).toBeUndefined()
+    await runningCard.get("[data-board-action='quote']").trigger("click")
+    await nextTick()
+    expect(runningCard.attributes("data-board-card-quoted")).toBe("")
+    expect(runningCard.get("[data-board-action='quote']").text()).toContain("已引用")
+    await wrapper.get("[data-clear-quoted-ticket]").trigger("click")
+    await nextTick()
+    expect(runningCard.attributes("data-board-card-quoted")).toBeUndefined()
+  })
+
+  it("gives each empty column its own copy and drops zero-count overview chips", async () => {
+    const snap = ref(makeSnapshot({
+      tickets: [makeTicket({ id: "t-only", title: "只有待办", stage: "backlog", executionState: "idle" })],
+    }))
+    const { wrapper } = await mountWorkspaceView(snap)
+    expect(wrapper.find("[data-progress-board-attention]").exists()).toBe(false)
+    await wrapper.get("[data-progress-board-toggle]").trigger("click")
+    await nextTick()
+    expect(wrapper.findAll("[data-board-jump]")).toHaveLength(0)
+    expect(wrapper.get("[data-board-column='in_progress']").text()).toContain("没有正在执行的事项")
+    expect(wrapper.get("[data-board-column='completed']").text()).toContain("还没有交付")
+    expect(wrapper.get("[data-board-column='archived']").text()).toContain("没有归档事项")
+    expect(wrapper.get("[data-board-column='backlog']").text()).not.toContain("还没有待办事项")
+  })
+
+  it("shows an in-flight pause on its own card and reports a failed action once, next to the board", async () => {
+    const snap = ref(makeSnapshot())
+    let release: (value: SuperSnapshot) => void = () => {}
+    const pauseTicket = vi.fn(() => new Promise<SuperSnapshot>(resolve => { release = resolve }))
+    const resumeTicket = vi.fn(async () => { throw new Error("Worker 不可用") })
+    const { wrapper } = await mountWorkspaceView(snap, { pauseTicket, resumeTicket })
+    await wrapper.get("[data-progress-board-toggle]").trigger("click")
+    await nextTick()
+
+    const runningCard = wrapper.get("[data-board-card='t-running']")
+    await runningCard.get("[data-board-action='pause']").trigger("click")
+    await flushPromises()
+    expect(pauseTicket).toHaveBeenCalledTimes(1)
+    expect(runningCard.attributes("aria-busy")).toBe("true")
+    expect(runningCard.get("[data-board-action='pause']").attributes("aria-busy")).toBe("true")
+    release(JSON.parse(JSON.stringify(snap.value)) as SuperSnapshot)
+    await flushPromises()
+    await nextTick()
+    expect(runningCard.attributes("aria-busy")).toBeUndefined()
+
+    // A failed resume is announced inside the open board, and not repeated above the composer.
+    await wrapper.get("[data-board-card='t-paused'] [data-board-action='resume']").trigger("click")
+    await flushPromises()
+    await nextTick()
+    expect(resumeTicket).toHaveBeenCalledTimes(1)
+    const alerts = wrapper.findAll("p[role='alert']").filter(el => el.text().includes("Worker 不可用"))
+    expect(alerts).toHaveLength(1)
+    expect(alerts[0]!.element.closest("[data-progress-board]")).not.toBeNull()
+  })
+
   it("hides paused zone when there are no confirmed paused cards", async () => {
     const snap = ref(makeSnapshot({
       tickets: [

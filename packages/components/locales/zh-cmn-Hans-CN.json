@@ -241,8 +241,25 @@
         "completed": "Completed",
         "archived": "Archived"
       },
+      "summaryLabel": "看板概览",
+      "jumpHint": "跳到第一项",
+      "summary": {
+        "running": "执行中",
+        "needsYou": "待你处理",
+        "awaitingAcceptance": "待验收",
+        "paused": "已暂停"
+      },
       "pausedZone": "暂停区",
-      "emptyColumn": "暂无事项",
+      "empty": {
+        "backlog": "还没有待办事项",
+        "backlogHint": "用「新建」记下一个想法，不会派工。",
+        "inProgress": "没有正在执行的事项",
+        "inProgressHint": "在 Backlog 引用一张卡片并说明目标即可开始。",
+        "completed": "还没有交付",
+        "completedHint": "本轮交付完成的事项会出现在这里。",
+        "archived": "没有归档事项",
+        "archivedHint": "归档后的事项会出现在这里，可随时恢复。"
+      },
       "newCard": "新建",
       "newCardHeading": "记录到 Backlog",
       "titleLabel": "标题",
@@ -262,7 +279,8 @@
         "resumeTicket": "继续执行",
         "retryDispatch": "重试派发",
         "archive": "归档",
-        "restore": "恢复"
+        "restore": "恢复",
+        "quoted": "已引用"
       },
       "execState": {
         "idle": "未开工",
@@ -275,7 +293,9 @@
         "paused": "已暂停"
       },
       "roundBadge": "第 {round} 轮",
-      "deliverySummary": "交付摘要",
+      "awaitingAcceptance": "待你验收 · {count} 项",
+      "latestAcceptance": "最新验收要求",
+      "moreChecks": "还有 {count} 项，见「查看交付证据」",
       "deliveryEvidence": "交付证据",
       "deliveryChecks": "待人检查项",
       "deliveryHistory": "历次交付（{count}）",
@@ -285,6 +305,7 @@
         "paused": "归档前：暂停区"
       },
       "quotedTicketChip": "引用事项：{title}",
+      "entryBadge": "{count} 项需要你处理",
       "clearQuotedTicket": "清除引用事项",
       "legacyStoppedHint": "历史停止记录（未直接归类为用户暂停）",
       "pendingDecisionHint": "待决定：{text}",

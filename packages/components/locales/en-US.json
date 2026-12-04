@@ -241,8 +241,25 @@
         "completed": "Completed",
         "archived": "Archived"
       },
+      "summaryLabel": "Board overview",
+      "jumpHint": "Jump to the first one",
+      "summary": {
+        "running": "Running",
+        "needsYou": "Needs you",
+        "awaitingAcceptance": "To verify",
+        "paused": "Paused"
+      },
       "pausedZone": "Paused",
-      "emptyColumn": "No tickets",
+      "empty": {
+        "backlog": "Nothing in Backlog",
+        "backlogHint": "Use New to jot down an idea. It dispatches no work.",
+        "inProgress": "Nothing in progress",
+        "inProgressHint": "Quote a Backlog card and say what you want to start it.",
+        "completed": "No deliveries yet",
+        "completedHint": "Tickets whose round was delivered appear here.",
+        "archived": "Nothing archived",
+        "archivedHint": "Archived tickets appear here and can be restored anytime."
+      },
       "newCard": "New",
       "newCardHeading": "Record in Backlog",
       "titleLabel": "Title",
@@ -262,7 +279,8 @@
         "resumeTicket": "Continue execution",
         "retryDispatch": "Retry dispatch",
         "archive": "Archive",
-        "restore": "Restore"
+        "restore": "Restore",
+        "quoted": "Quoted"
       },
       "execState": {
         "idle": "Not started",
@@ -275,7 +293,9 @@
         "paused": "Paused"
       },
       "roundBadge": "Round {round}",
-      "deliverySummary": "Delivery summary",
+      "awaitingAcceptance": "For you to verify · {count}",
+      "latestAcceptance": "Latest acceptance criteria",
+      "moreChecks": "{count} more under View delivery",
       "deliveryEvidence": "Evidence",
       "deliveryChecks": "Human checks",
       "deliveryHistory": "Delivery history ({count})",
@@ -285,6 +305,7 @@
         "paused": "Archived from: Paused"
       },
       "quotedTicketChip": "Quoted ticket: {title}",
+      "entryBadge": "{count} need your attention",
       "clearQuotedTicket": "Clear quoted ticket",
       "legacyStoppedHint": "Legacy stopped record (not auto-classified as user-paused)",
       "pendingDecisionHint": "Pending decision: {text}",

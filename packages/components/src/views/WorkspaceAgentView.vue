@@ -46,6 +46,7 @@ import { useConnectionResume } from "../composables/useConnectionResume.ts"
 import { useWorkspaceAgentDisplayName } from "../composables/useWorkspaceAgentDisplayName.ts"
 import { useWorkspaceAgentSummary } from "../composables/useWorkspaceAgentSummary.ts"
 import { useWorkspaceConversation } from "../composables/useWorkspaceConversation.ts"
+import { ticketAwaitsAcceptance, ticketNeedsHuman } from "../services/progress-board-attention.ts"
 import { sortArchivedWorkspaceItems } from "../services/workspace-archived-items.ts"
 import { buildWorkspaceTranscript, filterFeedbackForFocusedTicket, filterProgressForFocusedTicket, filterWorkspaceRowsByTicket, hasTicketStatus, indexWorkspaceTranscriptLocateTargets, missingWorker, previousUserMessageId, resolveWorkspaceStoppedTurns, stoppableSteps, workerSummary, workspaceMessageRows, type ArchivedSegmentEntry, type InnerTranscriptEntry, type WorkspaceLocateTarget, type WorkspaceReplyProgress as ReplyProgress, type WorkspaceRow } from "../services/workspace-message-timeline.ts"
 import { useProgressBoardEnabled, workspaceAgentRoute, workspaceSessionRoute } from "../services/workspace-agent-navigation.ts"
@@ -144,6 +145,9 @@ const progressBoardAvailable = computed(() => Boolean(snapshot.value?.supportsPr
 const progressBoardOpen = ref(false)
 const savedScrollBeforeBoard = ref<SavedFocusScroll>()
 const quotedTicket = computed(() => draft.quotedTicketId ? tickets.value.get(draft.quotedTicketId) : undefined)
+/** Cards waiting on the human, counted on the entry button so they are visible with the board closed. */
+const boardAttentionCount = computed(() => resolvedTicketList.value.reduce((count, ticket) => count + (ticketNeedsHuman(ticket) || ticketAwaitsAcceptance(ticket) ? 1 : 0), 0))
+const boardPending = ref<{ ticketId: string; action: "pause" | "resume" | "retry" }>()
 watch(progressBoardAvailable, available => {
   if (!available) progressBoardOpen.value = false
 })
@@ -1078,6 +1082,18 @@ function quoteBoardTicket(ticket: SuperTicket) {
   draft.quotedTicketId = ticket.id
   editor.value?.focus()
 }
+/** One board action at a time, with the card that owns it showing the request until the snapshot answers. */
+async function runBoardAction(ticket: SuperTicket, action: "pause" | "resume" | "retry") {
+  if (boardPending.value) return
+  boardPending.value = { ticketId: ticket.id, action }
+  try {
+    if (action === "pause") await pauseTicket(ticket.id, ticket.stateVersion)
+    else if (action === "resume") await resumeTicket(ticket.id, { expectedVersion: ticket.stateVersion })
+    else await retryTicketDispatch(ticket.id, ticket.stateVersion)
+  } finally {
+    boardPending.value = undefined
+  }
+}
 onKeyStroke("Escape", event => {
   if (!progressBoardOpen.value || event.isComposing || event.keyCode === 229) return
   if (ticketMenuOpen.value || githubOpen.value || confirmingArchive.value || choosingStop.value || confirmingReEdit.value || confirmingAbandonReEdit.value || showSettings.value) return
@@ -1440,11 +1456,18 @@ function feedbackGroupAccentSlot(row: WorkspaceRow): number | undefined {
         data-progress-board-toggle
         :aria-expanded="progressBoardOpen"
         aria-controls="workspace-progress-board"
-        :class="[touchWorkspace && 'min-h-11', progressBoardOpen && 'bg-ui-hover text-ui-accent']"
+        :class="[touchWorkspace && 'min-h-11', progressBoardOpen && 'ui-nav-active']"
         class="app-no-drag ui-button-ghost min-h-7 py-0.5 px-2"
         @click="toggleProgressBoard"
       >
         <Kanban :size="15" aria-hidden="true" />{{ t("superAgent.board.button") }}
+        <span
+          v-if="boardAttentionCount"
+          data-progress-board-attention
+          :title="t('superAgent.board.entryBadge', { count: boardAttentionCount })"
+          :aria-label="t('superAgent.board.entryBadge', { count: boardAttentionCount })"
+          class="inline-flex min-w-4 items-center justify-center rounded-full bg-ui-warning/14 px-1 text-[11px] leading-4 font-semibold text-ui-text tabular-nums"
+        >{{ boardAttentionCount }}</span>
       </button>
       <PopoverRoot v-if="tickets.size || followUpRuns.length" v-model:open="ticketMenuOpen">
         <PopoverTrigger type="button" data-tickets-menu :class="touchWorkspace && 'min-h-11'" class="app-no-drag ui-button-ghost min-h-7 py-0.5 px-2 data-[state=open]:bg-ui-hover">
@@ -1640,15 +1663,18 @@ function feedbackGroupAccentSlot(row: WorkspaceRow): number | undefined {
       :busy="busy"
       :touch="touchWorkspace"
       :can-archive-ticket="canChangeTicketArchive"
+      :quoted-ticket-id="draft.quotedTicketId"
+      :pending-action="boardPending"
+      :action-error="error"
       :submit-create-backlog="createBacklogTicket"
       :submit-supplement-backlog="updateBacklogTicket"
       @close="closeProgressBoard"
       @quote-ticket="quoteBoardTicket"
       @archive-ticket="chooseArchive"
       @restore-ticket="chooseArchive"
-      @pause-ticket="ticket => pauseTicket(ticket.id, ticket.stateVersion)"
-      @resume-ticket="ticket => resumeTicket(ticket.id, { expectedVersion: ticket.stateVersion })"
-      @retry-dispatch="ticket => retryTicketDispatch(ticket.id, ticket.stateVersion)"
+      @pause-ticket="ticket => runBoardAction(ticket, 'pause')"
+      @resume-ticket="ticket => runBoardAction(ticket, 'resume')"
+      @retry-dispatch="ticket => runBoardAction(ticket, 'retry')"
     />
     <UiScrollArea ref="scrollArea" fade="top" class="min-h-0 min-w-0 flex-1" content-class="flex min-h-full flex-col" data-session-scroll-area
       :viewport-attrs="{ 'data-session-scroll-viewport': '', onScroll: followScroll }">
@@ -2091,7 +2117,8 @@ function feedbackGroupAccentSlot(row: WorkspaceRow): number | undefined {
       <button v-for="file in missingAttachments" :key="file.id" type="button" class="mr-2 inline-flex items-center gap-1" :aria-label="t('composer.removeAttachment', { name: file.name ?? t('composer.pastedText') })" @click="discardMissing(file.id)">{{ file.name ?? t('composer.pastedText') }}<X :size="14" aria-hidden="true" /></button>
     </div>
     <p v-if="offlineMachine" role="status" class="mb-2 break-words text-sm text-ui-text-muted">{{ t('desktop.offline', { machine: offlineMachine.name }) }}</p>
-    <p v-else-if="error" role="alert" class="mb-2 break-words text-sm text-ui-danger">{{ error }} <button v-if="canRefresh" type="button" class="text-ui-accent" @click="refresh">{{ t('errors.retry') }}</button><button v-if="canSendPlain" type="button" class="text-ui-accent" @click="send(true)">{{ t('superAgent.commands.sendText') }}</button></p>
+    <!-- With the board open, the same message is announced inside the panel, so it is not repeated here. -->
+    <p v-else-if="error && !progressBoardOpen" role="alert" class="mb-2 break-words text-sm text-ui-danger">{{ error }} <button v-if="canRefresh" type="button" class="text-ui-accent" @click="refresh">{{ t('errors.retry') }}</button><button v-if="canSendPlain" type="button" class="text-ui-accent" @click="send(true)">{{ t('superAgent.commands.sendText') }}</button></p>
   </div>
   <UiDialog v-if="choosingStop && stopChoices.length" v-slot="{ close }" :title="t('superAgent.stop.choose')" class="w-[26rem] max-w-[90vw] p-4" @close="choosingStop = false">
     <h2 class="mb-2 font-medium">{{ t('superAgent.stop.choose') }}</h2>

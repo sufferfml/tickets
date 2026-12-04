@@ -1,0 +1,177 @@
+/*
+ * Progress board (`进展`). The SFCs carry color, type, and spacing utilities;
+ * this file holds what utilities cannot express: the board's container query,
+ * the column track grid, scroll affordances, state tones, and the card rail.
+ *
+ * State never rides on color alone: every tone is paired with an icon and a
+ * label in the markup. `data-pb-tone` sets `--pb-tone` / `--pb-tone-soft` so a
+ * state's rail, chip, and callout always agree in light and dark themes.
+ */
+
+[data-pb-tone="accent"] {
+  --pb-tone: var(--ui-color-accent);
+  --pb-tone-soft: color-mix(in srgb, var(--ui-color-accent) 12%, transparent);
+}
+[data-pb-tone="warning"] {
+  --pb-tone: var(--ui-color-warning);
+  --pb-tone-soft: color-mix(in srgb, var(--ui-color-warning) 12%, transparent);
+}
+[data-pb-tone="danger"] {
+  --pb-tone: var(--ui-color-danger);
+  --pb-tone-soft: color-mix(in srgb, var(--ui-color-danger) 10%, transparent);
+}
+[data-pb-tone="success"] {
+  --pb-tone: var(--ui-color-success);
+  --pb-tone-soft: color-mix(in srgb, var(--ui-color-success) 12%, transparent);
+}
+[data-pb-tone="muted"] {
+  --pb-tone: var(--ui-color-text-muted);
+  --pb-tone-soft: var(--ui-color-badge);
+}
+
+.pb-chip,
+.pb-callout {
+  color: var(--pb-tone);
+  background: var(--pb-tone-soft);
+}
+.pb-callout {
+  padding: 0.375rem 0.5rem;
+  border-radius: 0.5rem;
+}
+
+/* The board is a pane inside the app, so it adapts to its own width. */
+.pb-board {
+  container: pb-board / inline-size;
+}
+@container pb-board (inline-size < 62rem) {
+  .pb-hint {
+    display: none;
+  }
+}
+
+/* Four equal tracks. Below the floor the grid overflows and the scroller takes over. */
+.pb-columns {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(17rem, 1fr));
+  gap: 0.75rem;
+  scroll-snap-type: x proximity;
+  /* Keeps snapped and focused cards clear of the edge fades. */
+  scroll-padding-inline: 1rem;
+}
+.pb-column,
+.pb-paused-zone-body {
+  scroll-snap-align: start;
+}
+
+/*
+ * Scroll affordances. A column that has more cards below fades its last pixels
+ * instead of cutting a card in half with no cue; the board's columns fade at
+ * the edge the same way when the window is too narrow for all four. Both run
+ * on the scroller's own scroll position, so nothing fades when the content
+ * fits, and no script listens for scroll.
+ */
+@property --pb-fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --pb-fade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+.pb-columns-scroll {
+  --pb-fade-size: 2.5rem;
+  mask:
+    linear-gradient(#000, #000) no-clip subtract,
+    linear-gradient(to right, #000, transparent) 0 0 / var(--pb-fade-start) 100% no-repeat no-clip,
+    linear-gradient(to right, transparent, #000) 100% 0 / var(--pb-fade-end) 100% no-repeat no-clip;
+  animation: pb-reveal-fade-start linear both, pb-hide-fade-end linear both;
+  animation-timeline: scroll(self inline);
+  animation-range: 0 var(--pb-fade-size), calc(100% - var(--pb-fade-size)) 100%;
+}
+.pb-column-body {
+  --pb-fade-size: 0.875rem;
+  /* Keeps a focused or expanded card clear of the fade. */
+  scroll-padding-block: 1rem;
+  mask:
+    linear-gradient(#000, #000) no-clip subtract,
+    linear-gradient(to bottom, #000, transparent) 0 0 / 100% var(--pb-fade-start) no-repeat no-clip,
+    linear-gradient(to bottom, transparent, #000) 0 100% / 100% var(--pb-fade-end) no-repeat no-clip;
+  animation: pb-reveal-fade-start linear both, pb-hide-fade-end linear both;
+  animation-timeline: scroll(self block);
+  animation-range: 0 var(--pb-fade-size), calc(100% - var(--pb-fade-size)) 100%;
+}
+@keyframes pb-reveal-fade-start {
+  to { --pb-fade-start: var(--pb-fade-size); }
+}
+@keyframes pb-hide-fade-end {
+  from { --pb-fade-end: var(--pb-fade-size); }
+}
+
+/* The paused zone is a quarter of a column: a short fade keeps the first card's actions legible. */
+.pb-paused-zone-body {
+  --pb-fade-size: 0.5rem;
+}
+
+/* An empty column is an invitation: a short, balanced line and one way to act on it. */
+.pb-empty {
+  max-inline-size: 15rem;
+}
+.pb-empty p:first-child {
+  text-wrap: balance;
+}
+.pb-empty p {
+  text-wrap: pretty;
+}
+
+/* Each column is a self-contained layout unit, so a change in one never reflows the board. */
+.pb-column {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 17rem auto 30rem;
+}
+@supports not (content-visibility: auto) {
+  .pb-column {
+    contain: layout style paint;
+  }
+}
+
+/* The state rail: a column of cards can be read by the rhythm of its edges. */
+.pb-card[data-pb-rail]::before {
+  content: "";
+  position: absolute;
+  inset-block: 0.625rem;
+  inset-inline-start: 0;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--pb-tone);
+}
+.pb-card[data-board-card-quoted] {
+  border-color: color-mix(in srgb, var(--ui-color-accent) 60%, var(--ui-color-border));
+}
+.pb-card h4 {
+  text-wrap: balance;
+}
+.pb-card p,
+.pb-card li {
+  text-wrap: pretty;
+}
+
+/* Board controls keep a ring that survives the column's overflow clipping. */
+.pb-board :where(button, [tabindex]):focus-visible {
+  outline: 2px solid var(--ui-color-focus);
+  outline-offset: 1px;
+}
+
+/* The panel answers the toggle by dropping in from the header it belongs to. */
+@media (prefers-reduced-motion: no-preference) {
+  .pb-board {
+    animation: pb-board-in var(--ui-duration-base) var(--ui-ease-out);
+  }
+}
+@keyframes pb-board-in {
+  from {
+    opacity: 0;
+    translate: 0 -0.5rem;
+  }
+}
