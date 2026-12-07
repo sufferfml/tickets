@@ -38,7 +38,29 @@ async function setup(initial: SuperSnapshot, teamId?: string, ios = false, share
       state = { ...state, messages: [...state.messages, message(request.messageId, { text: request.text, replyTo: request.replyTo, state: "routing" })] }
       return state
     }),
-    correct: vi.fn<SuperAgentApi["correct"]>(async () => state),
+    correct: vi.fn<SuperAgentApi["correct"]>(async ({ messageId, ticketId }) => {
+      state = {
+        ...state,
+        messages: state.messages.map(item => item.id === messageId ? { ...item, state: "routing" } : item),
+        ...(state.messageTicketLinks && Object.prototype.hasOwnProperty.call(state.messageTicketLinks, messageId)
+          ? {
+              messageTicketLinks: {
+                ...state.messageTicketLinks,
+                [messageId]: [...new Set([...(state.messageTicketLinks[messageId] ?? []), ticketId])],
+              },
+            }
+          : {}),
+      }
+      return state
+    }),
+    linkMessage: vi.fn<NonNullable<SuperAgentApi["linkMessage"]>>(async ({ messageId, ticketIds }) => {
+      state = {
+        ...state,
+        messageTicketLinks: { ...(state.messageTicketLinks ?? {}), [messageId]: [...ticketIds] },
+        messages: state.messages.map(item => item.id === messageId ? { ...item, ticketIds: [...ticketIds] } : item),
+      }
+      return state
+    }),
     settings: vi.fn<SuperAgentApi["settings"]>(async ({ coordinator, provider, coordinatorSelection, workerSelection, workerMode, workerAutoApprove }) => {
       state = { ...state, ...(coordinator && { coordinator }), ...(provider && { provider }),
         ...(coordinatorSelection && { coordinatorOverrides: { model: coordinatorSelection.model, reasoningEffort: coordinatorSelection.reasoningEffort }, coordinatorSelection }),
@@ -821,7 +843,7 @@ test.each([false, true])("stored history ranges stay hidden and Worker actions t
   const result = wrapper.get('[data-super-message="result"]')
   const toggle = result.get("button[aria-expanded]")
   expect(toggle.attributes("aria-expanded")).toBe("false")
-  expect(result.text()).not.toContain("Change ticket")
+  expect(result.text()).not.toContain("Reassign execution")
   expect(result.text()).not.toContain("Open Session")
   expect(wrapper.find('a[href^="/sessions/90?"]').exists()).toBe(false)
   await toggle.trigger("click")
@@ -829,10 +851,15 @@ test.each([false, true])("stored history ranges stay hidden and Worker actions t
   expect(result.get('a[href="/sessions/9?superFrom=A&superMachine=local-daemon&team=backend-team"]').text()).toBe("Open Session")
   expect(wrapper.find('a[href^="/sessions/90?"]').exists()).toBe(false)
   expect(wrapper.text()).not.toContain("after event 90, through 97")
-  await result.findAll("button").find(x => x.text() === "Change ticket")!.trigger("click")
-  await result.get("select").setValue("install")
+  await result.get("[data-message-reassign-execution]").trigger("click")
+  expect(result.find("select").exists()).toBe(false)
+  expect(result.get("[data-ticket-picker]").attributes("data-ticket-picker-mode")).toBe("single")
+  const installRadio = result.get<HTMLInputElement>('input[type="radio"][data-ticket-picker-option="install"]')
+  expect(result.get("[data-reassign-execution-submit]").text()).toBe("Reassign to this ticket")
+  expect(result.get("[data-reassign-execution-submit]").attributes("disabled")).toBeDefined()
+  await installRadio.trigger("change")
   api.correct.mockRejectedValueOnce(new Error("Already delivered; inspect Session"))
-  await result.get("form").trigger("submit"); await flushPromises()
+  await result.get("[data-reassign-execution-form]").trigger("submit"); await flushPromises()
   expect(api.correct).toHaveBeenCalledExactlyOnceWith({ workspaceId: "A", messageId: "request", ticketId: "install" })
   expect(wrapper.get('[role="alert"]').text()).toContain("Already delivered")
   expect(result.text()).toContain("login")
@@ -842,15 +869,70 @@ test.each([false, true])("stored history ranges stay hidden and Worker actions t
   expect(result.find("form").exists()).toBe(false)
 })
 
-test("an unassigned message can still be linked from its collapsed entry on legacy hosts", async () => {
-  const { api } = await setup(room({ tickets: [ticket("owner")], messages: [message("ask", { state: "answered" })] }))
-  const row = wrapper.get('[data-super-message="ask"]')
-  expect(row.get("button[aria-expanded]").text()).toContain("Link to ticket…")
-  expect(row.text()).not.toContain("Change ticket")
-  await row.get("button[aria-expanded]").trigger("click")
-  await row.get("select").setValue("owner")
-  await row.get("form").trigger("submit")
-  expect(api.correct).toHaveBeenCalledExactlyOnceWith({ workspaceId: "A", messageId: "ask", ticketId: "owner" })
+test.each([false, true])("Mac and iOS share the colored ticket picker for multi-select attribution, clear, routing notice, and single-select reassignment (iOS %s)", async ios => {
+  const originalLocale = i18n.global.locale.value
+  i18n.global.locale.value = "zh-cmn-Hans-CN"
+  onTestFinished(() => { i18n.global.locale.value = originalLocale })
+  const ticketA: SuperTicket = { ...ticket("ta"), title: "iOS 布局", accentSlot: 4 }
+  const ticketB: SuperTicket = { ...ticket("tb"), title: "真机验收", accentSlot: 18 }
+  const ticketC: SuperTicket = { ...ticket("tc"), title: "执行重构", accentSlot: 33 }
+  const { api } = await setup(room({
+    supportsTicketLinks: true,
+    tickets: [ticketA, ticketB, ticketC],
+    messages: [
+      message("ask", { state: "answered", text: "同时涉及布局和验收，后续改派重构" }),
+      message("routing-msg", { state: "routing", text: "正在调度中的消息" }),
+    ],
+  }), "backend-team", ios)
+
+  // 1. Multi-select attribution on unattributed message: select A + B and click 「保存归属」 -> calls linkMessage only, never correct
+  const askRow = wrapper.get('[data-super-message="ask"]')
+  expect(askRow.get("[data-execution-toggle]").text()).toContain("关联到事项…")
+  await askRow.get("[data-execution-toggle]").trigger("click")
+  expect(askRow.find("select").exists()).toBe(false)
+  expect(askRow.get("[data-ticket-picker]").attributes("data-ticket-picker-mode")).toBe("multiple")
+  expect(askRow.get("[data-link-tickets-apply]").text()).toBe("保存归属")
+  if (ios) {
+    expect(askRow.get("[data-ticket-picker-row]").classes()).toContain("ticket-picker-option-touch")
+  } else {
+    expect(askRow.get("[data-ticket-picker-row]").classes()).not.toContain("ticket-picker-option-touch")
+  }
+  await askRow.get('input[type="checkbox"][data-ticket-picker-option="ta"]').trigger("change")
+  await askRow.get('input[type="checkbox"][data-ticket-picker-option="tb"]').trigger("change")
+  await askRow.get("[data-link-tickets-form]").trigger("submit")
+  await flushPromises()
+  expect(api.linkMessage).toHaveBeenLastCalledWith({ workspaceId: "A", messageId: "ask", ticketIds: ["ta", "tb"] })
+  expect(api.correct).not.toHaveBeenCalled()
+  expect(askRow.findAll("[data-execution-toggle] [data-sa-ticket-label]").map(el => el.text())).toEqual(["iOS 布局", "真机验收"])
+
+  // 2. Reassign the same message to C via separate 「改派执行」 (single-select radio + 「改派到此事项」)
+  await askRow.get("[data-execution-toggle]").trigger("click")
+  expect(askRow.get("[data-message-edit-attribution]").text()).toBe("修改归属")
+  expect(askRow.get("[data-message-reassign-execution]").text()).toBe("改派执行")
+  await askRow.get("[data-message-reassign-execution]").trigger("click")
+  expect(askRow.find("select").exists()).toBe(false)
+  expect(askRow.get("[data-ticket-picker]").attributes("data-ticket-picker-mode")).toBe("single")
+  expect(askRow.get("[data-reassign-execution-submit]").text()).toBe("改派到此事项")
+  expect(askRow.get("[data-reassign-execution-submit]").attributes("disabled")).toBeDefined()
+  await askRow.get('input[type="radio"][data-ticket-picker-option="tc"]').trigger("change")
+  await askRow.get("[data-reassign-execution-form]").trigger("submit")
+  await flushPromises()
+  expect(api.correct).toHaveBeenCalledExactlyOnceWith({ workspaceId: "A", messageId: "ask", ticketId: "tc" })
+  // Manual links A & B stay retained alongside C, and routing message now displays routing lock notice
+  expect(askRow.findAll("[data-execution-toggle] [data-sa-ticket-label]").map(el => el.text())).toEqual(["iOS 布局", "真机验收", "执行重构"])
+  expect(askRow.get("[data-attribution-routing-notice]").text()).toBe("调度完成后可修改归属")
+  expect(askRow.find("[data-message-edit-attribution]").exists()).toBe(false)
+
+  // 3. Routing message shows 「调度完成后可修改归属」 and still allows separate 「改派执行」
+  const routingRow = wrapper.get('[data-super-message="routing-msg"]')
+  await routingRow.get("[data-execution-toggle]").trigger("click")
+  expect(routingRow.get("[data-attribution-routing-notice]").text()).toBe("调度完成后可修改归属")
+  expect(routingRow.find("[data-link-tickets-form]").exists()).toBe(false)
+  expect(routingRow.find("select").exists()).toBe(false)
+  expect(routingRow.get("[data-message-reassign-execution]").text()).toBe("改派执行")
+  await routingRow.get("[data-message-reassign-execution]").trigger("click")
+  expect(routingRow.get("[data-ticket-picker]").attributes("data-ticket-picker-mode")).toBe("single")
+  expect(routingRow.get("[data-reassign-execution-submit]").text()).toBe("改派到此事项")
 })
 
 test.each([false, true])("only the latest idle Worker answer links to its native fork dialog (iOS %s)", async ios => {

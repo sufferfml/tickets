@@ -921,3 +921,50 @@ test("Mac and iOS share the full-width ticket disclosure layout while keeping pl
     other.wrapper.unmount()
   }
 })
+
+test("multi-select attribution save and clear via empty selection or clear button only call linkMessage without triggering correct", async () => {
+  const ticketA = makeTicket("ta", "iOS 布局", { accentSlot: 4 })
+  const ticketB = makeTicket("tb", "真机验收", { accentSlot: 18 })
+  const { wrapper, api } = await mountView(makeRoom({
+    tickets: [ticketA, ticketB],
+    messages: [
+      makeMessage("u-1", { role: "user", text: "排查多端布局", state: "answered" }),
+      makeMessage("a-1", { role: "assistant", text: "已整理排查结论", sourceMessageId: "u-1" }),
+    ],
+  }), "zh-cmn-Hans-CN")
+
+  const row = wrapper.get('[data-super-message="u-1"]')
+  await row.get("[data-execution-toggle]").trigger("click")
+  expect(row.get("[data-link-tickets-apply]").text()).toBe("保存归属")
+  await row.get(`[data-ticket-picker-option="${ticketA.id}"]`).trigger("change")
+  await row.get(`[data-ticket-picker-option="${ticketB.id}"]`).trigger("change")
+  await row.get("[data-link-tickets-form]").trigger("submit")
+  await flushPromises()
+  expect(api.linkMessage).toHaveBeenLastCalledWith({ workspaceId: "ws-1", messageId: "u-1", ticketIds: [ticketA.id, ticketB.id] })
+  expect(api.correct).not.toHaveBeenCalled()
+
+  // Clear by unchecking all options and clicking 「保存归属」
+  await row.get("[data-execution-toggle]").trigger("click")
+  await row.get("[data-message-edit-attribution]").trigger("click")
+  await row.get(`[data-ticket-picker-option="${ticketA.id}"]`).trigger("change")
+  await row.get(`[data-ticket-picker-option="${ticketB.id}"]`).trigger("change")
+  await row.get("[data-link-tickets-form]").trigger("submit")
+  await flushPromises()
+  expect(api.linkMessage).toHaveBeenLastCalledWith({ workspaceId: "ws-1", messageId: "u-1", ticketIds: [] })
+  expect(row.get("[data-execution-toggle]").text()).toContain("关联到事项…")
+
+  // Re-link A then clear via 「取消归属」 button
+  await row.get("[data-execution-toggle]").trigger("click")
+  await row.get(`[data-ticket-picker-option="${ticketA.id}"]`).trigger("change")
+  await row.get("[data-link-tickets-form]").trigger("submit")
+  await flushPromises()
+  expect(row.get("[data-execution-toggle]").text()).toBe(ticketA.title)
+
+  await row.get("[data-execution-toggle]").trigger("click")
+  await row.get("[data-message-edit-attribution]").trigger("click")
+  await row.get("[data-link-tickets-clear]").trigger("click")
+  await flushPromises()
+  expect(api.linkMessage).toHaveBeenLastCalledWith({ workspaceId: "ws-1", messageId: "u-1", ticketIds: [] })
+  expect(api.correct).not.toHaveBeenCalled()
+  expect(row.get("[data-execution-toggle]").text()).toContain("关联到事项…")
+})

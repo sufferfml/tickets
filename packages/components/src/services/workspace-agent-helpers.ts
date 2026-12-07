@@ -44,6 +44,10 @@ export function visibleSessionsFor(sessions: { id: string; title?: string }[], r
   return filtered
 }
 
+export function messageIsRouting(message: SuperMessage, byId: ReadonlyMap<string, SuperMessage>): boolean {
+  return message.state === "routing" || (message.role === "assistant" && !!message.sourceMessageId && byId.get(message.sourceMessageId)?.state === "routing")
+}
+
 export function correctionSourceOf(message: SuperMessage | undefined, byId: ReadonlyMap<string, SuperMessage>) {
   if (!message) return
   const source = message.role === "user" ? message : byId.get(message.sourceMessageId ?? "")

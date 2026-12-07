@@ -449,6 +449,117 @@ test("manual linkMessage and createTicket update canonical links without re-rout
   assert.deepEqual(snapCleared.messageTicketLinks?.[ansNote.id], [])
 })
 
+test("manual linkMessage to A and B does not dispatch; subsequent correct to C dispatches only C while preserving A and B manual attribution", async t => {
+  const f = createFixture()
+  let service = f.makeService()
+  await service.init()
+
+  // Prepare three active tickets A, B, C (each with its own Worker session)
+  for (const [id, title] of [["u-init-a", "iOS 布局"], ["u-init-b", "真机验收"], ["u-init-c", "执行重构"]] as const) {
+    f.setRoute(async () => ({
+      reason: `create ${title}`,
+      actions: [{ kind: "create", title, scope: title, prompt: `执行 ${title}` }],
+    }))
+    await service.handle("_deskfleet/super-agent/send", { workspaceId, messageId: id, text: `初始化 ${title}` }, actor)
+    await waitFor(() => f.snap(service), s => s.tickets.some(item => item.title === title && !!item.sessionId))
+  }
+  const snapInit = await f.snap(service)
+  const ticketA = snapInit.tickets.find(item => item.title === "iOS 布局")!
+  const ticketB = snapInit.tickets.find(item => item.title === "真机验收")!
+  const ticketC = snapInit.tickets.find(item => item.title === "执行重构")!
+  assert.ok(ticketA.sessionId && ticketB.sessionId && ticketC.sessionId)
+  for (const tk of [ticketA, ticketB, ticketC]) f.completeTurn(tk.sessionId!, `${tk.title} 初始完成`)
+  await waitFor(() => f.snap(service), s => s.tickets.every(item => item.status === undefined))
+
+  // Send a user message that is answered directly without dispatching any Worker
+  f.setRoute(async () => ({
+    reason: "direct discussion",
+    actions: [{ kind: "answer", text: "这条讨论涉及布局和验收，暂未派工。" }],
+  }))
+  await service.handle("_deskfleet/super-agent/send", { workspaceId, messageId: "u-shared", text: "确认两端选择器和验收边界" }, actor)
+  const snapAnswered = await waitFor(() => f.snap(service), s => s.messages.some(m => m.id === "u-shared" && m.state === "answered"))
+  const ansShared = snapAnswered.messages.find(m => m.role === "assistant" && m.sourceMessageId === "u-shared")!
+
+  const routesBeforeLink = f.routeCalls.length
+  const inputsBefore = async (sessionId: string) => (await f.workers.journal.read(sessionId)).inputs.length
+  const inputsABefore = await inputsBefore(ticketA.sessionId!)
+  const inputsBBefore = await inputsBefore(ticketB.sessionId!)
+  const inputsCBefore = await inputsBefore(ticketC.sessionId!)
+
+  // 1. Manually link u-shared to A and B via linkMessage: MUST NOT trigger coordinator routing or Worker dispatch
+  const snapLinked = await service.handle("_deskfleet/super-agent/linkMessage", {
+    workspaceId,
+    messageId: "u-shared",
+    ticketIds: [ticketA.id, ticketB.id],
+  }, actor)
+  assert.equal(f.routeCalls.length, routesBeforeLink, "linkMessage must not trigger routing")
+  assert.equal(await inputsBefore(ticketA.sessionId!), inputsABefore, "linkMessage must not dispatch to A")
+  assert.equal(await inputsBefore(ticketB.sessionId!), inputsBBefore, "linkMessage must not dispatch to B")
+  assert.equal(await inputsBefore(ticketC.sessionId!), inputsCBefore, "linkMessage must not dispatch to C")
+  assert.deepEqual(snapLinked.messageTicketLinks?.["u-shared"], [ticketA.id, ticketB.id])
+  assert.deepEqual(snapLinked.messageTicketLinks?.[ansShared.id], [ticketA.id, ticketB.id])
+
+  // 2. Reassign execution of u-shared to C via correct: pause route briefly to inspect routing state too
+  let releaseRoute = () => {}
+  const routeGate = new Promise<void>(resolve => { releaseRoute = resolve })
+  f.setRoute(async ctx => {
+    assert.equal(ctx.quote?.ticketId, ticketC.id)
+    await routeGate
+    return {
+      reason: "reassigned to C",
+      actions: [{ kind: "continue", ticketId: ticketC.id, prompt: "由 C 执行该消息" }],
+    }
+  })
+  const snapWhileRouting = await service.handle("_deskfleet/super-agent/correct", {
+    workspaceId,
+    messageId: "u-shared",
+    ticketId: ticketC.id,
+  }, actor)
+  assert.equal(snapWhileRouting.messages.find(m => m.id === "u-shared")?.state, "routing")
+  assert.deepEqual(
+    snapWhileRouting.messageTicketLinks?.["u-shared"],
+    [ticketA.id, ticketB.id],
+    "correct must preserve manual A/B attribution while routing",
+  )
+
+  // Allow routing & dispatch to finish
+  releaseRoute()
+  await waitFor(
+    () => inputsBefore(ticketC.sessionId!),
+    count => count === inputsCBefore + 1,
+  )
+  const snapAfterCorrect = await f.snap(service)
+  assert.equal(await inputsBefore(ticketA.sessionId!), inputsABefore, "A must NOT receive execution on correct to C")
+  assert.equal(await inputsBefore(ticketB.sessionId!), inputsBBefore, "B must NOT receive execution on correct to C")
+  assert.equal(await inputsBefore(ticketC.sessionId!), inputsCBefore + 1, "Only C must receive execution")
+  assert.equal(snapAfterCorrect.messages.find(m => m.id === "u-shared")?.ticketId, ticketC.id)
+  assert.deepEqual(
+    snapAfterCorrect.messageTicketLinks?.["u-shared"],
+    [ticketA.id, ticketB.id, ticketC.id],
+    "manual A/B attribution must stay preserved alongside execution target C",
+  )
+  assert.deepEqual(snapAfterCorrect.messageTicketLinks?.[ansShared.id], [ticketA.id, ticketB.id])
+
+  // Focus check: u-shared appears in A, B, and C focus views
+  const known = new Set(snapAfterCorrect.tickets.map(item => item.id))
+  const sharedLinks = resolveCanonicalMessageTicketIds({
+    message: snapAfterCorrect.messages.find(m => m.id === "u-shared")!,
+    snapshotLinks: snapAfterCorrect.messageTicketLinks,
+    knownTicketIds: known,
+  })
+  assert.equal(messageMatchesTicketFocus(sharedLinks, ticketA.id), true)
+  assert.equal(messageMatchesTicketFocus(sharedLinks, ticketB.id), true)
+  assert.equal(messageMatchesTicketFocus(sharedLinks, ticketC.id), true)
+
+  // Restart service to verify persistence of preserved manual links
+  await service.close()
+  service = f.makeService()
+  await service.init()
+  t.after(() => service.close())
+  const snapRestarted = await f.snap(service)
+  assert.deepEqual(snapRestarted.messageTicketLinks?.["u-shared"], [ticketA.id, ticketB.id, ticketC.id])
+})
+
 test("routeSuperMessage validates sourceDiscussionMessageIds and quoteRole strictly against context IDs", async () => {
   const baseCtx: SuperRouteContext = {
     workspaceId,

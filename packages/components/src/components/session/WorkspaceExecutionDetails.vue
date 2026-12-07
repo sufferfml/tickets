@@ -3,9 +3,10 @@ import { computed, ref } from "vue"
 import { useI18n } from "vue-i18n"
 import { RouterLink, type RouteLocationRaw } from "vue-router"
 import type { FollowUpRunRecord, SuperMessage, SuperTicket } from "@deskfleet/protocol/super-agent"
-import { accentSlotOfTicket, correctionSourceOf, evidenceAvailabilityKey, formatRunTime, visibleSessionsFor, type FollowUpMessageRunInfo } from "../../services/workspace-agent-helpers.ts"
+import { messageIsRouting, correctionSourceOf, evidenceAvailabilityKey, formatRunTime, visibleSessionsFor, type FollowUpMessageRunInfo } from "../../services/workspace-agent-helpers.ts"
 import type { WorkspaceRow } from "../../services/workspace-message-timeline.ts"
 import UiButton from "../common/UiButton.vue"
+import WorkspaceTicketPicker from "./WorkspaceTicketPicker.vue"
 import WorkspaceTicketBrief from "./WorkspaceTicketBrief.vue"
 
 const props = defineProps<{
@@ -30,19 +31,21 @@ const props = defineProps<{
 
 const { t, locale } = useI18n()
 
-const mode = ref<"none" | "attribute" | "create">("none")
-const target = ref("")
+const mode = ref<"none" | "attribute" | "reassign" | "create">("none")
+const target = ref<string[]>([])
 const selectedLinkTickets = ref<string[]>([])
 const newTicketTitle = ref("")
 
+const routing = computed(() => messageIsRouting(props.row.message, props.byId))
+const attributionBlocked = computed(() => props.supportsLinkMutation && !props.row.message.command && routing.value && (props.activeTickets.length > 0 || props.row.ticketIds.length > 0))
 const canEditLinks = computed(() => {
   const m = props.row.message
-  if (!props.supportsLinkMutation || m.command || m.state === "transferred" || m.state === "stopped" || m.state === "routing") return false
+  if (!props.supportsLinkMutation || m.command || m.state === "transferred" || m.state === "stopped" || routing.value) return false
   return props.activeTickets.length > 0 || props.row.ticketIds.length > 0
 })
 const canCreate = computed(() => {
   const m = props.row.message
-  return props.supportsCreateTicket && !m.command && m.state !== "transferred" && m.state !== "stopped" && m.state !== "routing"
+  return props.supportsCreateTicket && !m.command && m.state !== "transferred" && m.state !== "stopped" && !routing.value
 })
 const original = computed(() => correctionSourceOf(props.row.message, props.byId))
 const correctionChoices = computed(() => props.activeTickets.filter(ticket => ticket.id !== original.value?.ticketId))
@@ -55,7 +58,7 @@ const linkableTickets = computed<SuperTicket[]>(() => {
 
 function openAttributionEditor() {
   mode.value = "attribute"
-  target.value = ""
+  target.value = []
   selectedLinkTickets.value = [...props.row.ticketIds]
 }
 function openCreateForm() {
@@ -71,15 +74,11 @@ const pureUnattributed = props.row.linkedTickets.length === 0
   && sessions.value.length === 0
   && !(props.row.message.reason && props.row.message.state !== "failed" && props.row.message.state !== "uncertain")
 if (pureUnattributed) {
-  if (canEditLinks.value || canCorrect.value) openAttributionEditor()
-  else if (canCreate.value) openCreateForm()
+  if (canEditLinks.value) openAttributionEditor()
+  else if (!attributionBlocked.value && canCreate.value) openCreateForm()
+  else if (!attributionBlocked.value && canCorrect.value) mode.value = "reassign"
 }
 
-function toggleLink(ticketId: string) {
-  selectedLinkTickets.value = selectedLinkTickets.value.includes(ticketId)
-    ? selectedLinkTickets.value.filter(id => id !== ticketId)
-    : [...selectedLinkTickets.value, ticketId]
-}
 async function applyLinkEdit() {
   await props.linkMessage(props.row.message.id, [...selectedLinkTickets.value])
 }
@@ -87,7 +86,8 @@ async function clearLinkEdit() {
   if (await props.linkMessage(props.row.message.id, [])) selectedLinkTickets.value = []
 }
 async function applyCorrection() {
-  if (original.value && target.value && await props.correct(original.value.id, target.value)) mode.value = "none"
+  const targetId = target.value[0]
+  if (original.value && targetId && correctionChoices.value.some(ticket => ticket.id === targetId) && await props.correct(original.value.id, targetId)) mode.value = "none"
 }
 async function applyCreateTicket() {
   const title = newTicketTitle.value.trim()
@@ -116,31 +116,42 @@ const evidenceAvailabilityLabel = (availability: FollowUpRunRecord["evidenceAvai
     <div :class="touch && 'workspace-touch-actions'" class="flex flex-wrap items-center gap-x-3 gap-y-1">
       <RouterLink v-for="session in sessions" :key="session.id" :to="sessionRoute(session.id)" data-message-open-session class="inline-flex items-center text-ui-accent">{{ session.title ? t('superAgent.openTicketSession', { name: session.title }) : t('superAgent.openSession') }}</RouterLink>
       <RouterLink v-if="runInfo?.scheduleId" :to="scheduleRoute(runInfo.scheduleId)" data-message-open-schedule class="inline-flex items-center text-ui-accent">{{ t('superAgent.followUp.openSchedule') }}</RouterLink>
-      <button v-if="row.linkedTickets.length > 0 && (canEditLinks || canCorrect) && mode !== 'attribute'" type="button" data-message-edit-attribution class="text-ui-accent" @click="openAttributionEditor">{{ t('superAgent.correct') }}</button>
-      <button v-else-if="row.linkedTickets.length === 0 && (canEditLinks || canCorrect) && mode !== 'attribute'" type="button" data-message-link-ticket class="text-ui-accent" @click="openAttributionEditor">{{ t('superAgent.linkToTicket') }}</button>
+      <button v-if="row.linkedTickets.length > 0 && canEditLinks && mode !== 'attribute'" type="button" data-message-edit-attribution class="text-ui-accent" @click="openAttributionEditor">{{ t('superAgent.correct') }}</button>
+      <button v-else-if="row.linkedTickets.length === 0 && canEditLinks && mode !== 'attribute'" type="button" data-message-link-ticket class="text-ui-accent" @click="openAttributionEditor">{{ t('superAgent.linkToTicket') }}</button>
+      <span v-else-if="attributionBlocked" data-attribution-routing-notice role="status" class="text-ui-text-muted">{{ t('superAgent.attributionLockedWhileRouting') }}</span>
+      <button v-if="canCorrect && mode !== 'reassign'" type="button" data-message-reassign-execution class="text-ui-accent" @click="target = []; mode = 'reassign'">{{ t('superAgent.reassignExecution') }}</button>
       <button v-if="canCreate && mode !== 'create'" type="button" data-message-create-ticket class="text-ui-accent" @click="openCreateForm">{{ t('superAgent.createTicket') }}</button>
     </div>
     <form v-if="mode === 'attribute' && canEditLinks" data-link-tickets-form class="mt-2 flex flex-col gap-2" @submit.prevent="applyLinkEdit">
-      <div v-if="linkableTickets.length" class="flex flex-col gap-1">
-        <label v-for="item in linkableTickets" :key="item.id" class="flex cursor-pointer items-center gap-2 text-xs text-ui-text">
-          <input type="checkbox" :value="item.id" :checked="selectedLinkTickets.includes(item.id)" :data-link-ticket-option="item.id" @change="toggleLink(item.id)" />
-          <span :data-sa-accent-slot="accentSlotOfTicket(item)" class="truncate" :class="accentSlotOfTicket(item) !== undefined ? 'sa-ticket-accent sa-ticket-label' : undefined">{{ item.title }}</span>
-        </label>
-      </div>
-      <p v-else class="m-0 text-ui-text-muted">{{ t('superAgent.noTicketsAvailable') }}</p>
-      <div class="flex flex-wrap items-center gap-2">
-        <UiButton v-if="linkableTickets.length" type="submit" size="sm" data-link-tickets-apply :disabled="busy">{{ t('superAgent.apply') }}</UiButton>
+      <WorkspaceTicketPicker
+        v-model="selectedLinkTickets"
+        mode="multiple"
+        :tickets="linkableTickets"
+        :label="t('superAgent.correct')"
+        :empty-text="t('superAgent.noTicketsAvailable')"
+        :disabled="busy"
+        :touch="touch"
+      />
+      <div :class="touch && 'workspace-touch-actions'" class="flex flex-wrap items-center gap-2">
+        <UiButton v-if="linkableTickets.length" type="submit" size="sm" data-link-tickets-apply :disabled="busy">{{ t('superAgent.saveAttribution') }}</UiButton>
         <UiButton v-if="row.linkedTickets.length > 0" type="button" variant="ghost" size="sm" data-link-tickets-clear :disabled="busy" @click="clearLinkEdit">{{ t('superAgent.clearAttribution') }}</UiButton>
         <UiButton type="button" variant="ghost" size="sm" @click="mode = 'none'">{{ t('catalog.cancel') }}</UiButton>
       </div>
     </form>
-    <form v-else-if="mode === 'attribute'" class="mt-2 flex flex-wrap gap-2" @submit.prevent="applyCorrection">
-      <select v-model="target" :aria-label="t('superAgent.targetTicket')" class="max-w-full rounded border border-ui-border bg-ui-canvas p-1 text-sm">
-        <option value="" disabled>{{ t('superAgent.targetTicket') }}</option>
-        <option v-for="item in correctionChoices" :key="item.id" :value="item.id">{{ item.title }}</option>
-      </select>
-      <UiButton type="submit" size="sm" :disabled="!target || busy">{{ t('superAgent.apply') }}</UiButton>
-      <UiButton variant="ghost" size="sm" @click="mode = 'none'">{{ t('catalog.cancel') }}</UiButton>
+    <form v-if="mode === 'reassign' && canCorrect" data-reassign-execution-form class="mt-2 flex flex-col gap-2" @submit.prevent="applyCorrection">
+      <WorkspaceTicketPicker
+        v-model="target"
+        mode="single"
+        :tickets="correctionChoices"
+        :label="t('superAgent.reassignExecution')"
+        :empty-text="t('superAgent.noTicketsAvailable')"
+        :disabled="busy"
+        :touch="touch"
+      />
+      <div :class="touch && 'workspace-touch-actions'" class="flex flex-wrap items-center gap-2">
+        <UiButton type="submit" size="sm" data-reassign-execution-submit :disabled="!target.length || busy">{{ t('superAgent.reassignToTicket') }}</UiButton>
+        <UiButton type="button" variant="ghost" size="sm" @click="mode = 'none'">{{ t('catalog.cancel') }}</UiButton>
+      </div>
     </form>
     <form v-if="mode === 'create'" data-create-ticket-form class="mt-2 flex flex-wrap items-center gap-2" @submit.prevent="applyCreateTicket">
       <input v-model="newTicketTitle" type="text" maxlength="200" data-create-ticket-title :aria-label="t('superAgent.createTicketTitle')" :placeholder="t('superAgent.createTicketPlaceholder')" class="min-w-44 flex-1 rounded border border-ui-border bg-ui-canvas px-2 py-1 text-xs text-ui-text" />

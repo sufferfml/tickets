@@ -1935,7 +1935,6 @@ export class SuperAgentService {
       original.corrections ??= []
       original.corrections.push({ fromTicketId: original.correctedTicketId || original.ticketId, toTicketId: ticketId, actor, createdAt: new Date().toISOString() })
       original.ticketId = undefined; original.sessionId = undefined; delete original.sendAttribution
-      if (room.messageLinks) delete room.messageLinks[original.id]
       original.correctedTicketId = ticketId; original.state = "routing"; original.reason = undefined
       original.revision = (original.revision || 0) + 1; original.actor = actor; original.retryable = undefined
     })
@@ -2685,6 +2684,9 @@ export class SuperAgentService {
         : source.sendAttribution !== undefined
           ? (source.sendAttribution ?? undefined)
           : focus
+      if (room.messageLinks && Object.prototype.hasOwnProperty.call(room.messageLinks, source.id) && chosen.size > 0) {
+        for (const tid of chosen) appendMessageTicketLinks(room, [source.id], tid)
+      }
       schedule.feedbackItems.push(...recordAppliedRouteFeedback({ room, source, focus: feedbackFocus, intents: schedule.intents, publicFeedback: decision.publicFeedback }))
       return schedule
     })

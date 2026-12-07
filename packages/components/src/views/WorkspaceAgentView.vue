@@ -43,7 +43,7 @@ import { useWorkspaceAgentSummary } from "../composables/useWorkspaceAgentSummar
 import { useWorkspaceConversation } from "../composables/useWorkspaceConversation.ts"
 import { useWorkspaceFollowUpRuns } from "../composables/useWorkspaceFollowUpRuns.ts"
 import { useWorkspaceReadTracking } from "../composables/useWorkspaceReadTracking.ts"
-import { accentSlotOfTicket, attributedTicketsForFeedbackItem, correctionSourceOf, singleAccentSlotFor, visibleSessionsFor, type FollowUpMessageRunInfo } from "../services/workspace-agent-helpers.ts"
+import { accentSlotOfTicket, attributedTicketsForFeedbackItem, correctionSourceOf, messageIsRouting, singleAccentSlotFor, visibleSessionsFor, type FollowUpMessageRunInfo } from "../services/workspace-agent-helpers.ts"
 import { sortArchivedWorkspaceItems } from "../services/workspace-archived-items.ts"
 import { buildWorkspaceTranscript, filterFeedbackForFocusedTicket, filterProgressForFocusedTicket, filterWorkspaceRowsByTicket, indexWorkspaceTranscriptLocateTargets, missingWorker, previousUserMessageId, resolveWorkspaceStoppedTurns, stoppableSteps, workerSummary, workspaceMessageRows, type ArchivedSegmentEntry, type InnerTranscriptEntry, type WorkspaceLocateTarget, type WorkspaceReplyProgress as ReplyProgress, type WorkspaceRow } from "../services/workspace-message-timeline.ts"
 import PendingReplyIcon from "../components/common/PendingReplyIcon.vue"
@@ -328,7 +328,8 @@ const lastMessageByTicket = computed(() => {
 })
 
 function canAttributeMessage(message: SuperMessage): boolean {
-  const mutable = !message.command && message.state !== "transferred" && message.state !== "stopped" && message.state !== "routing"
+  const mutable = !message.command && message.state !== "transferred" && message.state !== "stopped" && !messageIsRouting(message, byId.value)
+  if (!message.command && messageIsRouting(message, byId.value) && supportsLinkMutation.value && (activeTickets.value.length || rowById.value.get(message.id)?.ticketIds.length)) return true
   if (mutable && supportsCreateTicket.value) return true
   if (mutable && supportsLinkMutation.value && (activeTickets.value.length > 0 || (rowById.value.get(message.id)?.ticketIds.length ?? 0) > 0)) return true
   const source = correctionSourceOf(message, byId.value)
@@ -1091,7 +1092,7 @@ function hasVisibleFeedbackGroup(row: WorkspaceRow): boolean {
                           :tickets="row.linkedTickets"
                           :expanded="details === row.message.id"
                           :controls-id="detailsPanelId(row.message.id)"
-                          :fallback-label="runInfoByMessageId.get(row.message.id)?.title ?? (visibleSessionsFor(row.sessions, undefined).length ? t('superAgent.ticketDetails') : t('superAgent.linkToTicket'))"
+                          :fallback-label="runInfoByMessageId.get(row.message.id)?.title ?? (visibleSessionsFor(row.sessions, undefined).length ? t('superAgent.ticketDetails') : (!supportsLinkMutation && !supportsCreateTicket && correctionSourceOf(row.message, byId) ? t('superAgent.reassignExecution') : t('superAgent.linkToTicket')))"
                           :touch="touchWorkspace"
                           @toggle="toggleDetails(row.message.id)"
                         />
