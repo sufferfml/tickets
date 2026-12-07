@@ -40,10 +40,12 @@ function flyToCard(scope: HTMLElement, card: HTMLElement, from: DOMRect, signal:
   })
   scope.append(copy)
   const style = getComputedStyle(scope)
+  const duration = style.getPropertyValue("--pb-move-duration").trim()
+  const durationMs = Number.parseFloat(duration) * (duration.endsWith("ms") ? 1 : 1000)
   const animation = copy.animate([
     { transform: `translate(${from.left - to.left}px, ${from.top - to.top}px) scale(${from.width / to.width}, ${from.height / to.height})` },
     { transform: "none" },
-  ], { duration: parseFloat(style.getPropertyValue("--pb-move-duration")), easing: style.getPropertyValue("--ui-ease-out").trim() || "ease-out" })
+  ], { duration: durationMs, easing: style.getPropertyValue("--ui-ease-out").trim() || "ease-out" })
   card.classList.add("pb-moving-destination")
   const cancel = () => animation.cancel()
   signal.addEventListener("abort", cancel, { once: true })
