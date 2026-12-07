@@ -276,3 +276,288 @@ async fn history_capture_pages_keep_independent_session_and_receipt_cursors() {
         assert_eq!(events[0].seq.as_i64(), 201);
     }
 }
+
+#[tokio::test]
+async fn session_states_reflect_activity_precedence_completion_and_archive_atomically() {
+    use deskfleet_store::AgentSessionActivity;
+
+    let local = LocalCatalog::open_in_memory("states").await.unwrap();
+    let created = create(&local).await;
+    let id = created.session.id;
+
+    // Fresh session starts idle at seq 0.
+    let initial = local.agent_session_states().await.unwrap();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].id, id);
+    assert_eq!(initial[0].archive_state, "active");
+    assert_eq!(initial[0].last_event_seq.as_i64(), 0);
+    assert_eq!(initial[0].working, AgentSessionActivity::Idle);
+    assert_eq!(
+        serde_json::to_value(&initial[0]).unwrap()["working"],
+        json!(false)
+    );
+
+    // Commit running run + input + running turn -> working: "working".
+    let submit = command(&local, Some(id)).await;
+    let dispatch = command(&local, Some(id)).await;
+    let user_input = input(&local, &submit, 1).await;
+    let mut turn: AgentTurn = parse(json!({
+        "id": local.agent_allocate_id().await.unwrap().to_string(),
+        "sessionId": id,
+        "initialInputId": user_input.id,
+        "dispatchCommandId": dispatch.id,
+        "runGeneration": 1,
+        "state": "running",
+        "startedAt": TIME,
+    }));
+    let mut c1 = transaction(&created.session);
+    c1.command = Some(submit);
+    c1.runs = vec![run(id, 1)];
+    c1.inputs = vec![user_input];
+    c1.events = vec![event(id, EventKind::Run, run(id, 1))];
+    let r1 = local.agent_commit(c1).await.unwrap();
+
+    let mut c2 = transaction(r1.session.as_ref().unwrap());
+    c2.command = Some(dispatch);
+    c2.turns = vec![turn.clone()];
+    c2.events = vec![event(id, EventKind::Turn, &turn)];
+    let r2 = local.agent_commit(c2).await.unwrap();
+
+    let during_turn = local.agent_session_states().await.unwrap();
+    assert_eq!(during_turn[0].working, AgentSessionActivity::Working);
+    assert_eq!(
+        during_turn[0].last_event_seq,
+        r2.session.as_ref().unwrap().last_event_seq
+    );
+    assert_eq!(
+        serde_json::to_value(&during_turn[0]).unwrap()["working"],
+        json!("working")
+    );
+
+    // Pending elicitation outranks running turn -> "question".
+    let mut elicitation: AgentElicitation = parse(json!({
+        "id": local.agent_allocate_id().await.unwrap().to_string(),
+        "sessionId": id,
+        "runGeneration": 1,
+        "turnId": turn.id,
+        "request": {"message": "Proceed?", "mode": "form", "requestedSchema": {"type": "object", "properties": {}}},
+        "state": "pending",
+        "createdAt": TIME,
+    }));
+    let mut c3 = transaction(r2.session.as_ref().unwrap());
+    c3.elicitations = vec![elicitation.clone()];
+    c3.events = vec![event(id, EventKind::Elicitation, &elicitation)];
+    let r3 = local.agent_commit(c3).await.unwrap();
+    assert_eq!(
+        local.agent_session_states().await.unwrap()[0].working,
+        AgentSessionActivity::Question
+    );
+
+    // Pending permission outranks both elicitation and running turn -> "permission".
+    let mut permission: AgentPermission = parse(json!({
+        "id": local.agent_allocate_id().await.unwrap().to_string(),
+        "sessionId": id,
+        "runGeneration": 1,
+        "turnId": turn.id,
+        "request": {"sessionId": "p", "options": [], "toolCall": {"toolCallId": "tc-1", "title": "ls"}},
+        "state": "pending",
+        "createdAt": TIME,
+    }));
+    let mut c4 = transaction(r3.session.as_ref().unwrap());
+    c4.permissions = vec![permission.clone()];
+    c4.events = vec![event(id, EventKind::Permission, &permission)];
+    let r4 = local.agent_commit(c4).await.unwrap();
+    let with_perm = local.agent_session_states().await.unwrap();
+    assert_eq!(with_perm[0].working, AgentSessionActivity::Permission);
+    assert_eq!(
+        serde_json::to_value(&with_perm[0]).unwrap()["working"],
+        json!("permission")
+    );
+
+    // Resolving permission, elicitation, and completing turn returns to Idle (matching session 60).
+    permission.state = PermissionState::Resolved;
+    permission.resolved_at = Some(TIME.into());
+    elicitation.state = ElicitationState::Resolved;
+    elicitation.resolved_at = Some(TIME.into());
+    turn.state = TurnState::Completed;
+    turn.ended_at = Some(TIME.into());
+    let mut c5 = transaction(r4.session.as_ref().unwrap());
+    c5.permissions = vec![permission];
+    c5.elicitations = vec![elicitation];
+    c5.turns = vec![turn];
+    c5.events = vec![event(id, EventKind::Turn, c5.turns[0].clone())];
+    let r5 = local.agent_commit(c5).await.unwrap();
+    let completed = local.agent_session_states().await.unwrap();
+    assert_eq!(completed[0].archive_state, "active");
+    assert_eq!(completed[0].working, AgentSessionActivity::Idle);
+    assert_eq!(
+        completed[0].last_event_seq,
+        r5.session.as_ref().unwrap().last_event_seq
+    );
+
+    // Archiving retains Idle and updates archive_state.
+    let mut archived_session = r5.session.unwrap();
+    archived_session.archive_state = ArchiveState::Archived;
+    let mut c6 = transaction(&archived_session);
+    c6.session = Some(archived_session.clone());
+    c6.events = vec![event(id, EventKind::Session, &archived_session)];
+    local.agent_commit(c6).await.unwrap();
+    let archived = local.agent_session_states().await.unwrap();
+    assert_eq!(archived[0].archive_state, "archived");
+    assert_eq!(archived[0].working, AgentSessionActivity::Idle);
+
+    local.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn agent_session_states_keep_accepted_uncompleted_url_elicitation_as_question_until_complete_or_turn_end()
+ {
+    use deskfleet_store::AgentSessionActivity;
+
+    let local = LocalCatalog::open_in_memory("URL Elicitation Activity Machine")
+        .await
+        .unwrap();
+    let created = create(&local).await;
+    let id = created.session.id;
+
+    let submit = command(&local, Some(id)).await;
+    let dispatch = command(&local, Some(id)).await;
+    let user_input = input(&local, &submit, 1).await;
+    let mut turn: AgentTurn = parse(json!({
+        "id": local.agent_allocate_id().await.unwrap().to_string(),
+        "sessionId": id,
+        "initialInputId": user_input.id,
+        "dispatchCommandId": dispatch.id,
+        "runGeneration": 1,
+        "state": "running",
+        "startedAt": TIME,
+    }));
+    let mut c1 = transaction(&created.session);
+    c1.command = Some(submit);
+    c1.runs = vec![run(id, 1)];
+    c1.inputs = vec![user_input];
+    c1.events = vec![event(id, EventKind::Run, run(id, 1))];
+    let r1 = local.agent_commit(c1).await.unwrap();
+
+    let mut c2 = transaction(r1.session.as_ref().unwrap());
+    c2.command = Some(dispatch);
+    c2.turns = vec![turn.clone()];
+    c2.events = vec![event(id, EventKind::Turn, &turn)];
+    let r2 = local.agent_commit(c2).await.unwrap();
+
+    // 1. Pending URL elicitation -> Question.
+    let mut url_q: AgentElicitation = parse(json!({
+        "id": local.agent_allocate_id().await.unwrap().to_string(),
+        "sessionId": id,
+        "runGeneration": 1,
+        "turnId": turn.id,
+        "request": {
+            "sessionId": "p",
+            "mode": "url",
+            "elicitationId": "browser-1",
+            "message": "Continue in browser",
+            "url": "https://example.invalid/continue",
+        },
+        "state": "pending",
+        "createdAt": TIME,
+    }));
+    let mut c3 = transaction(r2.session.as_ref().unwrap());
+    c3.elicitations = vec![url_q.clone()];
+    c3.events = vec![event(id, EventKind::Elicitation, &url_q)];
+    let r3 = local.agent_commit(c3).await.unwrap();
+    assert_eq!(
+        local.agent_session_states().await.unwrap()[0].working,
+        AgentSessionActivity::Question
+    );
+
+    // 2. Accepted URL elicitation without completedAt during active turn -> STILL Question.
+    url_q.state = ElicitationState::Resolved;
+    url_q.response = Some(json!({ "action": "accept" }));
+    url_q.resolved_at = Some(TIME.into());
+    let mut c4 = transaction(r3.session.as_ref().unwrap());
+    c4.elicitations = vec![url_q.clone()];
+    c4.events = vec![event(id, EventKind::Elicitation, &url_q)];
+    let r4 = local.agent_commit(c4).await.unwrap();
+    assert_eq!(
+        local.agent_session_states().await.unwrap()[0].working,
+        AgentSessionActivity::Question
+    );
+
+    // 3. Browser completion sets completedAt -> drops back to Working while turn runs.
+    url_q.completed_at = Some(TIME.into());
+    let mut c5 = transaction(r4.session.as_ref().unwrap());
+    c5.elicitations = vec![url_q.clone()];
+    c5.events = vec![event(id, EventKind::Elicitation, &url_q)];
+    let r5 = local.agent_commit(c5).await.unwrap();
+    assert_eq!(
+        local.agent_session_states().await.unwrap()[0].working,
+        AgentSessionActivity::Working
+    );
+
+    // 4. Declined URL elicitation does NOT stay Question.
+    let declined_q: AgentElicitation = parse(json!({
+        "id": local.agent_allocate_id().await.unwrap().to_string(),
+        "sessionId": id,
+        "runGeneration": 1,
+        "turnId": turn.id,
+        "request": {
+            "sessionId": "p",
+            "mode": "url",
+            "elicitationId": "browser-2",
+            "message": "Continue in browser",
+            "url": "https://example.invalid/continue-2",
+        },
+        "state": "resolved",
+        "response": { "action": "decline" },
+        "createdAt": TIME,
+        "resolvedAt": TIME,
+    }));
+    let mut c6 = transaction(r5.session.as_ref().unwrap());
+    c6.elicitations = vec![declined_q.clone()];
+    c6.events = vec![event(id, EventKind::Elicitation, &declined_q)];
+    let r6 = local.agent_commit(c6).await.unwrap();
+    assert_eq!(
+        local.agent_session_states().await.unwrap()[0].working,
+        AgentSessionActivity::Working
+    );
+
+    // 5. Accepted uncompleted URL elicitation clears to Idle once its owning turn finishes.
+    let uncompleted_q: AgentElicitation = parse(json!({
+        "id": local.agent_allocate_id().await.unwrap().to_string(),
+        "sessionId": id,
+        "runGeneration": 1,
+        "turnId": turn.id,
+        "request": {
+            "sessionId": "p",
+            "mode": "url",
+            "elicitationId": "browser-3",
+            "message": "Continue in browser",
+            "url": "https://example.invalid/continue-3",
+        },
+        "state": "resolved",
+        "response": { "action": "accept" },
+        "createdAt": TIME,
+        "resolvedAt": TIME,
+    }));
+    let mut c7 = transaction(r6.session.as_ref().unwrap());
+    c7.elicitations = vec![uncompleted_q.clone()];
+    c7.events = vec![event(id, EventKind::Elicitation, &uncompleted_q)];
+    let r7 = local.agent_commit(c7).await.unwrap();
+    assert_eq!(
+        local.agent_session_states().await.unwrap()[0].working,
+        AgentSessionActivity::Question
+    );
+
+    turn.state = TurnState::Completed;
+    turn.ended_at = Some(TIME.into());
+    let mut c8 = transaction(r7.session.as_ref().unwrap());
+    c8.turns = vec![turn.clone()];
+    c8.events = vec![event(id, EventKind::Turn, &turn)];
+    local.agent_commit(c8).await.unwrap();
+    assert_eq!(
+        local.agent_session_states().await.unwrap()[0].working,
+        AgentSessionActivity::Idle
+    );
+
+    local.close().await.unwrap();
+}

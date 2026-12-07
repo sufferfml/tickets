@@ -442,11 +442,21 @@ test("catalog activity distinguishes pending permissions and questions from runn
     { session: { id: "1" }, turns: [{ id: "turn", state: "running" }], permissions: [{ id: "p1", state: "pending" }], elicitations: [{ id: "e1", state: "pending" }] },
     { session: { id: "2" }, turns: [{ id: "turn", state: "running" }], permissions: [{ id: "p1", state: "resolved" }], elicitations: [{ id: "e1", state: "pending" }] },
     { session: { id: "3" }, turns: [{ id: "turn", state: "running" }], permissions: [{ id: "p1", state: "resolved" }], elicitations: [{ id: "e1", state: "resolved" }] },
+    { session: { id: "4" }, turns: [{ id: "turn", state: "running" }], permissions: [], elicitations: [{ id: "e1", state: "resolved", turnId: "turn", request: { mode: "url" }, response: { action: "accept" } }] },
+    { session: { id: "5" }, turns: [{ id: "turn", state: "running" }], permissions: [], elicitations: [{ id: "e1", state: "resolved", turnId: "turn", request: { mode: "url" }, response: { action: "accept" }, completedAt: "2026-12-03T00:00:00Z" }] },
+    { session: { id: "6" }, turns: [{ id: "turn", state: "running" }], permissions: [], elicitations: [{ id: "e1", state: "resolved", turnId: "turn", request: { mode: "url" }, response: { action: "decline" } }] },
+    { session: { id: "7" }, turns: [{ id: "turn", state: "completed" }], permissions: [], elicitations: [{ id: "e1", state: "resolved", turnId: "turn", request: { mode: "url" }, response: { action: "accept" } }] },
+    { session: { id: "8" }, turns: [{ id: "turn", state: "running" }], permissions: [], elicitations: [{ id: "e1", state: "resolved", turnId: "turn", request: { mode: "form" }, response: { action: "accept" } }] },
   ] as never)
   expect(await f.remote.api.agent.history!.list()).toEqual([
     { id: "1", working: "permission" },
     { id: "2", working: "question" },
     { id: "3", working: true },
+    { id: "4", working: "question" },
+    { id: "5", working: true },
+    { id: "6", working: true },
+    { id: "7", working: false },
+    { id: "8", working: true },
   ])
 })
 

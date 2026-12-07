@@ -593,6 +593,16 @@ impl NativeCatalog {
     }
 
     #[napi]
+    pub async fn agent_session_states(&self) -> Result<String> {
+        json(
+            self.catalog
+                .agent_session_states()
+                .await
+                .map_err(native_error)?,
+        )
+    }
+
+    #[napi]
     pub async fn agent_session(&self, session_id: String) -> Result<String> {
         json(
             self.catalog

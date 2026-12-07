@@ -7,6 +7,7 @@ import type { CatalogSnapshot } from "./catalog.ts"
 import type { DesktopEvent, DesktopOffer, DesktopStart, IceCandidate } from "./desktop-media.ts"
 import type { TerminalOffer } from "@deskfleet/protocol/control"
 import type { AgentMethod, AgentMethods } from "@deskfleet/protocol/agent"
+import { isAwaitingElicitation } from "@deskfleet/protocol/agent-elicitation"
 import type { TerminalSummary } from "./terminal.ts"
 import { LocalDataChannel } from "./local-channels.ts"
 import type { DataChannel } from "./data-channel.ts"
@@ -194,7 +195,7 @@ export function remoteMachineClient(host: DeskfleetDesktopApi, central: CentralA
           ...snapshot.session,
           lastMessageAt: snapshot.session.lastMessageAt ?? snapshot.turns.reduce<string | undefined>((latest, t) => t.endedAt && (!latest || t.endedAt > latest) ? t.endedAt : latest, undefined),
           working: snapshot.permissions?.some(permission => permission.state === "pending") ? "permission" as const
-            : snapshot.elicitations?.some(elicitation => elicitation.state === "pending") ? "question" as const
+            : snapshot.elicitations?.some(elicitation => isAwaitingElicitation(elicitation, snapshot.turns)) ? "question" as const
             : snapshot.turns.some(turn => ["starting", "running", "cancelling"].includes(turn.state)),
         })),
         snapshot: async sessionId => (await central.session(machine.teamId, machine.id, sessionId)).snapshot,

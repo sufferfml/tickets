@@ -1,8 +1,46 @@
 import type { AgentSessionRecord } from "@deskfleet/protocol/agent"
 import { inferLegacyArchiveSource } from "@deskfleet/protocol/super-agent"
 import { stopObjective } from "./objective.ts"
+import type { SuperSessionArchiveState } from "@deskfleet/protocol/super-agent"
 import { withdrawDispatch } from "./stop.ts"
 import type { StoredSuperTicket, SuperRoom, SuperUserState } from "./state.ts"
+
+type SessionArchiveStateInput = Pick<AgentSessionRecord, "id" | "archiveState" | "lastEventSeq" | "lifecycle"> & {
+  working?: SuperSessionArchiveState["working"]
+}
+
+export function mergeSessionArchiveState(
+  target: Record<string, SuperSessionArchiveState>,
+  session: SessionArchiveStateInput,
+): void {
+  if (session.lifecycle === "deleting") return
+  const working = session.archiveState === "archived" ? false : session.working
+  const next: SuperSessionArchiveState = {
+    archiveState: session.archiveState,
+    lastEventSeq: session.lastEventSeq,
+    ...(working !== undefined ? { working } : {}),
+  }
+  const existing = target[session.id]
+  if (!existing) {
+    target[session.id] = next
+    return
+  }
+  try {
+    const diff = BigInt(session.lastEventSeq) - BigInt(existing.lastEventSeq)
+    if (diff < 0n) return
+    if (diff === 0n) {
+      target[session.id] = {
+        archiveState: next.archiveState,
+        lastEventSeq: next.lastEventSeq,
+        ...(next.working !== undefined ? { working: next.working } : existing.working !== undefined ? { working: existing.working } : {}),
+      }
+      return
+    }
+  } catch {
+    // Non-numeric sequences fall through to latest write.
+  }
+  target[session.id] = next
+}
 
 type WorkerLifecycle = Pick<AgentSessionRecord, "archiveState" | "context" | "lifecycle"> & { updatedAt?: string }
 

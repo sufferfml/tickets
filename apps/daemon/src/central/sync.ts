@@ -39,7 +39,9 @@ export class CentralSync {
     this.#history = new HistorySync(agents.journal, post, () => this.#enabled && !this.#closed)
     this.#superAgent = superAgent
     this.#unsubscribe = [agents.onEvent(event => {
-      if (event.kind === "session") this.#catalogDirty = true
+      if (event.kind === "session" || event.kind === "turn" || event.kind === "permission" || event.kind === "elicitation") {
+        this.#catalogDirty = true
+      }
       this.changed(event.sessionId)
     }), catalog.onChange(() => this.changed()), providers.onChanged(() => this.changed())]
     if (providerUpdates) this.#unsubscribe.push(providerUpdates.onChanged(() => this.changed()))

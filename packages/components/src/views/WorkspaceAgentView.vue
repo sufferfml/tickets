@@ -105,8 +105,11 @@ const { snapshot, draft, attachments, mentions, missingAttachments, discardMissi
     for (const ticket of value.tickets) {
       if (!ticket.sessionId || !ticket.archiveState) continue
       const known = authoritative?.[ticket.sessionId]
-      if (known) agents.applyArchiveState(ticket.sessionId, known.archiveState, known.lastEventSeq)
-      else if (agents.sessions[ticket.sessionId]?.archiveState !== ticket.archiveState) needsReconcile = true
+      if (known) {
+        agents.applyArchiveState(ticket.sessionId, known.archiveState, known.lastEventSeq, known.working)
+      } else if (agents.sessions[ticket.sessionId]?.archiveState !== ticket.archiveState) {
+        needsReconcile = true
+      }
     }
     if (needsReconcile) void agents.reconcileSessionList()
   },
@@ -230,9 +233,13 @@ async function confirmArchive() {
     const sessionId = c.ticket.sessionId ?? null
     await archiveTicket(c.ticket.id, sessionId, c.archive, c.operationId, c.ticket.stateVersion)
     if (!sessionId) return
-    const authoritative = snapshot.value?.sessionArchiveStates?.[sessionId] ?? saSummaryStore.machineState(fleet.targetId)?.sessionArchiveStates?.[sessionId]
-    if (authoritative) agents.applyArchiveState(sessionId, authoritative.archiveState, authoritative.lastEventSeq)
-    else await agents.reconcileSessionList()
+    const authoritative = snapshot.value?.sessionArchiveStates?.[sessionId]
+      ?? saSummaryStore.machineState(fleet.targetId)?.sessionArchiveStates?.[sessionId]
+    if (authoritative) {
+      agents.applyArchiveState(sessionId, authoritative.archiveState, authoritative.lastEventSeq, authoritative.working)
+      return
+    }
+    await agents.reconcileSessionList()
     return
   }
   await archiveFollowUpRun(c.run.id, c.archive)

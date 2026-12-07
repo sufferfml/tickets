@@ -174,6 +174,18 @@ test("snapshotIsWorking prioritizes pending permissions over pending questions a
   expect(snapshotIsWorking(snapshot)).toBe("question")
   snapshot.elicitations = [agentElicitation({ state: "resolved", response: { action: "accept", content: {} } })]
   expect(snapshotIsWorking(snapshot)).toBe("working")
+
+  // Accepted URL elicitation remains "question" until completedAt arrives or its owning turn finishes.
+  const urlRequest = { mode: "url" as const, sessionId: "p", elicitationId: "browser-1", message: "Sign in", url: "https://example.invalid/login" }
+  snapshot.elicitations = [agentElicitation({ turnId: "70", request: urlRequest, state: "resolved", response: { action: "accept" } })]
+  expect(snapshotIsWorking(snapshot)).toBe("question")
+  snapshot.elicitations = [agentElicitation({ turnId: "70", request: urlRequest, state: "resolved", response: { action: "accept" }, completedAt: "now" })]
+  expect(snapshotIsWorking(snapshot)).toBe("working")
+  snapshot.elicitations = [agentElicitation({ turnId: "70", request: urlRequest, state: "resolved", response: { action: "decline" } })]
+  expect(snapshotIsWorking(snapshot)).toBe("working")
+  snapshot.elicitations = [agentElicitation({ turnId: "70", request: urlRequest, state: "resolved", response: { action: "accept" } })]
+  snapshot.turns = [{ id: "70", sessionId: "30", initialInputId: "40", dispatchCommandId: "50", runGeneration: 1, state: "completed", startedAt: "now", endedAt: "now" }]
+  expect(snapshotIsWorking(snapshot)).toBe(false)
 })
 test.each(["completed", "cancelled", "interrupted", "failed"] as const)("snapshotIsWorking is false for a %s turn", state => {
   const snapshot = agentSnapshot()

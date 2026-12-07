@@ -152,3 +152,28 @@ export function redactElicitationRequest(request: acp.CreateElicitationRequest):
     })),
   } }
 }
+
+const liveTurnStates = new Set<string>(["starting", "running", "cancelling"])
+
+/** True while an elicitation still awaits user action (pending consent/form, or accepted URL awaiting completion on a live turn). */
+export function isAwaitingElicitation(
+  elicitation: {
+    state?: string
+    turnId?: string
+    completedAt?: string
+    request?: { mode?: string }
+    response?: { action?: string }
+  },
+  turns?: readonly { id: string; state: string }[],
+): boolean {
+  if (elicitation.state === "pending") return true
+  if (
+    elicitation.state !== "resolved"
+    || elicitation.request?.mode !== "url"
+    || elicitation.response?.action !== "accept"
+    || elicitation.completedAt
+  ) {
+    return false
+  }
+  return Boolean(elicitation.turnId && turns?.some(turn => turn.id === elicitation.turnId && liveTurnStates.has(turn.state)))
+}

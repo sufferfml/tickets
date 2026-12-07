@@ -1,7 +1,7 @@
 import type { AgentSessionSummary as CentralAgentSessionSummary } from "@deskfleet/client/central"
 import type { SaVisibleMarkerRef, SuperSessionArchiveState, SuperWorkspaceActivity, SuperWorkspaceId } from "@deskfleet/protocol/super-agent"
 import type { AgentSessionSummary } from "../stores/fleet-types.ts"
-import { sessionIsUnread, type SessionActivity } from "./agent-conversation.ts"
+import { isAwaitingElicitation, sessionIsUnread, type SessionActivity } from "./agent-conversation.ts"
 import type { SidebarSessionFilter } from "../composables/useSidebarFilter.ts"
 
 export type SessionIndicatorState = SessionActivity | "archiving"
@@ -90,7 +90,7 @@ export function summarizeUnopenedCentralSession(item: CentralAgentSessionSummary
   } else if (session.archiveState !== "archived") {
     if (item.permissions.some(permission => permission.state === "pending")) {
       working = "permission"
-    } else if (item.elicitations.some(elicitation => elicitation.state === "pending")) {
+    } else if (item.elicitations.some(elicitation => isAwaitingElicitation(elicitation, item.turns))) {
       working = "question"
     } else if (item.turns.some(turn => turn.state === "starting" || turn.state === "running" || turn.state === "cancelling")) {
       working = "working"
@@ -124,9 +124,11 @@ function reconcileUnopenedCentralSession(
     ? "archiving"
     : archiveState === "archived"
       ? false
-      : session.working === "archiving"
-        ? false
-        : session.working
+      : authoritative.working !== undefined
+        ? authoritative.working
+        : session.working === "archiving"
+          ? false
+          : session.working
   return { ...session, archiveState, lastEventSeq: authoritative.lastEventSeq, working }
 }
 
@@ -178,19 +180,55 @@ export interface ComputeMachineSidebarSummaryInput {
   saSummary?: MachineSaSummaryRecord
 }
 
+/**
+ * Resolves a workspace's SA-level working indicator without letting stale delegated-ticket
+ * state override authoritative per-session activity (or double-count/escalate mixed siblings),
+ * while preserving direct SA work (`saActive`) and legacy daemons that omit `working`.
+ */
+function resolveWorkspaceSaWorking(
+  ws: WorkspaceSaViewState | undefined,
+  archiveStates: Readonly<Record<string, SuperSessionArchiveState>> | undefined,
+  workerWorkingById: ReadonlyMap<string, SessionIndicatorState | false>,
+): SessionIndicatorState | false {
+  if (!ws?.working) return false
+  if (ws.activeDelegatedSessionIds.length === 0) return ws.working
+  const allAuthoritativelyCovered = ws.activeDelegatedSessionIds.every(sid => {
+    const state = archiveStates?.[sid]
+    return Boolean(state && (state.archiveState === "archived" || state.working !== undefined))
+  })
+  if (!allAuthoritativelyCovered) return ws.working
+  let unrepresented: SessionIndicatorState | false = false
+  for (const sid of ws.activeDelegatedSessionIds) {
+    if (workerWorkingById.has(sid)) continue
+    const state = archiveStates?.[sid]
+    if (state && state.archiveState !== "archived" && state.working) {
+      unrepresented = mergeSidebarIndicator(unrepresented, state.working)
+    }
+  }
+  if (ws.saActive) {
+    // Direct SA work (routing / dispatch / active intents) is always "working";
+    // delegated permission/question states come from authoritative Worker states above.
+    const directSa: SessionIndicatorState | false = ws.working === "permission" || ws.working === "question"
+      ? "working"
+      : ws.working
+    return mergeSidebarIndicator(directSa, unrepresented)
+  }
+  return unrepresented
+}
+
 function summarizeWorkspaceGroup(params: {
   workspaceId: SuperWorkspaceId
   sessions: readonly AgentSessionSummary[]
   wsSa: WorkspaceSaViewState | undefined
+  archiveStates: Readonly<Record<string, SuperSessionArchiveState>> | undefined
   online: boolean
   filter: SidebarSessionFilter
   sessionIndicator: (session: { id: string; archiveState?: string }) => SessionIndicatorState | false
   workerUnreadById: Map<string, boolean>
   workerWorkingById: Map<string, SessionIndicatorState | false>
 }): WorkspaceSidebarRowSummary {
-  const { workspaceId, sessions, wsSa, online, filter, sessionIndicator, workerUnreadById, workerWorkingById } = params
+  const { workspaceId, sessions, wsSa, archiveStates, online, filter, sessionIndicator, workerUnreadById, workerWorkingById } = params
   const saUnread = wsSa?.unread === true
-  const saWorking: SessionIndicatorState | false = online ? (wsSa?.working || false) : false
   const delegatedSet = new Set(wsSa?.activeDelegatedSessionIds ?? [])
 
   let childWorkingIndicator: SessionIndicatorState | false = false
@@ -219,6 +257,9 @@ function summarizeWorkspaceGroup(params: {
     }
   }
 
+  const saWorking: SessionIndicatorState | false = online
+    ? resolveWorkspaceSaWorking(wsSa, archiveStates, workerWorkingById)
+    : false
   // Count SA working once if SA itself is executing (routing / direct answer / unbound pending request)
   // without double-counting an already-counted delegated Worker session.
   const saContributesWorking = Boolean(saWorking) && (!hasWorkingDelegatedChild || (wsSa?.saActive === true && delegatedSet.size === 0))
@@ -273,9 +314,6 @@ export function computeMachineSidebarSummary(input: ComputeMachineSidebarSummary
       delegatedByWorkspace.set(workspaceSummaryKey(ws.workspaceId), ws.delegatedCompletedSeqs)
       for (const sid of ws.activeDelegatedSessionIds) activeDelegatedAll.add(sid)
       if (ws.unread) totalUnread++
-      if (input.online && ws.working) {
-        machineWorking = mergeSidebarIndicator(machineWorking, ws.working)
-      }
     }
 
     const archiveStates = input.saSummary?.sessionArchiveStates
@@ -301,9 +339,13 @@ export function computeMachineSidebarSummary(input: ComputeMachineSidebarSummary
       }
     }
 
+    const effectiveWsWorkingByKey = new Map<string, SessionIndicatorState | false>()
     if (input.online) {
       for (const ws of allWsEntries) {
-        if (!ws.working) continue
+        const effective = resolveWorkspaceSaWorking(ws, archiveStates, workerWorkingById)
+        effectiveWsWorkingByKey.set(workspaceSummaryKey(ws.workspaceId), effective)
+        if (!effective) continue
+        machineWorking = mergeSidebarIndicator(machineWorking, effective)
         const coveredByChild = ws.activeDelegatedSessionIds.some(sid => workingDelegatedSessions.has(sid))
         if (!coveredByChild || (ws.saActive && ws.activeDelegatedSessionIds.length === 0)) {
           totalWorking++
@@ -312,13 +354,14 @@ export function computeMachineSidebarSummary(input: ComputeMachineSidebarSummary
     }
 
     const unknown = !ready
+    const defaultWorking = input.online ? (effectiveWsWorkingByKey.get("") ?? false) : false
     const emptyDefault: WorkspaceSidebarRowSummary = {
       workspaceId: null,
-      working: input.online ? (saWorkspaces[""]?.working || false) : false,
-      saWorking: input.online ? (saWorkspaces[""]?.working || false) : false,
+      working: defaultWorking,
+      saWorking: defaultWorking,
       saUnread: saWorkspaces[""]?.unread === true,
       unreadCount: saWorkspaces[""]?.unread ? 1 : 0,
-      workingCount: input.online && saWorkspaces[""]?.working ? 1 : 0,
+      workingCount: defaultWorking ? 1 : 0,
       matchedWorkers: [],
       matchedSa: false,
       autoExpand: false,
@@ -338,10 +381,12 @@ export function computeMachineSidebarSummary(input: ComputeMachineSidebarSummary
     }
   }
 
+  const archiveStates = input.saSummary?.sessionArchiveStates
   const defaultWorkspace = summarizeWorkspaceGroup({
     workspaceId: null,
     sessions: input.defaultSessions,
     wsSa: saWorkspaces[""],
+    archiveStates,
     online: input.online,
     filter: input.filter,
     sessionIndicator: input.sessionIndicator,
@@ -358,6 +403,7 @@ export function computeMachineSidebarSummary(input: ComputeMachineSidebarSummary
       workspaceId: workspace.id,
       sessions: workspace.allSessions,
       wsSa: saWorkspaces[workspace.id],
+      archiveStates,
       online: input.online,
       filter: input.filter,
       sessionIndicator: input.sessionIndicator,

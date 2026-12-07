@@ -35,7 +35,7 @@ import { HANDOFF_EVIDENCE_MAX_TOTAL_CHARS, READ_ONLY_INVESTIGATION_BOUNDARY } fr
 import { routeWorkerCommand, sameCommandTarget } from "./command.ts"
 import { answerFromAssignment, questionAssignment, submitWorkerAnswer, workerQuestion, workerQuestionOwner, type WorkerQuestion } from "./worker-question.ts"
 import { observeWorkerInputs, requestWorkspaceStop, stopWorkspaceDispatch, withdrawDispatch } from "./stop.ts"
-import { leaveArchivedTicket, roomWithArchives, ticketLifecycle } from "./archive.ts"
+import { leaveArchivedTicket, mergeSessionArchiveState, roomWithArchives, ticketLifecycle } from "./archive.ts"
 import { allocateTicketAccent, backfillRoomTicketAccents, recordRoomRecentTicketAccent, releaseTicketAccentOccupancy, restoreTicketAccentOccupancy, roomNeedsTicketAccentBackfill, syncRoomAccentOccupancy } from "./accent.ts"
 import { appendMessageTicketLinks, expandEditableMessageGroup, isFoldedOperationMessage, resolveCreateDiscussionLinks, resolveRoomMessageLinks, setMessageTicketLinks } from "./message-links.ts"
 import { archivedTicketError, type FollowUpAuthReceipt, type FollowUpRunRecord, type FollowUpRunsPage, type FollowUpSourceRecord, type FollowUpSourcesResponse, type SuperFeedbackItem, type SuperFeedbackProcessResult, type SuperFeedbackPush, type SuperFeedbackSubscribeResult, type SuperWorkerReportReceipt } from "@deskfleet/protocol/super-agent"
@@ -321,23 +321,9 @@ export class SuperAgentService {
     const privateWorkspaceId = allWorkspaces.find(w => !visibleIds.has(w.id))?.id
     const workspaceIds: SuperWorkspaceId[] = [null, ...visibleWorkspaces.map(w => w.id)]
     const sessionArchiveStates: Record<string, SuperSessionArchiveState> = {}
-    const mergeArchiveState = (session: Pick<AgentSessionRecord, "id" | "archiveState" | "lastEventSeq" | "lifecycle">) => {
-      if (session.lifecycle === "deleting") return
-      const existing = sessionArchiveStates[session.id]
-      if (!existing) {
-        sessionArchiveStates[session.id] = { archiveState: session.archiveState, lastEventSeq: session.lastEventSeq }
-        return
-      }
-      try {
-        if (BigInt(session.lastEventSeq) >= BigInt(existing.lastEventSeq)) {
-          sessionArchiveStates[session.id] = { archiveState: session.archiveState, lastEventSeq: session.lastEventSeq }
-        }
-      } catch {
-        sessionArchiveStates[session.id] = { archiveState: session.archiveState, lastEventSeq: session.lastEventSeq }
-      }
-    }
-    for (const session of await this.#deps.agents.journal.list()) mergeArchiveState(session)
-    for (const session of this.#workerSessions.values()) mergeArchiveState(session)
+    const journalStates = await this.#deps.agents.journal.sessionStates?.() ?? await this.#deps.agents.journal.list()
+    for (const session of journalStates) mergeSessionArchiveState(sessionArchiveStates, session)
+    for (const session of this.#workerSessions.values()) mergeSessionArchiveState(sessionArchiveStates, session)
     return {
       workspaces: workspaceIds.map(wid => this.#workspaceSummary(uid, wid, state)),
       ...(privateWorkspaceId ? { privateWorkspaceId } : {}),
@@ -501,14 +487,14 @@ export class SuperAgentService {
     }
     snapshot.pendingRequests = this.#workspacePendingRequests(uid, workspaceId, room)
     const sessionArchiveStates: Record<string, SuperSessionArchiveState> = {}
+    const journalStates = await this.#deps.agents.journal.sessionStates?.()
+    const statesById = journalStates ? new Map(journalStates.map(entry => [entry.id, entry])) : undefined
     for (const ticket of room.tickets) {
       if (!ticket.sessionId) continue
+      const durable = statesById?.get(ticket.sessionId)
+      if (durable) mergeSessionArchiveState(sessionArchiveStates, durable)
       const worker = this.#workerSessions.get(ticket.sessionId)
-      if (!worker || worker.lifecycle === "deleting") continue
-      sessionArchiveStates[ticket.sessionId] = {
-        archiveState: worker.archiveState,
-        lastEventSeq: worker.lastEventSeq,
-      }
+      if (worker) mergeSessionArchiveState(sessionArchiveStates, worker)
     }
     if (Object.keys(sessionArchiveStates).length) snapshot.sessionArchiveStates = sessionArchiveStates
     const delegatedCompletedSeqs = computeSaWorkspaceSummary({

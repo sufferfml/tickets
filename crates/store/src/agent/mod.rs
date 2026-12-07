@@ -9,22 +9,56 @@ mod validation;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
+
 use deskfleet_model::{AgentSequence, AgentSessionId, agent::*};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder,
     QuerySelect, QueryTrait, Set, TransactionTrait,
     sea_query::{Expr, ExprTrait, JoinType, OnConflict, Query, SelectStatement},
 };
+use serde::{Serialize, Serializer};
 
 use crate::{
     LocalCatalog, StoreError,
     catalog::require_workspace,
     entities::{
-        agent_command, agent_event, agent_id_allocator, agent_session, catalog_identity,
-        workspace_session,
+        agent_command, agent_elicitation, agent_event, agent_id_allocator, agent_permission,
+        agent_session, agent_turn, catalog_identity, workspace_session,
     },
 };
 use queries::{record, records};
+
+/// Authoritative per-session sidebar activity derived atomically from durable journal tables.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AgentSessionActivity {
+    Idle,
+    Working,
+    Question,
+    Permission,
+}
+
+impl Serialize for AgentSessionActivity {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Idle => serializer.serialize_bool(false),
+            Self::Working => serializer.serialize_str("working"),
+            Self::Question => serializer.serialize_str("question"),
+            Self::Permission => serializer.serialize_str("permission"),
+        }
+    }
+}
+
+/// Content-free authoritative archive and activity summary for one Agent Session.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSessionStateSummary {
+    pub id: AgentSessionId,
+    pub archive_state: String,
+    pub lifecycle: String,
+    pub last_event_seq: AgentSequence,
+    pub working: AgentSessionActivity,
+}
 
 pub(crate) async fn initialize(db: &impl ConnectionTrait) -> Result<(), StoreError> {
     catalog_identity::Entity::insert(catalog_identity::ActiveModel {
@@ -94,6 +128,243 @@ impl LocalCatalog {
                 .to_owned(),
         )
         .await
+    }
+
+    /// Read each Session's archive state, journal watermark, and live activity atomically.
+    pub async fn agent_session_states(&self) -> Result<Vec<AgentSessionStateSummary>, StoreError> {
+        let machine_id = self.machine.id.as_i64();
+        let db = self.catalog.database().begin().await?;
+        let session_rows = db
+            .query_all(
+                Query::select()
+                    .columns([
+                        (agent_session::Entity, agent_session::Column::SessionId),
+                        (agent_session::Entity, agent_session::Column::ArchiveState),
+                        (agent_session::Entity, agent_session::Column::Lifecycle),
+                        (agent_session::Entity, agent_session::Column::LastEventSeq),
+                    ])
+                    .from(agent_session::Entity)
+                    .join(
+                        JoinType::InnerJoin,
+                        workspace_session::Entity,
+                        Expr::col((workspace_session::Entity, workspace_session::Column::Id)).eq(
+                            Expr::col((agent_session::Entity, agent_session::Column::SessionId)),
+                        ),
+                    )
+                    .and_where(
+                        Expr::col((
+                            workspace_session::Entity,
+                            workspace_session::Column::MachineId,
+                        ))
+                        .eq(machine_id),
+                    )
+                    .order_by(
+                        (agent_session::Entity, agent_session::Column::SessionId),
+                        sea_orm::Order::Asc,
+                    ),
+            )
+            .await?;
+        let pending_permissions = scoped_session_ids(
+            &db,
+            Query::select()
+                .distinct()
+                .column((
+                    agent_permission::Entity,
+                    agent_permission::Column::SessionId,
+                ))
+                .from(agent_permission::Entity)
+                .join(
+                    JoinType::InnerJoin,
+                    workspace_session::Entity,
+                    Expr::col((workspace_session::Entity, workspace_session::Column::Id)).eq(
+                        Expr::col((
+                            agent_permission::Entity,
+                            agent_permission::Column::SessionId,
+                        )),
+                    ),
+                )
+                .and_where(
+                    Expr::col((
+                        workspace_session::Entity,
+                        workspace_session::Column::MachineId,
+                    ))
+                    .eq(machine_id),
+                )
+                .and_where(
+                    Expr::col((agent_permission::Entity, agent_permission::Column::State))
+                        .eq(PermissionState::Pending.as_str()),
+                )
+                .to_owned(),
+        )
+        .await?;
+        let active_turns = scoped_session_ids(
+            &db,
+            Query::select()
+                .distinct()
+                .column((agent_turn::Entity, agent_turn::Column::SessionId))
+                .from(agent_turn::Entity)
+                .join(
+                    JoinType::InnerJoin,
+                    workspace_session::Entity,
+                    Expr::col((workspace_session::Entity, workspace_session::Column::Id)).eq(
+                        Expr::col((agent_turn::Entity, agent_turn::Column::SessionId)),
+                    ),
+                )
+                .and_where(
+                    Expr::col((
+                        workspace_session::Entity,
+                        workspace_session::Column::MachineId,
+                    ))
+                    .eq(machine_id),
+                )
+                .and_where(
+                    Expr::col((agent_turn::Entity, agent_turn::Column::State)).is_in([
+                        TurnState::Starting.as_str(),
+                        TurnState::Running.as_str(),
+                        TurnState::Cancelling.as_str(),
+                    ]),
+                )
+                .to_owned(),
+        )
+        .await?;
+        let mut pending_elicitations = scoped_session_ids(
+            &db,
+            Query::select()
+                .distinct()
+                .column((
+                    agent_elicitation::Entity,
+                    agent_elicitation::Column::SessionId,
+                ))
+                .from(agent_elicitation::Entity)
+                .join(
+                    JoinType::InnerJoin,
+                    workspace_session::Entity,
+                    Expr::col((workspace_session::Entity, workspace_session::Column::Id)).eq(
+                        Expr::col((
+                            agent_elicitation::Entity,
+                            agent_elicitation::Column::SessionId,
+                        )),
+                    ),
+                )
+                .and_where(
+                    Expr::col((
+                        workspace_session::Entity,
+                        workspace_session::Column::MachineId,
+                    ))
+                    .eq(machine_id),
+                )
+                .and_where(
+                    Expr::col((agent_elicitation::Entity, agent_elicitation::Column::State))
+                        .eq(ElicitationState::Pending.as_str()),
+                )
+                .to_owned(),
+        )
+        .await?;
+        if !active_turns.is_empty() {
+            let resolved_url_candidates = db
+                .query_all(
+                    Query::select()
+                        .columns([
+                            (
+                                agent_elicitation::Entity,
+                                agent_elicitation::Column::SessionId,
+                            ),
+                            (
+                                agent_elicitation::Entity,
+                                agent_elicitation::Column::RecordJson,
+                            ),
+                        ])
+                        .from(agent_elicitation::Entity)
+                        .join(
+                            JoinType::InnerJoin,
+                            workspace_session::Entity,
+                            Expr::col((workspace_session::Entity, workspace_session::Column::Id))
+                                .eq(Expr::col((
+                                    agent_elicitation::Entity,
+                                    agent_elicitation::Column::SessionId,
+                                ))),
+                        )
+                        .join(
+                            JoinType::InnerJoin,
+                            agent_turn::Entity,
+                            Expr::col((agent_turn::Entity, agent_turn::Column::Id))
+                                .eq(Expr::col((
+                                    agent_elicitation::Entity,
+                                    agent_elicitation::Column::TurnId,
+                                )))
+                                .and(
+                                    Expr::col((agent_turn::Entity, agent_turn::Column::SessionId))
+                                        .eq(Expr::col((
+                                            agent_elicitation::Entity,
+                                            agent_elicitation::Column::SessionId,
+                                        ))),
+                                ),
+                        )
+                        .and_where(
+                            Expr::col((
+                                workspace_session::Entity,
+                                workspace_session::Column::MachineId,
+                            ))
+                            .eq(machine_id),
+                        )
+                        .and_where(
+                            Expr::col((
+                                agent_elicitation::Entity,
+                                agent_elicitation::Column::State,
+                            ))
+                            .eq(ElicitationState::Resolved.as_str()),
+                        )
+                        .and_where(
+                            Expr::col((agent_turn::Entity, agent_turn::Column::State)).is_in([
+                                TurnState::Starting.as_str(),
+                                TurnState::Running.as_str(),
+                                TurnState::Cancelling.as_str(),
+                            ]),
+                        ),
+                )
+                .await?;
+            for row in resolved_url_candidates {
+                let session_id: i64 = row.try_get("", "session_id")?;
+                if pending_elicitations.contains(&session_id) {
+                    continue;
+                }
+                let record_json: String = row.try_get("", "record_json")?;
+                let elicitation: AgentElicitation = serde_json::from_str(&record_json)?;
+                if is_awaiting_url_elicitation(&elicitation) {
+                    pending_elicitations.insert(session_id);
+                }
+            }
+        }
+        db.commit().await?;
+
+        let mut states = Vec::with_capacity(session_rows.len());
+        for row in session_rows {
+            let session_id: i64 = row.try_get("", "session_id")?;
+            let archive_state: String = row.try_get("", "archive_state")?;
+            let lifecycle: String = row.try_get("", "lifecycle")?;
+            let last_event_seq: i64 = row.try_get("", "last_event_seq")?;
+            let working = if archive_state == ArchiveState::Archived.as_str()
+                || lifecycle == SessionLifecycle::Deleting.as_str()
+            {
+                AgentSessionActivity::Idle
+            } else if pending_permissions.contains(&session_id) {
+                AgentSessionActivity::Permission
+            } else if pending_elicitations.contains(&session_id) {
+                AgentSessionActivity::Question
+            } else if active_turns.contains(&session_id) {
+                AgentSessionActivity::Working
+            } else {
+                AgentSessionActivity::Idle
+            };
+            states.push(AgentSessionStateSummary {
+                id: session_id.into(),
+                archive_state,
+                lifecycle,
+                last_event_seq: last_event_seq.into(),
+                working,
+            });
+        }
+        Ok(states)
     }
 
     /// Read only the Session metadata and journal watermark.
@@ -341,6 +612,29 @@ async fn scoped_session(
             .to_owned(),
     )
     .await
+}
+
+fn is_awaiting_url_elicitation(value: &AgentElicitation) -> bool {
+    value.state == ElicitationState::Resolved
+        && value.request["mode"] == "url"
+        && value
+            .response
+            .as_ref()
+            .and_then(|response| response["action"].as_str())
+            == Some("accept")
+        && value.completed_at.is_none()
+}
+
+async fn scoped_session_ids(
+    db: &impl ConnectionTrait,
+    query: SelectStatement,
+) -> Result<HashSet<i64>, StoreError> {
+    let rows = db.query_all(&query).await?;
+    let mut ids = HashSet::with_capacity(rows.len());
+    for row in rows {
+        ids.insert(row.try_get("", "session_id")?);
+    }
+    Ok(ids)
 }
 
 fn scoped_sessions(machine_id: i64, column: agent_session::Column) -> SelectStatement {

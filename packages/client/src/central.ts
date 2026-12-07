@@ -69,7 +69,13 @@ export interface AgentSessionSummary {
   session: AgentSnapshot["session"]
   turns: Array<Pick<AgentSnapshot["turns"][number], "id" | "state" | "endedAt">>
   permissions: Array<Pick<AgentSnapshot["permissions"][number], "id" | "state" | "createdAt"> & { request?: AgentSnapshot["permissions"][number]["request"] }>
-  elicitations: Array<Pick<AgentSnapshot["elicitations"][number], "id" | "state" | "createdAt"> & { request?: AgentSnapshot["elicitations"][number]["request"] }>
+  elicitations: Array<
+    Pick<AgentSnapshot["elicitations"][number], "id" | "state" | "createdAt" | "turnId" | "completedAt">
+    & {
+      request?: Pick<AgentSnapshot["elicitations"][number]["request"], "mode"> & Partial<AgentSnapshot["elicitations"][number]["request"]>
+      response?: Pick<NonNullable<AgentSnapshot["elicitations"][number]["response"]>, "action"> & Partial<NonNullable<AgentSnapshot["elicitations"][number]["response"]>>
+    }
+  >
 }
 export type CentralEvent =
   | { type: "peerTelemetry"; event: PeerTelemetryEvent }

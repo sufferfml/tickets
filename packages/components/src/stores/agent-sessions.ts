@@ -27,7 +27,7 @@ import { RelayConnectionError, type RelayDeniedReason } from "@deskfleet/client/
 import type { GitChangedNotification, GitChangesMode, GitDiffRequest } from "@deskfleet/protocol/git"
 import { useProvidersStore } from "./providers.ts"
 import { AgentClient, type AgentConnectionState, type AgentNotification } from "../services/agent-client.ts"
-import { fetchAuthoritativeSessionArchiveStates } from "../services/session-archive-reconciliation.ts"
+import { fetchAuthoritativeSessionArchiveStates, isValidSessionArchiveActivity, shouldApplyCentralActivity, type SessionArchiveActivity, type SessionArchiveStateEntry } from "../services/session-archive-reconciliation.ts"
 import { captureAnalyticsContext } from "../services/analytics.ts"
 import type { SessionCapacityDetails } from "../services/entitlement-events.ts"
 import { effectiveDefaultYolo, resolveSessionDefaultsForDraft } from "../services/session-defaults-draft.ts"
@@ -108,7 +108,7 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
   }
   const providers = useProvidersStore()
   const sessions = ref<Record<string, AgentSessionRecord>>({})
-  const activity = ref<Record<string, { seq: string; working: SessionActivity | false }>>({})
+  const activity = ref<Record<string, { seq: string; working: SessionActivity | false; authoritative?: boolean }>>({})
   const views = ref<Record<string, AgentSessionView>>({})
   const drafts = ref<Record<string, string>>({})
   const draftAttachments = ref<Record<string, ComposerAttachment[]>>({})
@@ -323,20 +323,20 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
     sessionId: string,
     archiveState: AgentSessionRecord["archiveState"],
     lastEventSeq: string,
+    working?: SessionArchiveActivity,
   ): void {
     if (deletedSessions.has(sessionId) || !/^\d+$/u.test(lastEventSeq)) return
     const current = sessions.value[sessionId]
-    const knownSeq = maxSequence(current?.lastEventSeq, views.value[sessionId]?.snapshot?.session.lastEventSeq, archiveOverrides.get(sessionId)?.seq)
+    const knownSeq = maxSequence(current?.lastEventSeq, views.value[sessionId]?.snapshot?.session.lastEventSeq, archiveOverrides.get(sessionId)?.seq, activity.value[sessionId]?.seq)
     if (knownSeq !== undefined && sequenceCompare(lastEventSeq, knownSeq) < 0) return
     archiveOverrides.set(sessionId, { seq: lastEventSeq, archiveState })
     if (current && current.archiveState !== archiveState) current.archiveState = archiveState
     if (archiveState === "archived") delete activity.value[sessionId]
+    else if (isValidSessionArchiveActivity(working)) activity.value[sessionId] = { seq: lastEventSeq, working, authoritative: true }
   }
-  function reconcileArchiveStates(
-    states: Readonly<Record<string, { archiveState: AgentSessionRecord["archiveState"]; lastEventSeq: string }>>,
-  ): void {
+  function reconcileArchiveStates(states: Readonly<Record<string, SessionArchiveStateEntry>>): void {
     for (const [sessionId, state] of Object.entries(states)) {
-      applyArchiveState(sessionId, state.archiveState, state.lastEventSeq)
+      applyArchiveState(sessionId, state.archiveState, state.lastEventSeq, state.working)
     }
   }
   async function fetchAuthoritativeArchiveStates(): Promise<boolean> {
@@ -651,9 +651,8 @@ export const useAgentSessionsStore = defineStore("agent-sessions", () => {
         delete activity.value[record.id]
         continue
       }
-      const previous = activity.value[record.id]
-      if (record.working !== undefined && (!previous || sequenceCompare(record.lastEventSeq, previous.seq) >= 0)) {
-        activity.value[record.id] = { seq: record.lastEventSeq, working: record.working === true ? "working" : record.working }
+      if (record.working !== undefined && shouldApplyCentralActivity(activity.value[record.id], record.lastEventSeq)) {
+        activity.value[record.id] = { seq: record.lastEventSeq, working: record.working === true ? "working" : record.working, authoritative: false }
       }
     }
     for (const current of Object.values(sessions.value)) {

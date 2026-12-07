@@ -16,12 +16,21 @@ export interface HistoryCapture {
   revision: string
 }
 
+export interface AgentSessionStateSummary {
+  id: string
+  archiveState: AgentSessionRecord["archiveState"]
+  lifecycle: AgentSessionRecord["lifecycle"]
+  lastEventSeq: string
+  working: "permission" | "question" | "working" | false
+}
+
 export interface AgentPersistence {
   agentHistoryPages(cursors: string): Promise<string>
   agentHistoryCaptures(cursors: string): Promise<string>
   agentIdentity(): Promise<string>
   agentAllocateId(): Promise<string>
   agentList(): Promise<string>
+  agentSessionStates?(): Promise<string>
   agentSession(sessionId: string): Promise<string>
   agentSnapshot(sessionId: string): Promise<string>
   agentSnapshots(sessionIds: string[]): Promise<string>
@@ -75,6 +84,10 @@ export class AgentJournal {
   }
   id(): Promise<string> { return this.native.agentAllocateId() }
   async list(): Promise<AgentSessionRecord[]> { return JSON.parse(await this.native.agentList()) }
+  async sessionStates(): Promise<AgentSessionStateSummary[] | undefined> {
+    if (typeof this.native.agentSessionStates !== "function") return undefined
+    return JSON.parse(await this.native.agentSessionStates()) as AgentSessionStateSummary[]
+  }
   async session(id: string): Promise<AgentSessionRecord> {
     const session = JSON.parse(await this.native.agentSession(id)) as AgentSessionRecord | null
     if (!session) throw new Error("Agent Session was not found")

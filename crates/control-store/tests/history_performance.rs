@@ -689,7 +689,17 @@ async fn numeric_pages_return_only_notification_and_sidebar_summary_fields() {
         {"id":"cancelling","state":"cancelling","messages":large}
     ]);
     detailed["permissions"] = json!([{"id":"permission","state":"pending","createdAt":"2026-10-28T00:00:01Z","params":large}]);
-    detailed["elicitations"] = json!([{"id":"elicitation","state":"pending","createdAt":"2026-10-28T00:00:02Z","schema":large}]);
+    detailed["elicitations"] = json!([
+        {"id":"elicitation","state":"pending","createdAt":"2026-10-28T00:00:02Z","schema":large},
+        {
+            "id":"url-flow",
+            "state":"resolved",
+            "createdAt":"2026-10-28T00:00:03Z",
+            "turnId":"running",
+            "request":{"mode":"url","message":large,"url":"https://secret.example/token"},
+            "response":{"action":"accept","content":{"secret":large}}
+        }
+    ]);
     store
         .sync_history(machine, "1", detailed.clone(), vec![event("1")], vec![])
         .await
@@ -706,7 +716,17 @@ async fn numeric_pages_return_only_notification_and_sidebar_summary_fields() {
     );
     assert_eq!(
         summary["elicitations"],
-        json!([{"id":"elicitation","state":"pending","createdAt":"2026-10-28T00:00:02Z"}])
+        json!([
+            {"id":"elicitation","state":"pending","createdAt":"2026-10-28T00:00:02Z"},
+            {
+                "id":"url-flow",
+                "state":"resolved",
+                "createdAt":"2026-10-28T00:00:03Z",
+                "turnId":"running",
+                "request":{"mode":"url"},
+                "response":{"action":"accept"}
+            }
+        ])
     );
     assert!(summary.get("inputs").is_none() && summary.get("runs").is_none());
     assert!(summary.to_string().len() < 1000);
@@ -725,6 +745,9 @@ async fn numeric_pages_return_only_notification_and_sidebar_summary_fields() {
         .await
         .unwrap();
     tx.execute_unprepared(include_str!("../src/session_activity.sql"))
+        .await
+        .unwrap();
+    tx.execute_unprepared(include_str!("../src/url_elicitation_activity.sql"))
         .await
         .unwrap();
     tx.commit().await.unwrap();

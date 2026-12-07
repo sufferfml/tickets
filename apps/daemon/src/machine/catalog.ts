@@ -83,14 +83,24 @@ export class DaemonCatalog {
   }
 
   async snapshot(): Promise<CatalogSnapshot> {
-    const [snapshot, records] = await Promise.all([this.native.snapshot(), this.native.agentList()])
-    const sessions = JSON.parse(records) as AgentSessionRecord[]
+    type SessionSummary = Pick<AgentSessionRecord, "id" | "archiveState" | "lifecycle" | "lastEventSeq"> & {
+      working?: "permission" | "question" | "working" | false
+    }
+    const readSessions = (): Promise<SessionSummary[]> =>
+      typeof this.native.agentSessionStates === "function"
+        ? this.native.agentSessionStates().then(raw => JSON.parse(raw) as SessionSummary[])
+        : this.native.agentList().then(raw => JSON.parse(raw) as SessionSummary[])
+    const [snapshot, sessions] = await Promise.all([this.native.snapshot(), readSessions()])
     const inactive = new Set(sessions
       .filter(session => session.archiveState !== "active" || session.lifecycle !== "ready").map(session => session.id))
     const sessionArchiveStates: NonNullable<CatalogSnapshot["sessionArchiveStates"]> = {}
     for (const session of sessions) {
       if (session.lifecycle === "deleting") continue
-      sessionArchiveStates[session.id] = { archiveState: session.archiveState, lastEventSeq: session.lastEventSeq }
+      sessionArchiveStates[session.id] = {
+        archiveState: session.archiveState,
+        lastEventSeq: session.lastEventSeq,
+        ...(session.working !== undefined ? { working: session.working } : {}),
+      }
     }
     return {
       ...snapshot,

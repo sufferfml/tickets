@@ -16,7 +16,7 @@ export interface SuperWorkers {
   onPreview?: AgentSessions["onPreview"]
   preview?: AgentSessions["preview"]
   setTransitionGuards?: AgentSessions["setTransitionGuards"]
-  journal: Pick<AgentSessions["journal"], "list" | "read" | "command" | "commands" | "history">
+  journal: Pick<AgentSessions["journal"], "list" | "read" | "command" | "commands" | "history"> & Partial<Pick<AgentSessions["journal"], "sessionStates">>
 }
 export const activeTurn = (turn: AgentTurn) => turn.state === "starting" || turn.state === "running" || turn.state === "cancelling"
 

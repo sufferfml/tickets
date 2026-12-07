@@ -414,9 +414,10 @@ test("summary exposes authoritative sessionArchiveStates across archive, restore
     assert.deepEqual(archivedSnap.sessionArchiveStates?.[worker1], {
       archiveState: "archived",
       lastEventSeq: live1.session.lastEventSeq,
+      working: false,
     })
 
-    // 3. Restart SuperAgentService and verify summary, snapshot, and catalog all expose authoritative archive states without opening Worker 1 detail.
+    // 3. Restart SuperAgentService and verify summary, snapshot, and catalog all expose authoritative archive and activity states without opening Worker 1 detail.
     await env.service.close()
     restarted = env.makeService()
     await restarted.init()
@@ -424,31 +425,103 @@ test("summary exposes authoritative sessionArchiveStates across archive, restore
     assert.deepEqual(summary.sessionArchiveStates?.[worker1], {
       archiveState: "archived",
       lastEventSeq: live1.session.lastEventSeq,
+      working: false,
     })
     assert.deepEqual(summary.sessionArchiveStates?.[worker2], {
       archiveState: "active",
       lastEventSeq: live2.session.lastEventSeq,
+      working: false,
     })
     const restartedSnap = await restarted.handle("_deskfleet/super-agent/snapshot", { workspaceId: env.workspaceId }, alice)
     assert.deepEqual(restartedSnap.sessionArchiveStates?.[worker1], {
       archiveState: "archived",
       lastEventSeq: live1.session.lastEventSeq,
+      working: false,
     })
     assert.deepEqual(restartedSnap.sessionArchiveStates?.[worker2], {
       archiveState: "active",
       lastEventSeq: live2.session.lastEventSeq,
+      working: false,
     })
     const catalogSnapshot = await env.catalog.snapshot()
     assert.deepEqual(catalogSnapshot.sessionArchiveStates?.[worker1], {
       archiveState: "archived",
       lastEventSeq: live1.session.lastEventSeq,
+      working: false,
     })
     assert.deepEqual(catalogSnapshot.sessionArchiveStates?.[worker2], {
       archiveState: "active",
       lastEventSeq: live2.session.lastEventSeq,
+      working: false,
     })
   } finally {
     await restarted?.close()
+    await env.close()
+  }
+})
+
+test("summary, snapshot, and catalog expose live working activity while a Worker runs and clear to working:false upon completion", async () => {
+  let releaseWorker!: () => void
+  const workerGate = new Promise<void>(resolve => { releaseWorker = resolve })
+  const gatedBackend = makeAcpToolBackend(() => ({ text: "Done." }))
+  const baseConnect = gatedBackend.connect.bind(gatedBackend)
+  gatedBackend.connect = async (config, client) => {
+    const conn = await baseConnect(config, client)
+    return {
+      ...conn,
+      prompt: async params => {
+        await workerGate
+        return conn.prompt(params)
+      },
+    }
+  }
+  const env = await openServiceEnv({
+    backend: gatedBackend,
+    model: async () => ({
+      reason: "delegate",
+      actions: [{ kind: "create", title: "Deploy sample settings", scope: "Deploy", prompt: "Deploy now" }],
+    }),
+  })
+  try {
+    await env.service.handle("_deskfleet/super-agent/send", { workspaceId: env.workspaceId, messageId: "m-run", text: "Deploy now" }, alice)
+    const activeSnap = await eventually(
+      () => env.service.handle("_deskfleet/super-agent/snapshot", { workspaceId: env.workspaceId }, alice),
+      snap => Boolean(snap.tickets[0]?.sessionId) && snap.sessionArchiveStates?.[snap.tickets[0]!.sessionId!]?.working === "working",
+    )
+    const workerId = activeSnap.tickets[0]!.sessionId!
+    const runningSummary = await env.service.handle("_deskfleet/super-agent/summary", {}, alice)
+    const runningCatalog = await env.catalog.snapshot()
+    assert.equal(runningSummary.sessionArchiveStates?.[workerId]?.archiveState, "active")
+    assert.equal(runningSummary.sessionArchiveStates?.[workerId]?.working, "working")
+    assert.equal(runningCatalog.sessionArchiveStates?.[workerId]?.archiveState, "active")
+    assert.equal(runningCatalog.sessionArchiveStates?.[workerId]?.working, "working")
+
+    releaseWorker()
+    await eventually(
+      () => env.service.handle("_deskfleet/super-agent/snapshot", { workspaceId: env.workspaceId }, alice),
+      snap => snap.messages.some(m => m.role === "worker" && m.workerEvent === "result"),
+    )
+    const live = await env.agents.journal.read(workerId)
+    const doneSummary = await env.service.handle("_deskfleet/super-agent/summary", {}, alice)
+    const doneSnap = await env.service.handle("_deskfleet/super-agent/snapshot", { workspaceId: env.workspaceId }, alice)
+    const doneCatalog = await env.catalog.snapshot()
+    assert.deepEqual(doneSummary.sessionArchiveStates?.[workerId], {
+      archiveState: "active",
+      lastEventSeq: live.session.lastEventSeq,
+      working: false,
+    })
+    assert.deepEqual(doneSnap.sessionArchiveStates?.[workerId], {
+      archiveState: "active",
+      lastEventSeq: live.session.lastEventSeq,
+      working: false,
+    })
+    assert.deepEqual(doneCatalog.sessionArchiveStates?.[workerId], {
+      archiveState: "active",
+      lastEventSeq: live.session.lastEventSeq,
+      working: false,
+    })
+  } finally {
+    releaseWorker()
     await env.close()
   }
 })

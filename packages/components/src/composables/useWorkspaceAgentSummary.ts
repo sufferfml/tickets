@@ -79,12 +79,17 @@ function machineArchiveStorageKey(identity: UnreadScopeIdentity, machineId: stri
   return JSON.stringify([identity.serverUrl ?? "", identity.userId ?? "", identity.teamId ?? "", machineId])
 }
 
+function isValidArchiveActivity(value: unknown): value is NonNullable<SuperSessionArchiveState["working"]> {
+  return value === false || value === "working" || value === "permission" || value === "question"
+}
+
 function isValidArchiveState(value: unknown): value is SuperSessionArchiveState {
   if (!value || typeof value !== "object") return false
   const record = value as Record<string, unknown>
   return (record.archiveState === "active" || record.archiveState === "archiving" || record.archiveState === "archived")
     && typeof record.lastEventSeq === "string"
     && /^\d+$/u.test(record.lastEventSeq)
+    && (record.working === undefined || isValidArchiveActivity(record.working))
 }
 
 function readPersistedArchiveStore(): Record<string, Record<string, SuperSessionArchiveState>> {
@@ -113,18 +118,60 @@ function writePersistedArchiveStore(records: Record<string, Record<string, Super
 function mergePersistedArchiveStates(
   incoming: Readonly<Record<string, SuperSessionArchiveState>>,
   previous?: Readonly<Record<string, SuperSessionArchiveState>>,
+  options?: { preferPriorOnTie?: boolean },
 ): Record<string, SuperSessionArchiveState> {
+  const preferPriorOnTie = options?.preferPriorOnTie === true
   const merged: Record<string, SuperSessionArchiveState> = {}
+  if (preferPriorOnTie && previous) {
+    for (const [sessionId, prior] of Object.entries(previous)) {
+      if (isValidArchiveState(prior)) merged[sessionId] = prior
+    }
+  }
   for (const [sessionId, next] of Object.entries(incoming)) {
     if (!isValidArchiveState(next)) continue
+    const nextWorking = next.archiveState === "archived" ? false : next.working
     const prior = previous?.[sessionId]
-    if (prior && isValidArchiveState(prior) && BigInt(prior.lastEventSeq) > BigInt(next.lastEventSeq)) {
-      merged[sessionId] = prior
-    } else {
-      merged[sessionId] = { archiveState: next.archiveState, lastEventSeq: next.lastEventSeq }
+    if (prior && isValidArchiveState(prior)) {
+      const diff = BigInt(next.lastEventSeq) - BigInt(prior.lastEventSeq)
+      if (diff < 0n) {
+        merged[sessionId] = prior
+        continue
+      }
+      if (diff === 0n) {
+        const working = preferPriorOnTie
+          ? (prior.working !== undefined ? prior.working : nextWorking)
+          : (nextWorking !== undefined ? nextWorking : prior.working)
+        merged[sessionId] = {
+          archiveState: preferPriorOnTie ? prior.archiveState : next.archiveState,
+          lastEventSeq: next.lastEventSeq,
+          ...(working !== undefined ? { working } : {}),
+        }
+        continue
+      }
+    }
+    merged[sessionId] = {
+      archiveState: next.archiveState,
+      lastEventSeq: next.lastEventSeq,
+      ...(nextWorking !== undefined ? { working: nextWorking } : {}),
     }
   }
   return merged
+}
+
+/** Never persist transient busy states across restart; only idle working:false guards stale Central cold starts. */
+function sanitizeArchiveStatesForStorage(
+  states: Readonly<Record<string, SuperSessionArchiveState>>,
+): Record<string, SuperSessionArchiveState> {
+  const persisted: Record<string, SuperSessionArchiveState> = {}
+  for (const [sessionId, state] of Object.entries(states)) {
+    if (!isValidArchiveState(state)) continue
+    persisted[sessionId] = {
+      archiveState: state.archiveState,
+      lastEventSeq: state.lastEventSeq,
+      ...(state.working === false ? { working: false } : {}),
+    }
+  }
+  return persisted
 }
 
 function mergeErrorKeys(a?: readonly string[], b?: readonly string[]): string[] | undefined {
@@ -212,9 +259,25 @@ export function createWorkspaceAgentSummary(options: {
   session?: AccountSession
   identity?: ComputedRef<UnreadScopeIdentity>
 } = {}): WorkspaceAgentSummaryStore {
+  interface UnopenedEpoch {
+    token: number
+    scopeKey: string
+    sessionsSettled: boolean
+    sessionsOk: boolean
+    pendingSessions?: MachineSaSummaryRecord["unopenedSessions"]
+    catalogSettled: boolean
+    saSettled: boolean
+    saOk: boolean
+    saSummaryApplied: boolean
+    saAppliedArchive: boolean
+    sessionsInFlight?: Promise<void>
+    catalogInFlight?: Promise<void>
+    saInFlight?: Promise<void>
+  }
   const workspaceMode = useWorkspaceAgentMode()
   const machines = shallowReactive(new Map<string, MachineSaSummaryRecord>())
   const requestTokens = new Map<string, number>()
+  const unopenedEpochs = new Map<string, UnopenedEpoch>()
   const observerCleanups = new Set<() => void>()
   let disposed = false
 
@@ -264,7 +327,13 @@ export function createWorkspaceAgentSummary(options: {
     if (!entry || typeof entry !== "object") return undefined
     const hydrated: Record<string, SuperSessionArchiveState> = {}
     for (const [sessionId, state] of Object.entries(entry)) {
-      if (isValidArchiveState(state)) hydrated[sessionId] = { archiveState: state.archiveState, lastEventSeq: state.lastEventSeq }
+      if (isValidArchiveState(state)) {
+        hydrated[sessionId] = {
+          archiveState: state.archiveState,
+          lastEventSeq: state.lastEventSeq,
+          ...(state.working === false ? { working: false } : {}),
+        }
+      }
     }
     return Object.keys(hydrated).length ? hydrated : undefined
   }
@@ -304,12 +373,31 @@ export function createWorkspaceAgentSummary(options: {
     return view
   }
 
+  function mergeAndPersistArchiveStates(
+    machineId: string,
+    incoming: Readonly<Record<string, SuperSessionArchiveState>>,
+    identity: UnreadScopeIdentity,
+    previous?: Readonly<Record<string, SuperSessionArchiveState>>,
+    options?: { preferPriorOnTie?: boolean },
+  ): Record<string, SuperSessionArchiveState> {
+    const archiveStore = readPersistedArchiveStore()
+    const archiveKey = machineArchiveStorageKey(identity, machineId)
+    const merged = mergePersistedArchiveStates(incoming, previous ?? archiveStore[archiveKey], options)
+    const sanitized = sanitizeArchiveStatesForStorage(merged)
+    if (Object.keys(sanitized).length) archiveStore[archiveKey] = sanitized
+    else delete archiveStore[archiveKey]
+    writePersistedArchiveStore(archiveStore)
+    return merged
+  }
+
   function applyMachineSummary(
     machineId: string,
     summary: SuperMachineSummary,
     unopenedSessions?: MachineSaSummaryRecord["unopenedSessions"],
     identity = currentIdentity(),
   ): void {
+    const previous = machines.get(machineId)
+    let nextArchiveStates = previous?.sessionArchiveStates ?? hydratePersistedArchiveStates(machineId, identity)
     const store = readPersistedStore()
     const nextWorkspaces: Record<string, WorkspaceSaViewState> = {}
     for (const ws of summary.workspaces) {
@@ -319,16 +407,8 @@ export function createWorkspaceAgentSummary(options: {
       nextWorkspaces[workspaceSummaryKey(ws.workspaceId)] = view
     }
     writePersistedStore(store)
-    const previous = machines.get(machineId)
-    let nextArchiveStates = previous?.sessionArchiveStates ?? hydratePersistedArchiveStates(machineId, identity)
     if (summary.sessionArchiveStates !== undefined) {
-      const archiveStore = readPersistedArchiveStore()
-      const archiveKey = machineArchiveStorageKey(identity, machineId)
-      const merged = mergePersistedArchiveStates(summary.sessionArchiveStates, nextArchiveStates ?? archiveStore[archiveKey])
-      if (Object.keys(merged).length) archiveStore[archiveKey] = merged
-      else delete archiveStore[archiveKey]
-      writePersistedArchiveStore(archiveStore)
-      nextArchiveStates = merged
+      nextArchiveStates = mergeAndPersistArchiveStates(machineId, summary.sessionArchiveStates, identity, nextArchiveStates)
     }
     machines.set(machineId, {
       status: "ready",
@@ -426,7 +506,9 @@ export function createWorkspaceAgentSummary(options: {
     const existing = ensureRecord(machineId)
 
     if (!opts.online) {
-      // Explicit offline: never poll; clear active working states while preserving persisted unread!
+      // Explicit offline: invalidate in-flight online refreshes and clear active working states while preserving persisted unread.
+      unopenedEpochs.delete(machineId)
+      requestTokens.set(machineId, (requestTokens.get(machineId) ?? 0) + 1)
       const offlineWorkspaces: Record<string, WorkspaceSaViewState> = {}
       for (const [k, ws] of Object.entries(existing.workspaces)) {
         offlineWorkspaces[k] = { ...ws, working: false, saActive: false }
@@ -434,15 +516,18 @@ export function createWorkspaceAgentSummary(options: {
       machines.set(machineId, {
         ...existing,
         workspaces: offlineWorkspaces,
+        ...(existing.sessionArchiveStates
+          ? { sessionArchiveStates: sanitizeArchiveStatesForStorage(existing.sessionArchiveStates) }
+          : {}),
       })
       return
     }
 
-    const token = (requestTokens.get(machineId) ?? 0) + 1
-    requestTokens.set(machineId, token)
-    const isCurrent = () => !disposed && workspaceMode.value && identityKey() === scopeKey && requestTokens.get(machineId) === token
-
     if (!opts.unopened) {
+      unopenedEpochs.delete(machineId)
+      const token = (requestTokens.get(machineId) ?? 0) + 1
+      requestTokens.set(machineId, token)
+      const isCurrent = () => !disposed && workspaceMode.value && identityKey() === scopeKey && requestTokens.get(machineId) === token
       if (!opts.api?.summary) {
         if (isCurrent() && existing.status === "unknown") {
           machines.set(machineId, { ...existing, status: "ready", loadedAt: Date.now() })
@@ -463,40 +548,131 @@ export function createWorkspaceAgentSummary(options: {
       return
     }
 
-    // Unopened machine: fetch ONLY lightweight session metadata + lightweight SA summary (never full conversations).
+    // Unopened machine: fetch ONLY lightweight session metadata + catalog/SA summaries (never full conversations).
+    // Reuse one online epoch per machine so 15s polling deduplicates slow in-flight catalog/SA calls instead of self-cancelling them.
     const session = options.session
     const host = options.host
     const machine = opts.machine ?? session?.machines.value.find(item => item.id === machineId)
     if (!session || !machine) return
 
-    let unopenedSessions: MachineSaSummaryRecord["unopenedSessions"]
-    let saSummary: SuperMachineSummary | undefined
-    let sessionsOk = false
-    let saOk = false
+    let epoch = unopenedEpochs.get(machineId)
+    if (!epoch || epoch.scopeKey !== scopeKey) {
+      const token = (requestTokens.get(machineId) ?? 0) + 1
+      requestTokens.set(machineId, token)
+      epoch = {
+        token,
+        scopeKey,
+        sessionsSettled: false,
+        sessionsOk: false,
+        catalogSettled: typeof session.central.catalog !== "function",
+        saSettled: false,
+        saOk: false,
+        saSummaryApplied: false,
+        saAppliedArchive: false,
+      }
+      unopenedEpochs.set(machineId, epoch)
+    }
+    const activeEpoch = epoch
+    const isCurrent = () =>
+      !disposed
+      && workspaceMode.value
+      && identityKey() === scopeKey
+      && requestTokens.get(machineId) === activeEpoch.token
+      && unopenedEpochs.get(machineId) === activeEpoch
 
-    const sessionsPromise = session.central.sessions(machine.teamId, machine.id)
-      .then(list => {
-        sessionsOk = true
-        unopenedSessions = list.map(summarizeUnopenedCentralSession)
-      })
-      .catch(() => { /* preserve unknown if failed */ })
+    const canFlushUnopenedSessions = (current: MachineSaSummaryRecord) =>
+      activeEpoch.catalogSettled || activeEpoch.saSummaryApplied || current.status === "ready"
 
-    const enrollment = session.enrollment.value
-    const isLocal = !!host && host.platform !== "web"
-      && session.localMachineId.value === machine.id
-      && enrollment?.teamId === machine.teamId
-    const canQuerySa = !!host && (
-      isLocal ? !!host.localChannels : (machine.capabilities?.superAgent === true && (host.platform !== "web" || host.remoteWorkspaceAgent === true))
-    )
+    const settleStatus = () => {
+      if (!isCurrent() || !activeEpoch.sessionsSettled || !activeEpoch.saSettled || activeEpoch.saSummaryApplied) return
+      const current = ensureRecord(machineId)
+      if (activeEpoch.sessionsOk) {
+        const flushSessions = activeEpoch.pendingSessions !== undefined && canFlushUnopenedSessions(current)
+        const readyNow = activeEpoch.saOk && (activeEpoch.pendingSessions === undefined || flushSessions)
+        machines.set(machineId, {
+          ...current,
+          status: readyNow ? "ready" : (!activeEpoch.saOk && current.status === "unknown" ? "error" : current.status),
+          ...(flushSessions ? { unopenedSessions: activeEpoch.pendingSessions } : {}),
+          ...(readyNow ? { loadedAt: Date.now() } : {}),
+        })
+      } else if (current.status === "unknown") {
+        machines.set(machineId, { ...current, status: "error" })
+      }
+    }
 
-    const saPromise = canQuerySa
-      ? (async () => {
+    if (!activeEpoch.sessionsInFlight) {
+      activeEpoch.sessionsInFlight = session.central.sessions(machine.teamId, machine.id)
+        .then(list => {
+          if (!isCurrent()) return
+          activeEpoch.sessionsOk = true
+          activeEpoch.pendingSessions = list.map(summarizeUnopenedCentralSession)
+          const current = ensureRecord(machineId)
+          if (canFlushUnopenedSessions(current)) {
+            machines.set(machineId, { ...current, unopenedSessions: activeEpoch.pendingSessions })
+          }
+        })
+        .catch(() => { /* preserve unknown if failed */ })
+        .finally(() => {
+          activeEpoch.sessionsInFlight = undefined
+          activeEpoch.sessionsSettled = true
+          settleStatus()
+        })
+    }
+
+    if (typeof session.central.catalog === "function" && !activeEpoch.catalogInFlight) {
+      activeEpoch.catalogInFlight = session.central.catalog(machine.teamId, machine.id)
+        .then(response => {
+          const catalogArchiveStates = response?.snapshot?.sessionArchiveStates
+          if (!catalogArchiveStates || !isCurrent()) return
+          activeEpoch.catalogSettled = true
+          const current = ensureRecord(machineId)
+          const previousArchiveStates = current.sessionArchiveStates ?? hydratePersistedArchiveStates(machineId, identity)
+          const nextArchiveStates = mergeAndPersistArchiveStates(
+            machineId,
+            catalogArchiveStates,
+            identity,
+            previousArchiveStates,
+            { preferPriorOnTie: activeEpoch.saAppliedArchive },
+          )
+          machines.set(machineId, {
+            ...current,
+            sessionArchiveStates: nextArchiveStates,
+            ...(activeEpoch.pendingSessions !== undefined ? { unopenedSessions: activeEpoch.pendingSessions } : {}),
+          })
+        })
+        .catch(() => { /* Non-fatal: keep existing/persisted archive states if Central catalog read fails. */ })
+        .finally(() => {
+          activeEpoch.catalogInFlight = undefined
+          const alreadySettled = activeEpoch.catalogSettled
+          activeEpoch.catalogSettled = true
+          if (!alreadySettled && isCurrent() && !activeEpoch.saSummaryApplied && activeEpoch.sessionsOk && activeEpoch.pendingSessions !== undefined) {
+            const current = ensureRecord(machineId)
+            machines.set(machineId, { ...current, unopenedSessions: activeEpoch.pendingSessions })
+          }
+          settleStatus()
+        })
+    } else if (typeof session.central.catalog !== "function") {
+      activeEpoch.catalogSettled = true
+    }
+
+    if (!activeEpoch.saInFlight) {
+      const enrollment = session.enrollment.value
+      const isLocal = !!host && host.platform !== "web"
+        && session.localMachineId.value === machine.id
+        && enrollment?.teamId === machine.teamId
+      const canQuerySa = !!host && (
+        isLocal ? !!host.localChannels : (machine.capabilities?.superAgent === true && (host.platform !== "web" || host.remoteWorkspaceAgent === true))
+      )
+      if (canQuerySa) {
+        let saSummary: SuperMachineSummary | undefined
+        let ok = false
+        activeEpoch.saInFlight = (async () => {
           const remote = remoteMachineClient(host!, session.central, machine, { local: isLocal, rosterReady: true })
           const frontDesk = createWorkspaceAgentClient(remote.api.agent, () => true)
           try {
             if (frontDesk.api.summary) {
               saSummary = await frontDesk.api.summary({})
-              saOk = true
+              ok = true
             }
           } catch {
             // Host may not yet support summary RPC or transient failure.
@@ -505,24 +681,32 @@ export function createWorkspaceAgentSummary(options: {
             remote.dispose()
           }
         })()
-      : Promise.resolve().then(() => { saOk = true })
-
-    await Promise.all([sessionsPromise, saPromise])
-    if (!isCurrent()) return
-
-    if (saSummary) {
-      applyMachineSummary(machineId, saSummary, unopenedSessions, identity)
-    } else if (sessionsOk) {
-      const current = ensureRecord(machineId)
-      machines.set(machineId, {
-        ...current,
-        status: saOk ? "ready" : current.status === "unknown" ? "error" : current.status,
-        ...(unopenedSessions !== undefined ? { unopenedSessions } : {}),
-        ...(saOk ? { loadedAt: Date.now() } : {}),
-      })
-    } else if (existing.status === "unknown") {
-      machines.set(machineId, { ...existing, status: "error" })
+          .then(() => {
+            if (!isCurrent() || !saSummary) return
+            activeEpoch.saOk = ok
+            activeEpoch.saSummaryApplied = true
+            if (saSummary.sessionArchiveStates !== undefined) activeEpoch.saAppliedArchive = true
+            applyMachineSummary(machineId, saSummary, activeEpoch.pendingSessions, identity)
+          })
+          .finally(() => {
+            activeEpoch.saInFlight = undefined
+            activeEpoch.saSettled = true
+            if (!ok) activeEpoch.saOk = false
+            settleStatus()
+          })
+      } else {
+        activeEpoch.saInFlight = Promise.resolve().then(() => {
+          if (!isCurrent()) return
+          activeEpoch.saOk = true
+          activeEpoch.saSettled = true
+          settleStatus()
+        }).finally(() => {
+          activeEpoch.saInFlight = undefined
+        })
+      }
     }
+
+    await Promise.all([activeEpoch.sessionsInFlight, activeEpoch.catalogInFlight, activeEpoch.saInFlight])
   }
 
   function observeMachine(machineId: () => string, getOpts: () => ObserveMachineOptions): () => void {
@@ -644,6 +828,7 @@ export function createWorkspaceAgentSummary(options: {
   }
 
   function resetScope(): void {
+    unopenedEpochs.clear()
     requestTokens.clear()
     machines.clear()
   }
@@ -652,6 +837,7 @@ export function createWorkspaceAgentSummary(options: {
     disposed = true
     for (const cleanup of [...observerCleanups]) cleanup()
     observerCleanups.clear()
+    unopenedEpochs.clear()
     requestTokens.clear()
     machines.clear()
   }

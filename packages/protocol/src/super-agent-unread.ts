@@ -36,6 +36,8 @@ export interface SuperWorkspaceSummary {
 export interface SuperSessionArchiveState {
   archiveState: "active" | "archiving" | "archived"
   lastEventSeq: string
+  /** Authoritative daemon activity at lastEventSeq; absent on older daemons. */
+  working?: SuperWorkspaceActivity
 }
 
 export interface SuperMachineSummary {
@@ -274,9 +276,9 @@ export function computeSaWorkspaceSummary(input: ComputeSaWorkspaceSummaryInput)
   const { replies, permissions } = classifyTicketInputs(input)
   for (const request of input.pendingRequests ?? []) {
     if (!requestIsPending(request)) continue
-    saActive = true
     working = mergeSaActivity(working, request.kind === "permission" ? "permission" : "question")
     if (request.item.sessionId) activeDelegated.add(request.item.sessionId)
+    else saActive = true
   }
 
   for (const message of input.messages) {

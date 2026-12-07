@@ -1,11 +1,60 @@
 import type { AgentSignalingApi } from "@deskfleet/client/agent"
 import type { CatalogApi } from "@deskfleet/client/catalog"
 import type { AgentSessionRecord } from "@deskfleet/protocol/agent"
+import type { SessionActivity } from "./agent-conversation.ts"
 import { AgentClient } from "./agent-client.ts"
+
+export type SessionArchiveActivity = SessionActivity | false
 
 export type SessionArchiveStateEntry = {
   archiveState: AgentSessionRecord["archiveState"]
   lastEventSeq: string
+  working?: SessionArchiveActivity
+}
+
+export function isValidSessionArchiveActivity(value: unknown): value is SessionArchiveActivity {
+  return value === false || value === "working" || value === "permission" || value === "question"
+}
+
+export function shouldApplyCentralActivity(
+  previous: { seq: string; authoritative?: boolean } | undefined,
+  incomingSeq: string,
+): boolean {
+  if (!previous) return true
+  const diff = BigInt(incomingSeq) - BigInt(previous.seq)
+  return previous.authoritative ? diff > 0n : diff >= 0n
+}
+
+export function mergeAuthoritativeSessionStates(
+  base: Readonly<Record<string, SessionArchiveStateEntry>>,
+  incoming: Readonly<Record<string, SessionArchiveStateEntry>>,
+): Record<string, SessionArchiveStateEntry> {
+  const merged: Record<string, SessionArchiveStateEntry> = {}
+  for (const [id, entry] of Object.entries(base)) merged[id] = { ...entry }
+  for (const [id, next] of Object.entries(incoming)) {
+    if (!next || (next.archiveState !== "active" && next.archiveState !== "archiving" && next.archiveState !== "archived")) continue
+    if (typeof next.lastEventSeq !== "string" || !/^\d+$/u.test(next.lastEventSeq)) continue
+    const working = next.archiveState === "archived"
+      ? false
+      : isValidSessionArchiveActivity(next.working) ? next.working : undefined
+    const prior = merged[id]
+    if (!prior) {
+      merged[id] = { archiveState: next.archiveState, lastEventSeq: next.lastEventSeq, ...(working !== undefined ? { working } : {}) }
+      continue
+    }
+    const diff = BigInt(next.lastEventSeq) - BigInt(prior.lastEventSeq)
+    if (diff < 0n) continue
+    if (diff === 0n) {
+      merged[id] = {
+        archiveState: next.archiveState,
+        lastEventSeq: next.lastEventSeq,
+        ...(working !== undefined ? { working } : prior.working !== undefined ? { working: prior.working } : {}),
+      }
+      continue
+    }
+    merged[id] = { archiveState: next.archiveState, lastEventSeq: next.lastEventSeq, ...(working !== undefined ? { working } : {}) }
+  }
+  return merged
 }
 
 export function archiveStatesFromRecords(records: readonly AgentSessionRecord[]): Record<string, SessionArchiveStateEntry> {
@@ -14,7 +63,16 @@ export function archiveStatesFromRecords(records: readonly AgentSessionRecord[])
     if (!record || typeof record.id !== "string" || record.lifecycle === "deleting") continue
     if (record.archiveState !== "active" && record.archiveState !== "archiving" && record.archiveState !== "archived") continue
     if (typeof record.lastEventSeq !== "string" || !/^\d+$/u.test(record.lastEventSeq)) continue
-    states[record.id] = { archiveState: record.archiveState, lastEventSeq: record.lastEventSeq }
+    const working = record.archiveState === "archived"
+      ? false
+      : "working" in record && isValidSessionArchiveActivity((record as { working?: unknown }).working)
+        ? (record as { working: SessionArchiveActivity }).working
+        : undefined
+    states[record.id] = {
+      archiveState: record.archiveState,
+      lastEventSeq: record.lastEventSeq,
+      ...(working !== undefined ? { working } : {}),
+    }
   }
   return states
 }
@@ -29,9 +87,9 @@ export interface AuthoritativeArchiveFetchOptions {
 }
 
 /**
- * Fetches authoritative daemon archive states for an online history-backed machine without opening
- * any Worker session detail. Falls back across:
- * 1. Central management RPC `_deskfleet/session/list` (when supported by the server),
+ * Fetches authoritative daemon archive and activity states for an online history-backed machine
+ * without opening any Worker session detail. Falls back across:
+ * 1. Central management RPC `_deskfleet/session/list` (enriched with live `catalogList` activity when records omit `working`),
  * 2. Live daemon `catalogList` RPC (already allowlisted on deployed Central servers),
  * 3. Direct daemon AgentChannel `_deskfleet/session/list` when `connectChannel` is available.
  */
@@ -42,6 +100,7 @@ export async function fetchAuthoritativeSessionArchiveStates(
   const isLiveReady = () => !!api.history?.available() && (!api.history.liveReady || api.history.liveReady())
   if (!isLiveReady()) return undefined
 
+  let listStates: Record<string, SessionArchiveStateEntry> | undefined
   let shouldFallback = !api.control || controlUnsupported.value
   if (api.control && !controlUnsupported.value) {
     const pending = api.control("_deskfleet/session/list", {})
@@ -49,7 +108,11 @@ export async function fetchAuthoritativeSessionArchiveStates(
     try {
       const records = await pending
       if (isDisposed()) return undefined
-      if (Array.isArray(records)) return archiveStatesFromRecords(records)
+      if (Array.isArray(records)) {
+        listStates = archiveStatesFromRecords(records)
+        const needsActivity = Object.values(listStates).some(entry => entry.archiveState !== "archived" && entry.working === undefined)
+        if (!needsActivity) return listStates
+      }
     } catch (reason) {
       if (isDisposed()) return undefined
       shouldFallback = true
@@ -57,15 +120,21 @@ export async function fetchAuthoritativeSessionArchiveStates(
       if (/unsupported management method/iu.test(message)) controlUnsupported.value = true
     }
   }
-  if (!shouldFallback || !isLiveReady()) return undefined
+  if (!shouldFallback && !listStates) return undefined
+  if (!isLiveReady()) return listStates
 
   if (api.control) {
     try {
       const liveCatalog = await catalog.list({ live: true, background: true })
       if (isDisposed()) return undefined
-      if (liveCatalog.sessionArchiveStates) return liveCatalog.sessionArchiveStates
-    } catch { /* Fall through to direct agent channel if available. */ }
+      if (liveCatalog.sessionArchiveStates) {
+        return listStates
+          ? mergeAuthoritativeSessionStates(listStates, liveCatalog.sessionArchiveStates)
+          : liveCatalog.sessionArchiveStates
+      }
+    } catch { /* Fall through to direct agent channel or return listStates if available. */ }
   }
+  if (listStates) return listStates
 
   if (!isLiveReady()) return undefined
 
