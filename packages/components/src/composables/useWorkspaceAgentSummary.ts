@@ -1,15 +1,22 @@
-import { useDocumentVisibility } from "@vueuse/core"
+import { APP_FOREGROUND_EVENT } from "@deskfleet/client/app-foreground"
+import { useDocumentVisibility, useEventListener } from "@vueuse/core"
 import { defineStore } from "pinia"
 import { inject, markRaw, onScopeDispose, shallowReactive, watch, type ComputedRef, type InjectionKey } from "vue"
 import type { Machine } from "@deskfleet/client/central"
 import type { DeskfleetDesktopApi, SuperAgentApi } from "@deskfleet/client/desktop-api"
 import { remoteMachineClient } from "@deskfleet/client/remote"
 import {
+  applySaReadMarkers,
   computeSaSummaryFromSnapshot,
+  extractUnreadSaMarkers,
   isSaSummaryUnread,
   mergeSaMarkerRef,
+  mergeSaReadKeys,
+  mergeSaReadState,
+  type SaVisibleMarker,
   type SaVisibleMarkerRef,
   type SuperMachineSummary,
+  type SuperMarkReadParams,
   type SuperSessionArchiveState,
   type SuperSnapshot,
   type SuperWorkspaceId,
@@ -33,6 +40,11 @@ const SUMMARY_POLL_MS = 15_000
 interface PersistedWorkspaceUnread {
   latestVisible?: SaVisibleMarkerRef
   lastRead?: SaVisibleMarkerRef
+  readFloorOrder?: number
+  readMarkerKeys?: string[]
+  unreadMarkerKeys?: string[]
+  unreadTicketIds?: string[]
+  pendingReadMarkerKeys?: string[]
   activeErrorKeys?: string[]
   readErrorKeys?: string[]
   delegatedCompletedSeqs?: Record<string, string>
@@ -200,15 +212,29 @@ function toViewState(
   persisted: PersistedWorkspaceUnread | undefined,
 ): { view: WorkspaceSaViewState; nextPersisted: PersistedWorkspaceUnread } {
   const latestVisible = ws.latestVisible
-  const lastRead = mergeSaMarkerRef(persisted?.lastRead, ws.lastRead)
-  const readErrorKeys = mergeErrorKeys(persisted?.readErrorKeys, ws.readErrorKeys)
+  const mergedRead = mergeSaReadState(persisted, ws)
+  const lastRead = mergedRead.lastRead
+  const readErrorKeys = mergedRead.readErrorKeys
   const delegatedCompletedSeqs = mergeDelegatedSeqs(persisted?.delegatedCompletedSeqs, ws.delegatedCompletedSeqs)
-  const unread = isSaSummaryUnread(latestVisible, lastRead, ws.activeErrorKeys, readErrorKeys)
+  const hasPerMessage = ws.unreadMarkerKeys !== undefined || ws.readMarkerKeys !== undefined || ws.readFloorOrder !== undefined
+  const readSet = new Set(mergedRead.readMarkerKeys ?? [])
+  const unreadMarkerKeys = hasPerMessage
+    ? (ws.unreadMarkerKeys ?? []).filter(key => !readSet.has(key))
+    : undefined
+  const unread = isSaSummaryUnread(latestVisible, lastRead, ws.activeErrorKeys, readErrorKeys, unreadMarkerKeys)
+  const wsUnreadSet = new Set(ws.unreadMarkerKeys ?? [])
+  const pendingReadMarkerKeys = (persisted?.pendingReadMarkerKeys ?? []).filter(key =>
+    hasPerMessage ? wsUnreadSet.has(key) : !ws.readMarkerKeys?.includes(key),
+  )
   return {
     view: {
       workspaceId: ws.workspaceId,
       ...(latestVisible ? { latestVisible } : {}),
       ...(lastRead ? { lastRead } : {}),
+      ...(mergedRead.readFloorOrder !== undefined ? { readFloorOrder: mergedRead.readFloorOrder } : {}),
+      ...(mergedRead.readMarkerKeys !== undefined ? { readMarkerKeys: [...mergedRead.readMarkerKeys] } : {}),
+      ...(unreadMarkerKeys !== undefined ? { unreadMarkerKeys } : {}),
+      ...(ws.unreadTicketIds?.length ? { unreadTicketIds: [...ws.unreadTicketIds] } : {}),
       unread,
       working: ws.working,
       saActive: ws.saActive,
@@ -219,8 +245,13 @@ function toViewState(
     nextPersisted: {
       ...(latestVisible ? { latestVisible } : {}),
       ...(lastRead ? { lastRead } : {}),
+      ...(mergedRead.readFloorOrder !== undefined ? { readFloorOrder: mergedRead.readFloorOrder } : {}),
+      ...(mergedRead.readMarkerKeys !== undefined ? { readMarkerKeys: [...mergedRead.readMarkerKeys] } : {}),
+      ...(unreadMarkerKeys !== undefined ? { unreadMarkerKeys } : {}),
+      ...(ws.unreadTicketIds?.length ? { unreadTicketIds: [...ws.unreadTicketIds] } : {}),
+      ...(pendingReadMarkerKeys.length ? { pendingReadMarkerKeys } : {}),
       ...(ws.activeErrorKeys?.length ? { activeErrorKeys: [...ws.activeErrorKeys] } : {}),
-      ...(readErrorKeys?.length ? { readErrorKeys } : {}),
+      ...(readErrorKeys?.length ? { readErrorKeys: [...readErrorKeys] } : {}),
       ...(Object.keys(delegatedCompletedSeqs).length ? { delegatedCompletedSeqs } : {}),
     },
   }
@@ -239,6 +270,13 @@ export interface WorkspaceAgentSummaryStore {
   isDelegatedWorkerSuperseded(machineId: string, sessionId: string, lastCompletedSeq?: string): boolean
   isWorkerSession(machineId: string, sessionId: string): boolean
   observeSnapshot(machineId: string, snapshot: SuperSnapshot): void
+  markMarkersSeen(
+    machineId: string,
+    workspaceId: SuperWorkspaceId,
+    markers: readonly SaVisibleMarker[],
+    seenKeys: readonly string[],
+    api?: SuperAgentApi,
+  ): Promise<void>
   markVisibleSeen(
     machineId: string,
     workspaceId: SuperWorkspaceId,
@@ -303,11 +341,15 @@ export function createWorkspaceAgentSummary(options: {
       try {
         const parsed = JSON.parse(key) as [string, string, string, string, SuperWorkspaceId]
         const workspaceId = parsed[4]
-        const unread = isSaSummaryUnread(entry.latestVisible, entry.lastRead, entry.activeErrorKeys, entry.readErrorKeys)
+        const unread = isSaSummaryUnread(entry.latestVisible, entry.lastRead, entry.activeErrorKeys, entry.readErrorKeys, entry.unreadMarkerKeys)
         hydrated[workspaceSummaryKey(workspaceId)] = {
           workspaceId,
           ...(entry.latestVisible ? { latestVisible: entry.latestVisible } : {}),
           ...(entry.lastRead ? { lastRead: entry.lastRead } : {}),
+          ...(entry.readFloorOrder !== undefined ? { readFloorOrder: entry.readFloorOrder } : {}),
+          ...(entry.readMarkerKeys !== undefined ? { readMarkerKeys: [...entry.readMarkerKeys] } : {}),
+          ...(entry.unreadMarkerKeys !== undefined ? { unreadMarkerKeys: [...entry.unreadMarkerKeys] } : {}),
+          ...(entry.unreadTicketIds?.length ? { unreadTicketIds: [...entry.unreadTicketIds] } : {}),
           unread,
           working: false,
           saActive: false,
@@ -426,6 +468,119 @@ export function createWorkspaceAgentSummary(options: {
     applyWorkspaceSummary(machineId, summary)
   }
 
+  async function markMarkersSeen(
+    machineId: string,
+    workspaceId: SuperWorkspaceId,
+    markers: readonly SaVisibleMarker[],
+    seenKeys: readonly string[],
+    api?: SuperAgentApi,
+  ): Promise<void> {
+    if (disposed || !machineId || !seenKeys.length) return
+    const identity = currentIdentity()
+    const store = readPersistedStore()
+    const storageKey = workspaceUnreadStorageKey(identity, machineId, workspaceId)
+    const prev = store[storageKey] ?? {}
+    const existing = ensureRecord(machineId)
+    const wsKey = workspaceSummaryKey(workspaceId)
+    const wsPrev = existing.workspaces[wsKey]
+
+    const currentRead = mergeSaReadState(prev, wsPrev)
+    const applied = applySaReadMarkers(markers, currentRead, seenKeys)
+    const remainingUnread = extractUnreadSaMarkers(markers, applied)
+    const remainingUnreadKeys = remainingUnread.map(marker => marker.key)
+    const remainingTicketIds = [...new Set(remainingUnread.flatMap(marker => marker.ticketIds))]
+    const pendingKeys = mergeSaReadKeys(prev.pendingReadMarkerKeys, seenKeys) ?? [...seenKeys]
+    const prevKnownRead = new Set(prev.readMarkerKeys ?? [])
+    const hasUnackedKeys = seenKeys.some(key => !prevKnownRead.has(key) || (prev.pendingReadMarkerKeys?.includes(key) ?? false))
+    const latestVisible = wsPrev?.latestVisible ?? prev.latestVisible
+
+    store[storageKey] = {
+      ...prev,
+      ...(latestVisible ? { latestVisible } : {}),
+      ...(applied.lastRead ? { lastRead: applied.lastRead } : {}),
+      readFloorOrder: applied.readFloorOrder,
+      readMarkerKeys: applied.readMarkerKeys,
+      unreadMarkerKeys: remainingUnreadKeys,
+      ...(remainingTicketIds.length ? { unreadTicketIds: remainingTicketIds } : { unreadTicketIds: undefined }),
+      pendingReadMarkerKeys: pendingKeys,
+      ...(applied.readErrorKeys?.length ? { readErrorKeys: applied.readErrorKeys } : {}),
+    }
+    writePersistedStore(store)
+
+    const nextView: WorkspaceSaViewState = wsPrev
+      ? {
+          ...wsPrev,
+          ...(applied.lastRead ? { lastRead: applied.lastRead } : {}),
+          readFloorOrder: applied.readFloorOrder,
+          readMarkerKeys: applied.readMarkerKeys,
+          unreadMarkerKeys: remainingUnreadKeys,
+          ...(remainingTicketIds.length ? { unreadTicketIds: remainingTicketIds } : { unreadTicketIds: undefined }),
+          unread: remainingUnreadKeys.length > 0,
+        }
+      : {
+          workspaceId,
+          ...(latestVisible ? { latestVisible } : {}),
+          ...(applied.lastRead ? { lastRead: applied.lastRead } : {}),
+          readFloorOrder: applied.readFloorOrder,
+          readMarkerKeys: applied.readMarkerKeys,
+          unreadMarkerKeys: remainingUnreadKeys,
+          ...(remainingTicketIds.length ? { unreadTicketIds: remainingTicketIds } : {}),
+          unread: remainingUnreadKeys.length > 0,
+          working: false,
+          saActive: false,
+          activeDelegatedSessionIds: [],
+          delegatedCompletedSeqs: prev.delegatedCompletedSeqs ? { ...prev.delegatedCompletedSeqs } : {},
+        }
+
+    machines.set(machineId, {
+      ...existing,
+      workspaces: {
+        ...existing.workspaces,
+        [wsKey]: nextView,
+      },
+    })
+
+    if ((applied.changed || hasUnackedKeys) && api?.markRead) {
+      const scopeSnapshot = identityKey(identity)
+      const markerByKey = new Map(markers.map(marker => [marker.key, marker]))
+      const newlyReadErrors = pendingKeys.filter(key => markerByKey.get(key)?.kind === "error")
+      const contiguousAdvanced = applied.lastRead !== undefined && (
+        !prev.lastRead
+        || applied.lastRead.order > prev.lastRead.order
+        || applied.lastRead.key !== prev.lastRead.key
+      )
+      const params: SuperMarkReadParams = {
+        workspaceId,
+        markerKeys: pendingKeys,
+        ...(contiguousAdvanced && applied.lastRead ? {
+          key: applied.lastRead.key,
+          order: applied.lastRead.order,
+          messageId: applied.lastRead.messageId,
+        } : {}),
+        ...(newlyReadErrors.length ? { errorKeys: newlyReadErrors } : {}),
+      }
+      try {
+        const updated = await api.markRead(params)
+        if (!disposed && identityKey() === scopeSnapshot) {
+          const latestStore = readPersistedStore()
+          const currentEntry = latestStore[storageKey]
+          if (currentEntry?.pendingReadMarkerKeys?.length) {
+            const sentSet = new Set(pendingKeys)
+            const stillPending = currentEntry.pendingReadMarkerKeys.filter(key => !sentSet.has(key))
+            latestStore[storageKey] = {
+              ...currentEntry,
+              ...(stillPending.length ? { pendingReadMarkerKeys: stillPending } : { pendingReadMarkerKeys: undefined }),
+            }
+            writePersistedStore(latestStore)
+          }
+          applyWorkspaceSummary(machineId, updated, identity)
+        }
+      } catch {
+        // Local persistence retains pendingReadMarkerKeys for retry on reconnect.
+      }
+    }
+  }
+
   async function markVisibleSeen(
     machineId: string,
     workspaceId: SuperWorkspaceId,
@@ -440,6 +595,7 @@ export function createWorkspaceAgentSummary(options: {
     const prev = store[storageKey] ?? {}
     const nextLastRead = mergeSaMarkerRef(prev.lastRead, marker)
     const nextReadErrors = mergeErrorKeys(prev.readErrorKeys, errorKeys)
+    const nextReadKeys = mergeSaReadKeys(prev.readMarkerKeys, [marker.key, ...errorKeys])
     const markerAdvanced = !prev.lastRead
       || (nextLastRead !== undefined && (nextLastRead.order > prev.lastRead.order || nextLastRead.key !== prev.lastRead.key))
     const errorsAdvanced = (nextReadErrors?.length ?? 0) > (prev.readErrorKeys?.length ?? 0)
@@ -447,6 +603,7 @@ export function createWorkspaceAgentSummary(options: {
     store[storageKey] = {
       ...prev,
       ...(nextLastRead ? { lastRead: nextLastRead } : {}),
+      ...(nextReadKeys?.length ? { readMarkerKeys: nextReadKeys } : {}),
       ...(nextReadErrors?.length ? { readErrorKeys: nextReadErrors } : {}),
     }
     writePersistedStore(store)
@@ -455,16 +612,20 @@ export function createWorkspaceAgentSummary(options: {
     const wsKey = workspaceSummaryKey(workspaceId)
     const wsPrev = existing.workspaces[wsKey]
     const latestVisible = wsPrev?.latestVisible ?? prev.latestVisible
+    const remainingUnread = wsPrev?.unreadMarkerKeys?.filter(key => !nextReadKeys?.includes(key))
     const nextView: WorkspaceSaViewState = wsPrev
       ? {
           ...wsPrev,
           ...(nextLastRead ? { lastRead: nextLastRead } : {}),
-          unread: isSaSummaryUnread(latestVisible, nextLastRead, prev.activeErrorKeys, nextReadErrors),
+          ...(nextReadKeys?.length ? { readMarkerKeys: nextReadKeys } : {}),
+          ...(remainingUnread !== undefined ? { unreadMarkerKeys: remainingUnread } : {}),
+          unread: isSaSummaryUnread(latestVisible, nextLastRead, prev.activeErrorKeys, nextReadErrors, remainingUnread),
         }
       : {
           workspaceId,
           ...(latestVisible ? { latestVisible } : {}),
           ...(nextLastRead ? { lastRead: nextLastRead } : {}),
+          ...(nextReadKeys?.length ? { readMarkerKeys: nextReadKeys } : {}),
           unread: isSaSummaryUnread(latestVisible, nextLastRead, prev.activeErrorKeys, nextReadErrors),
           working: false,
           saActive: false,
@@ -538,6 +699,31 @@ export function createWorkspaceAgentSummary(options: {
         const summary = await opts.api.summary({})
         if (!isCurrent()) return
         applyMachineSummary(machineId, summary, undefined, identity)
+        if (opts.api.markRead) {
+          const store = readPersistedStore()
+          for (const ws of summary.workspaces) {
+            const storageKey = workspaceUnreadStorageKey(identity, machineId, ws.workspaceId)
+            const pending = store[storageKey]?.pendingReadMarkerKeys
+            if (!pending?.length) continue
+            try {
+              const updated = await opts.api.markRead({ workspaceId: ws.workspaceId, markerKeys: pending })
+              if (!isCurrent()) return
+              const fresh = readPersistedStore()
+              if (fresh[storageKey]) {
+                const sent = new Set(pending)
+                const remaining = (fresh[storageKey]!.pendingReadMarkerKeys ?? []).filter(key => !sent.has(key))
+                fresh[storageKey] = {
+                  ...fresh[storageKey]!,
+                  ...(remaining.length ? { pendingReadMarkerKeys: remaining } : { pendingReadMarkerKeys: undefined }),
+                }
+                writePersistedStore(fresh)
+              }
+              applyWorkspaceSummary(machineId, updated, identity)
+            } catch {
+              // Retry on next refresh if transient error persists.
+            }
+          }
+        }
       } catch {
         if (!isCurrent()) return
         const current = ensureRecord(machineId)
@@ -735,6 +921,17 @@ export function createWorkspaceAgentSummary(options: {
       void refreshMachine(id, opts)
     }
 
+    const stopForeground = typeof window !== "undefined"
+      ? useEventListener(window, APP_FOREGROUND_EVENT, () => {
+          if (workspaceMode.value && getOpts().online) triggerRefresh()
+        })
+      : undefined
+    const stopWindowFocus = typeof window !== "undefined"
+      ? useEventListener(window, "focus", () => {
+          if (workspaceMode.value && getOpts().online && visible.value !== "hidden") triggerRefresh()
+        })
+      : undefined
+
     const stopWatch = watch(
       () => {
         // Strict classic-mode boundary: do not subscribe to SA summary transport when SA mode is off.
@@ -774,6 +971,8 @@ export function createWorkspaceAgentSummary(options: {
       if (stopped) return
       stopped = true
       stopWatch()
+      stopForeground?.()
+      stopWindowFocus?.()
       clearTimersAndEvents()
       observerCleanups.delete(cleanup)
     }
@@ -849,6 +1048,7 @@ export function createWorkspaceAgentSummary(options: {
     isDelegatedWorkerSuperseded,
     isWorkerSession,
     observeSnapshot,
+    markMarkersSeen,
     markVisibleSeen,
     refreshMachine,
     observeMachine,

@@ -260,6 +260,10 @@ function sessionsIndicator(items: readonly { id: string; archiveState?: string }
   }
   return best
 }
+function showProjectUnread(indicator: SessionIndicatorState | false | undefined, unread: boolean | undefined): boolean {
+  return unread === true && indicator !== "working" && indicator !== "archiving"
+}
+
 function workspaceIndicator(workspace: { id: string; sessions: readonly { id: string; archiveState?: string }[] }, open: boolean): SessionIndicatorState | false {
   if (projectHome.value) {
     const row = saSidebarSummary.value?.workspaces.get(workspace.id)
@@ -490,7 +494,7 @@ const machineSummaryUnknown = computed(() => Boolean(projectHome.value && saSide
               <MessageCircle :size="15" :stroke-width="1.75" class="shrink-0" aria-hidden="true" />
               <span class="min-w-0 flex-1 truncate">{{ t("superAgent.defaultWorkspace") }}</span>
               <SessionWorkingIndicator workspace v-if="defaultWorkspaceIndicator" :state="defaultWorkspaceIndicator" />
-              <SessionUnreadIndicator v-else-if="saSidebarSummary?.defaultWorkspace.saUnread" />
+              <SessionUnreadIndicator v-if="showProjectUnread(defaultWorkspaceIndicator, saSidebarSummary?.defaultWorkspace.saUnread)" />
             </button>
             <CollapsibleTrigger v-if="defaultWorkspaceSessions.length" type="button" :aria-label="t('superAgent.toggleSessions', { name: t('superAgent.defaultWorkspace') })" :class="CHEVRON_BTN">
               <ChevronRight :size="14" :stroke-width="1.75" class="ui-motion" :class="defaultWorkspaceExpanded && 'rotate-90'" aria-hidden="true" />
@@ -605,7 +609,7 @@ const machineSummaryUnknown = computed(() => Boolean(projectHome.value && saSide
                   <span v-if="repeatedNames.has(workspace.name)" class="shrink-0 pr-1 text-xs text-ui-text-muted">#{{ workspace.id }}</span>
                   <span v-if="group.hidden" data-workspace-hidden-badge class="ui-badge shrink-0">{{ t("workspace.hiddenBadge") }}</span>
                   <SessionWorkingIndicator :workspace="projectHome" v-if="workspaceIndicator(workspace, open)" :state="workspaceIndicator(workspace, open)" />
-                  <SessionUnreadIndicator v-else-if="projectUnread(workspace.id)" />
+                  <SessionUnreadIndicator v-if="showProjectUnread(workspaceIndicator(workspace, open), projectUnread(workspace.id))" />
                 </component>
                 <div class="flex shrink-0 items-center gap-0.5">
                   <div class="flex shrink-0 items-center gap-0.5 text-ui-text-faint ui-motion can-hover:max-w-0 can-hover:overflow-hidden can-hover:op-0 can-hover:pointer-events-none group-hover/ws:max-w-20 group-hover/ws:op-100 group-hover/ws:pointer-events-auto group-has-[:focus-visible]/ws:max-w-20 group-has-[:focus-visible]/ws:op-100 group-has-[:focus-visible]/ws:pointer-events-auto">

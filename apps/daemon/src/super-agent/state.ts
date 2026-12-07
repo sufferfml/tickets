@@ -65,8 +65,12 @@ export interface SuperRoom {
   feedbackProcesses?: SuperFeedbackProcessIndex[]
   /** Monotonic sequence counter for SA unread-eligible visible messages/errors. */
   visibleSeq?: number
-  /** Highest SA visible message marker seen in the viewport by this user. */
+  /** Highest contiguous SA visible message marker seen in the viewport by this user. */
   lastRead?: SaVisibleMarkerRef
+  /** Contiguous read order floor: every visible marker with order <= readFloorOrder is read. */
+  readFloorOrder?: number
+  /** Per-message read marker keys shared across OA, ticket views, and this user's devices. */
+  readMarkerKeys?: string[]
   /** Actionable error keys already seen in the viewport by this user. */
   readErrorKeys?: string[]
   focusTicketId?: string
@@ -292,6 +296,8 @@ export function publicRoom(room: SuperRoom, coordinator: SuperCoordinator | unde
     workerSelection: room.provider === provider ? room.workerSelection ?? {} : {},
     coordinator, workspaceId: room.workspaceId, provider, focusTicketId: room.focusTicketId,
     ...(room.lastRead ? { lastRead: { ...room.lastRead } } : {}),
+    ...(room.readFloorOrder !== undefined ? { readFloorOrder: room.readFloorOrder } : {}),
+    ...(room.readMarkerKeys !== undefined ? { readMarkerKeys: [...room.readMarkerKeys] } : {}),
     ...(room.readErrorKeys?.length ? { readErrorKeys: [...room.readErrorKeys] } : {}),
     ...(Object.keys(messageTicketLinks).length ? { messageTicketLinks } : {}),
     messages: room.messages.map(({ actor, clientTimeZone, correctedTicketId, corrections, sendAttribution, options, attachmentKeys, workerRequestId, adhdEnabled, automationDispatchBrief, automationOverrides, automationTaskText, ...message }) => {

@@ -525,3 +525,126 @@ test("summary, snapshot, and catalog expose live working activity while a Worker
     await env.close()
   }
 })
+
+test("per-message markRead shares state across Mac, iPhone, and iPad for the same user, pushes snapshot_dirty, isolates other users, and survives restart", async () => {
+  const macActor: AgentActor = { kind: "user", userId: "alice", deviceId: "mac-1" }
+  const iphoneActor: AgentActor = { kind: "user", userId: "alice", deviceId: "iphone-1" }
+  const ipadActor: AgentActor = { kind: "user", userId: "alice", deviceId: "ipad-1" }
+  const bobActor: AgentActor = { kind: "user", userId: "bob", deviceId: "bob-mac" }
+
+  const env = await openServiceEnv({
+    model: async () => ({ reason: "direct", actions: [{ kind: "answer", text: "OA reply" }] }),
+  })
+  let restarted: SuperAgentService | undefined
+  try {
+    // Seed room for alice with Ticket A result, Ticket B pending question, and OA-only reply + 2nd unread for Ticket A.
+    await env.store.update("alice", () => ({ rooms: [], intents: [] }), state => {
+      state.rooms.push({
+        workspaceId: env.workspaceId,
+        provider: "codex",
+        recentTicketIds: [],
+        visibleSeq: 4,
+        tickets: [
+          { id: "ticket-a", title: "事项 A", scope: "A", summary: "A 完成", provider: "codex", accentSlot: 4, updatedAt: "2026-12-03T00:00:00.000Z" },
+          { id: "ticket-b", title: "事项 B", scope: "B", summary: "待回答", status: "attention", provider: "codex", accentSlot: 18, updatedAt: "2026-12-03T00:00:00.000Z" },
+        ],
+        messages: [
+          { id: "u-a", role: "user", text: "做 A", createdAt: "2026-12-03T00:00:01.000Z", state: "assigned", ticketId: "ticket-a" },
+          { id: "w-a1", role: "worker", workerEvent: "result", text: "A 结果 1", createdAt: "2026-12-03T00:00:02.000Z", sourceMessageId: "u-a", ticketId: "ticket-a", visibleSeq: 1 },
+          { id: "w-a2", role: "worker", workerEvent: "result", text: "A 结果 2", createdAt: "2026-12-03T00:00:03.000Z", sourceMessageId: "u-a", ticketId: "ticket-a", visibleSeq: 2 },
+          { id: "u-b", role: "user", text: "做 B", createdAt: "2026-12-03T00:00:04.000Z", state: "assigned", ticketId: "ticket-b" },
+          { id: "w-b", role: "worker", workerEvent: "question", text: "B 需要回答", createdAt: "2026-12-03T00:00:05.000Z", sourceMessageId: "u-b", ticketId: "ticket-b", visibleSeq: 3 },
+          { id: "u-oa", role: "user", text: "顺便问一下", createdAt: "2026-12-03T00:00:06.000Z", state: "answered" },
+          { id: "a-oa", role: "assistant", text: "OA 普通回复", createdAt: "2026-12-03T00:00:07.000Z", sourceMessageId: "u-oa", visibleSeq: 4 },
+        ],
+      })
+    })
+    await env.store.update("bob", () => ({ rooms: [], intents: [] }), state => {
+      state.rooms.push({
+        workspaceId: env.workspaceId,
+        provider: "codex",
+        recentTicketIds: [],
+        visibleSeq: 1,
+        tickets: [],
+        messages: [
+          { id: "bob-oa", role: "assistant", text: "Bob reply", createdAt: "2026-12-03T00:00:01.000Z", visibleSeq: 1 },
+        ],
+      })
+    })
+
+    const iphonePushes: SuperFeedbackPush[] = []
+    const ipadPushes: SuperFeedbackPush[] = []
+    const bobPushes: SuperFeedbackPush[] = []
+    const iphoneSub = await env.service.subscribeFeedback({ workspaceId: env.workspaceId, afterCursor: 0 }, iphoneActor, push => iphonePushes.push(push))
+    const ipadSub = await env.service.subscribeFeedback({ workspaceId: env.workspaceId, afterCursor: 0 }, ipadActor, push => ipadPushes.push(push))
+    const bobSub = await env.service.subscribeFeedback({ workspaceId: env.workspaceId, afterCursor: 0 }, bobActor, push => bobPushes.push(push))
+
+    // 1. Mac reads ONLY w-a1 -> Ticket A still unread (w-a2 remains!), B & OA still unread; iPhone & iPad receive snapshot_dirty; Bob does NOT.
+    const afterMacA1 = await env.service.handle("_deskfleet/super-agent/markRead", {
+      workspaceId: env.workspaceId,
+      markerKeys: ["w-a1"],
+    }, macActor)
+    assert.deepEqual(afterMacA1.unreadMarkerKeys, ["w-a2", "w-b", "a-oa"])
+    assert.deepEqual(afterMacA1.unreadTicketIds, ["ticket-a", "ticket-b"])
+    assert.equal(iphonePushes.some(p => p.event.type === "snapshot_dirty"), true)
+    assert.equal(ipadPushes.some(p => p.event.type === "snapshot_dirty"), true)
+    assert.equal(bobPushes.some(p => p.event.type === "snapshot_dirty"), false)
+
+    // 2. iPhone reads B's question out of order (w-a2 is still unread!) -> B clears, A & OA remain unread, contiguous floor stays at 1.
+    iphonePushes.length = 0
+    ipadPushes.length = 0
+    const afterIphoneB = await env.service.handle("_deskfleet/super-agent/markRead", {
+      workspaceId: env.workspaceId,
+      markerKeys: ["w-b"],
+    }, iphoneActor)
+    assert.deepEqual(afterIphoneB.unreadMarkerKeys, ["w-a2", "a-oa"])
+    assert.deepEqual(afterIphoneB.unreadTicketIds, ["ticket-a"])
+    assert.equal(afterIphoneB.readFloorOrder, 1)
+    assert.equal(ipadPushes.some(p => p.event.type === "snapshot_dirty"), true)
+
+    // 3. iPad reads w-a2 -> Ticket A clears too; only OA-only reply remains; contiguous floor advances past w-b to 3!
+    const afterIpadA2 = await env.service.handle("_deskfleet/super-agent/markRead", {
+      workspaceId: env.workspaceId,
+      markerKeys: ["w-a2"],
+    }, ipadActor)
+    assert.deepEqual(afterIpadA2.unreadMarkerKeys, ["a-oa"])
+    assert.equal(afterIpadA2.unreadTicketIds, undefined)
+    assert.equal(afterIpadA2.readFloorOrder, 3)
+
+    // 4. Snapshot and summary stay identical across Mac, iPhone, iPad and survive daemon restart.
+    const macSnap = await env.service.handle("_deskfleet/super-agent/snapshot", { workspaceId: env.workspaceId }, macActor)
+    const iphoneSnap = await env.service.handle("_deskfleet/super-agent/snapshot", { workspaceId: env.workspaceId }, iphoneActor)
+    const ipadSnap = await env.service.handle("_deskfleet/super-agent/snapshot", { workspaceId: env.workspaceId }, ipadActor)
+    assert.deepEqual(macSnap.readMarkerKeys, iphoneSnap.readMarkerKeys)
+    assert.deepEqual(macSnap.readMarkerKeys, ipadSnap.readMarkerKeys)
+    assert.equal(macSnap.readFloorOrder, 3)
+
+    // Bob's unread state is completely unaffected by Alice's markRead calls.
+    const bobSummary = (await env.service.handle("_deskfleet/super-agent/summary", {}, bobActor)).workspaces.find(w => w.workspaceId === env.workspaceId)!
+    assert.deepEqual(bobSummary.unreadMarkerKeys, ["bob-oa"])
+
+    iphoneSub.unsubscribe()
+    ipadSub.unsubscribe()
+    bobSub.unsubscribe()
+
+    await env.service.close()
+    restarted = env.makeService()
+    await restarted.init()
+    const afterRestart = (await restarted.handle("_deskfleet/super-agent/summary", {}, ipadActor)).workspaces.find(w => w.workspaceId === env.workspaceId)!
+    assert.deepEqual(afterRestart.unreadMarkerKeys, ["a-oa"])
+    assert.equal(afterRestart.readFloorOrder, 3)
+
+    // 5. Mac reads final OA-only reply -> all unread cleared across all devices.
+    const cleared = await restarted.handle("_deskfleet/super-agent/markRead", {
+      workspaceId: env.workspaceId,
+      markerKeys: ["a-oa"],
+    }, macActor)
+    assert.deepEqual(cleared.unreadMarkerKeys, [])
+    assert.equal(cleared.readFloorOrder, 4)
+    const iphoneFinal = (await restarted.handle("_deskfleet/super-agent/summary", {}, iphoneActor)).workspaces.find(w => w.workspaceId === env.workspaceId)!
+    assert.deepEqual(iphoneFinal.unreadMarkerKeys, [])
+  } finally {
+    await restarted?.close()
+    await env.close()
+  }
+})

@@ -71,7 +71,9 @@ import type {
 } from "./super-agent-unread.ts"
 
 export type {
+  AppliedSaReadState,
   ComputeSaWorkspaceSummaryInput,
+  SaReadState,
   SaVisibleMarker,
   SaVisibleMarkerRef,
   SuperMachineSummary,
@@ -83,14 +85,22 @@ export type {
 
 export {
   classifyTicketInputs,
+  applySaReadMarkers,
   computeSaSummaryFromSnapshot,
   computeSaWorkspaceSummary,
   extractSaVisibleMarkers,
+  extractTicketUnreadMarkers,
+  extractUnreadSaMarkers,
+  isSaMarkerRead,
   isSaSummaryUnread,
+  isSaWorkspaceSummaryUnread,
   mergeSaActivity,
   mergeSaMarkerRef,
+  mergeSaReadKeys,
+  mergeSaReadState,
   parseSuperMarkRead,
   pickLatestSaMarker,
+  SA_MAX_EXPLICIT_READ_KEYS,
 } from "./super-agent-unread.ts"
 
 export type {
@@ -461,8 +471,12 @@ export interface SuperSnapshot {
   messageTicketLinks?: SuperMessageTicketLinks
   provider: string
   focusTicketId?: string
-  /** Last SA visible message position acknowledged by this user in the viewport. */
+  /** Last contiguous SA visible message position acknowledged by this user in the viewport. */
   lastRead?: SaVisibleMarkerRef
+  /** Contiguous read order floor: every visible marker with order <= readFloorOrder is read. */
+  readFloorOrder?: number
+  /** Per-message read marker keys shared by OA and ticket views for this user. */
+  readMarkerKeys?: string[]
   /** User-actionable error keys acknowledged by this user in the viewport. */
   readErrorKeys?: string[]
   /** Highest Worker completion sequence already delivered into this SA room, keyed by Worker session ID. */

@@ -824,10 +824,10 @@ test("tickets menu colors only ticket title text in both active and expanded arc
   const panel = document.getElementById(trigger.attributes("aria-controls")!)
   expect(panel).toBeTruthy()
 
-  // Active list: each title span matches its exact conversation slot; row, summary, status <small>, and action buttons stay uncolored.
-  for (const [ticketId, expectedSlot, expectedTitle] of [
-    [newTicket.id, convSlotNew!, newTicket.title],
-    [legacyActive.id, convSlotLegacyActive!, legacyActive.title],
+  // Active list: each title span matches its exact conversation slot; working ticket shows ticket-colored spinner (no <small>), queued ticket keeps uncolored muted <small>, and action buttons stay uncolored.
+  for (const [ticketId, expectedSlot, expectedTitle, isWorking] of [
+    [newTicket.id, convSlotNew!, newTicket.title, true],
+    [legacyActive.id, convSlotLegacyActive!, legacyActive.title, false],
   ] as const) {
     const titleSpan = panel!.querySelector<HTMLElement>(`[data-sa-ticket-menu-title][data-sa-ticket-id="${ticketId}"]`)
     expect(titleSpan, `missing active menu title for ${ticketId}`).toBeTruthy()

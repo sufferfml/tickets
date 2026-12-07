@@ -7,7 +7,7 @@ import { useI18n } from "vue-i18n"
 import { RouterLink, useRouter } from "vue-router"
 import type { GithubRepositoryItem } from "@deskfleet/client/central"
 import type { DeskfleetDesktopApi } from "@deskfleet/client/desktop-api"
-import { classifyTicketInputs, resolveFocusedSendAttribution, resolveTicketBoardState, isValidAccentSlot, resolveRoomTicketAccentSlots, type FollowUpRunRecord, type SuperFeedbackItem, type SuperMessage, type SuperTicket, type SuperWorkerRequest, type SuperWorkspaceId } from "@deskfleet/protocol/super-agent"
+import { classifyTicketInputs, resolveFocusedSendAttribution, resolveTicketBoardState, isValidAccentSlot, resolveRoomTicketAccentSlots, type FollowUpRunRecord, type SuperFeedbackItem, type SuperMessage, type SuperSnapshot, type SuperTicket, type SuperWorkerRequest, type SuperWorkspaceId } from "@deskfleet/protocol/super-agent"
 import ConfirmDialog from "../components/common/ConfirmDialog.vue"
 import GithubIcon from "../components/common/GithubIcon.vue"
 import GithubPanel from "../components/details/GithubPanel.vue"
@@ -93,26 +93,33 @@ const offlineMachine = computed(() => {
   }
   return undefined
 })
+let onSnapshotArrival: ((value: SuperSnapshot) => void) | undefined
+function reconcileSnapshotArchives(value: SuperSnapshot) {
+  if (value.sessionArchiveStates) { agents.reconcileArchiveStates(value.sessionArchiveStates); return }
+  const authoritative = saSummaryStore.machineState(fleet.targetId)?.sessionArchiveStates
+  let needsReconcile = false
+  for (const ticket of value.tickets) {
+    if (!ticket.sessionId || !ticket.archiveState) continue
+    const known = authoritative?.[ticket.sessionId]
+    if (known) {
+      agents.applyArchiveState(ticket.sessionId, known.archiveState, known.lastEventSeq, known.working)
+    } else if (agents.sessions[ticket.sessionId]?.archiveState !== ticket.archiveState) {
+      needsReconcile = true
+    }
+  }
+  if (needsReconcile) void agents.reconcileSessionList()
+}
 const { snapshot, draft, attachments, mentions, missingAttachments, discardMissing, error, sending, saving, refresh, canRefresh, commandMenu, canSendPlain, send, retry, correct, linkMessage, createTicket, createBacklogTicket, updateBacklogTicket, pauseTicket, resumeTicket, retryTicketDispatch, saveSettings, configureAutomation, resumeAutomation, stop, localStops, archiveTicket, archiveFollowUpRun, feedbackMap, loadProcess, hasExistingDraft, reEdit, hasStashedDraft, isReEditModified, beginReEdit, hydrateReEditImagePreview, cancelReEdit, manuallyFoldedIds, foldStoppedTurn, unfoldStoppedTurn } = useWorkspaceConversation(
   props.api,
   props.workspaceId,
   goToProject,
   () => !!offlineMachine.value,
   value => {
-    saSummaryStore.observeSnapshot(fleet.targetId, value)
-    if (value.sessionArchiveStates) { agents.reconcileArchiveStates(value.sessionArchiveStates); return }
-    const authoritative = saSummaryStore.machineState(fleet.targetId)?.sessionArchiveStates
-    let needsReconcile = false
-    for (const ticket of value.tickets) {
-      if (!ticket.sessionId || !ticket.archiveState) continue
-      const known = authoritative?.[ticket.sessionId]
-      if (known) {
-        agents.applyArchiveState(ticket.sessionId, known.archiveState, known.lastEventSeq, known.working)
-      } else if (agents.sessions[ticket.sessionId]?.archiveState !== ticket.archiveState) {
-        needsReconcile = true
-      }
+    if (onSnapshotArrival) onSnapshotArrival(value)
+    else {
+      saSummaryStore.observeSnapshot(fleet.targetId, value)
+      reconcileSnapshotArchives(value)
     }
-    if (needsReconcile) void agents.reconcileSessionList()
   },
   () => effectiveSendAttribution.value,
 )
@@ -337,6 +344,7 @@ function canAttributeMessage(message: SuperMessage): boolean {
 }
 
 interface SavedFocusScroll { top: number; bottom: boolean; activeEntry?: string; anchorId?: string; anchorOffset?: number }
+const focusedStickToBottom = ref(false)
 const focusedTicketId = ref<string>()
 const savedScrollBeforeFocus = ref<SavedFocusScroll>()
 const restoringFocusScroll = ref(false)
@@ -358,6 +366,7 @@ function updateAttributionOverride(next: string | null | undefined) {
   if (next === undefined) delete draft.attributionOverride
   else draft.attributionOverride = next
 }
+const visiblePendingRequests = computed(() => (snapshot.value?.pendingRequests ?? []).filter(request => !focusedTicketId.value || !request.ticketId || request.ticketId === focusedTicketId.value))
 const displayedRows = computed(() => filterWorkspaceRowsByTicket(rows.value, focusedTicket.value?.id))
 watch([() => !!snapshot.value, focusedTicketId, tickets], ([ready, currentId, ticketMap]) => {
   if (ready && currentId && !ticketMap.has(currentId)) void exitTicketFocus(true)
@@ -582,7 +591,7 @@ function runActionTitle(run: FollowUpRunRecord): string {
 const runArchiveActionLabel = (run: FollowUpRunRecord, archive: boolean) => `${t(archive ? "superAgent.followUp.archiveRun" : "superAgent.followUp.restoreRun")} · ${runActionTitle(run)}`
 const runLocateLabel = (run: FollowUpRunRecord, linked: boolean) => t("superAgent.followUp.locateRunMessage", { name: linked ? runBaseTitle(run) : runActionTitle(run) })
 const canLocateRun = (run: FollowUpRunRecord) => !!(run.deliveredMessageId && byId.value.has(run.deliveredMessageId))
-const canLocateTicket = (ticketId: string) => lastMessageByTicket.value.has(ticketId)
+const canLocateTicket = (ticketId: string) => firstUnreadMessageByTicket.value.has(ticketId) || lastMessageByTicket.value.has(ticketId)
 const ticketSessionTo = (ticket: SuperTicket) => ticket.sessionId && (!snapshot.value?.supportsTicketArchive || ticket.workerContext) ? sessionRoute(ticket.sessionId) : undefined
 const referenceTitleFor = (ticket: SuperTicket) => ticket.referenceTicketId ? tickets.value.get(ticket.referenceTicketId)?.title : undefined
 
@@ -619,18 +628,26 @@ const runInfoByMessageId = computed(() => {
   return map
 })
 
-const { scanViewportRead, resetReadTracking } = useWorkspaceReadTracking({
+const { scanViewportRead, handleSnapshotArrival, firstUnreadMessageByTicket, ticketIndicatorState } = useWorkspaceReadTracking({
   api: () => props.api,
   workspaceId: () => props.workspaceId,
   snapshot,
   viewport,
   transcript,
-  focusedTicket,
+  focusedTicketId,
+  focusedStickToBottom,
+  scopeKey: attachmentScope,
+  onSnapshotSettled: reconcileSnapshotArchives,
+  followNewContent: () => {
+    if (focusedTicketId.value && focusedStickToBottom.value && viewport.value) viewport.value.scrollTop = viewport.value.scrollHeight
+    else pane.value?.followLatest()
+  },
   stickToBottom,
   targetMachineId: () => fleet.targetId,
   accountMachineId: () => account?.machineId.value,
   saSummaryStore,
 })
+onSnapshotArrival = handleSnapshotArrival
 
 const activeEntry = ref<string>()
 const locatedMessage = ref<string>()
@@ -669,6 +686,7 @@ function updateWorkspaceOutline() {
   const el = viewport.value
   if (!el || !snapshot.value || restoringFocusScroll.value) return
   const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 100
+  if (focusedTicket.value) focusedStickToBottom.value = atBottom
   if (focusedTicket.value ? atBottom : stickToBottom.value) activeEntry.value = lastOutlineEntry.value
   else {
     const items = Array.from(transcript.value?.querySelectorAll<HTMLElement>("[data-outline-source]") ?? [])
@@ -700,10 +718,13 @@ async function enterTicketFocus(ticketId: string) {
   if (!focusedTicketId.value) savedScrollBeforeFocus.value = captureCurrentScrollPosition()
   pane.value?.cancelSpring()
   if (focusedTicketId.value !== ticketId) delete draft.attributionOverride
+  focusedStickToBottom.value = false
   focusedTicketId.value = ticketId
   ticketMenuOpen.value = false
   await nextTick()
-  if (viewport.value) viewport.value.scrollTop = 0
+  const unread = firstUnreadMessageByTicket.value.get(ticketId)
+  if (unread && locateTargets.value.has(unread)) await locateMessage(unread)
+  else if (viewport.value) viewport.value.scrollTop = 0
 }
 async function restoreSavedScroll(saved: SavedFocusScroll | undefined) {
   if (!saved) return
@@ -787,6 +808,7 @@ onKeyStroke("Escape", event => {
 async function exitTicketFocus(restoreScroll = true) {
   const saved = savedScrollBeforeFocus.value
   focusedTicketId.value = undefined
+  focusedStickToBottom.value = false
   delete draft.attributionOverride
   savedScrollBeforeFocus.value = undefined
   if (!restoreScroll || !saved) return
@@ -832,7 +854,7 @@ async function locateMessage(id: string): Promise<boolean> {
   return true
 }
 async function locateTicket(ticketId: string) {
-  const id = lastMessageByTicket.value.get(ticketId)
+  const id = firstUnreadMessageByTicket.value.get(ticketId) ?? lastMessageByTicket.value.get(ticketId)
   if (!id) return
   if (focusedTicket.value && focusedTicket.value.id !== ticketId) { await exitTicketFocus(false); await nextTick() }
   await locateMessage(id)
@@ -856,13 +878,13 @@ watch(attachmentScope, () => {
   progressBoardOpen.value = false
   savedScrollBeforeBoard.value = undefined
   focusedTicketId.value = undefined
+  focusedStickToBottom.value = false
   delete draft.attributionOverride
   savedScrollBeforeFocus.value = undefined
   details.value = undefined
   locateToken++
   cancelHighlightClear()
   locatedMessage.value = undefined
-  resetReadTracking()
 }, { flush: "sync" })
 
 const transcriptRevision = computed(() => `${displayedRows.value.length}:${displayedRows.value.at(-1)?.message.id ?? ""}:${messages.value.length}`)
@@ -960,6 +982,8 @@ function hasVisibleFeedbackGroup(row: WorkspaceRow): boolean {
               :can-archive-ticket="canChangeTicketArchive"
               :can-archive-run="canChangeRunArchive"
               :can-locate-ticket="canLocateTicket"
+              :indicator-for="ticketIndicatorState"
+              :first-unread="firstUnreadMessageByTicket"
               :can-locate-run="canLocateRun"
               :ticket-session-to="ticketSessionTo"
               :reference-title-for="referenceTitleFor"
@@ -1149,11 +1173,11 @@ function hasVisibleFeedbackGroup(row: WorkspaceRow): boolean {
                           <UiButton size="icon" variant="ghost" :label="t('superAgent.actions.quoteTicket', { name: job.ticket.title })" @click="quote(job.marker)"><CornerUpLeft :size="13" aria-hidden="true" /></UiButton>
                         </li>
                       </ul>
-                      <div v-if="row.workerFailure && !row.perTicketFailures" class="mt-1 text-xs text-ui-text-muted" role="status">
+                      <div v-if="row.workerFailure && !row.perTicketFailures" data-super-message-body class="mt-1 text-xs text-ui-text-muted" role="status">
                         {{ row.workerMissing ? t('superAgent.actions.workerNotStarted') : t('superAgent.actions.workerFailed') }}<template v-if="!row.workerMissing && row.message.reason"> {{ row.message.reason }}</template>
                       </div>
-                      <div v-else-if="row.message.failureCode === 'coordinator_unconfigured'" class="mt-1 text-xs text-ui-text-muted" role="status">{{ t('superAgent.coordinatorUnavailable') }}</div>
-                      <div v-else-if="!row.workerFailure && (row.message.state === 'uncertain' || row.message.state === 'failed')" class="mt-1 text-xs text-ui-text-muted" role="status">{{ t(`superAgent.state.${row.message.state}`) }}<template v-if="row.message.reason && !(row.message.state === 'uncertain' && row.perTicketFailures)"> {{ row.message.reason }}</template></div>
+                      <div v-else-if="row.message.failureCode === 'coordinator_unconfigured'" data-super-message-body class="mt-1 text-xs text-ui-text-muted" role="status">{{ t('superAgent.coordinatorUnavailable') }}</div>
+                      <div v-else-if="!row.workerFailure && (row.message.state === 'uncertain' || row.message.state === 'failed')" data-super-message-body class="mt-1 text-xs text-ui-text-muted" role="status">{{ t(`superAgent.state.${row.message.state}`) }}<template v-if="row.message.reason && !(row.message.state === 'uncertain' && row.perTicketFailures)"> {{ row.message.reason }}</template></div>
                       <div v-if="row.workerMissing || row.message.retryable || row.message.targetWorkspaceId" :class="touchWorkspace && 'workspace-touch-actions'" class="mt-1 flex flex-wrap items-center gap-3 text-xs text-ui-text-muted">
                         <button v-if="row.workerMissing && workers.length" type="button" class="text-ui-accent" @click="showSettings = true">{{ t('superAgent.actions.chooseWorker') }}</button>
                         <RouterLink v-else-if="row.workerMissing" :to="{ name: 'settings-agents' }" class="text-ui-accent">{{ t('superAgent.actions.configureWorker') }}</RouterLink>
@@ -1210,8 +1234,8 @@ function hasVisibleFeedbackGroup(row: WorkspaceRow): boolean {
       <AgentOutline v-if="outline.length" :entries="outline" :active="activeEntry" class="absolute left-1 top-1/2 z-20 max-h-[calc(100%-2rem)] -translate-y-1/2" @select="locateEntry" />
     </template>
     <template #notices>
-      <div v-if="snapshot?.pendingRequests?.length" class="flex max-h-[36dvh] w-full flex-col gap-2 overflow-y-auto overscroll-contain" :aria-label="t('agent.permissions')" role="region">
-        <WorkspaceWorkerRequest v-for="request in snapshot.pendingRequests" :key="requestKey(request)" :request="request" :title="tickets.get(request.ticketId)?.title ?? request.sourceTitle" :disabled="!!offlineMachine || machinePresence?.online === false || canRefresh" @refresh="refresh" />
+      <div v-if="visiblePendingRequests.length" class="flex max-h-[36dvh] w-full flex-col gap-2 overflow-y-auto overscroll-contain" :aria-label="t('agent.permissions')" role="region">
+        <WorkspaceWorkerRequest v-for="request in visiblePendingRequests" :key="requestKey(request)" :request="request" :title="tickets.get(request.ticketId)?.title ?? request.sourceTitle" :disabled="!!offlineMachine || machinePresence?.online === false || canRefresh" @refresh="refresh" />
       </div>
       <p v-if="unsupportedAttachments" role="alert" class="m-0 text-sm text-ui-danger">{{ t('superAgent.attachmentsUnsupported') }}</p>
       <div v-if="missingAttachments.length" role="alert" class="text-sm text-ui-text-muted">

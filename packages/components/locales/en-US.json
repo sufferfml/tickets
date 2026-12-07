@@ -217,6 +217,8 @@
     },
     "openTicketSession": "Open Session · {name}",
     "ticketList": "Tickets",
+    "unreadUpdate": "Has unread updates",
+    "locateFirstUnread": "Jump to first unread",
     "locateTicketMessage": "Locate the latest message for {name}",
     "focusTicket": "Focus {name}",
     "exitFocusTicket": "Stop focusing {name}",

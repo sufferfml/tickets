@@ -25,6 +25,33 @@
   transform: translateY(-1.5px);
 }
 
+.sa-ticket-indicator {
+  color: var(--sa-accent-text, var(--ui-color-accent));
+}
+
+.sa-ticket-spinner {
+  animation: sa-ticket-spin 1s linear infinite;
+}
+
+@keyframes sa-ticket-spin {
+  to {
+    rotate: 1turn;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sa-ticket-spinner {
+    animation-duration: 6s;
+  }
+}
+
+@media (forced-colors: active) {
+  .sa-ticket-indicator {
+    forced-color-adjust: none;
+    color: CanvasText;
+  }
+}
+
 /* Light theme (48 slots) */
 .sa-ticket-accent[data-sa-accent-slot="0"] {
   --sa-accent-text: #b31a4b;

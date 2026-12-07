@@ -1,7 +1,9 @@
 import { resolveTicketBoardState } from "./super-agent-board.ts"
 import type { SuperMessage, SuperSnapshot, SuperTicket, SuperWorkerRequest, SuperWorkspaceId } from "./super-agent.ts"
+import { resolveCanonicalMessageTicketIds, type SuperMessageTicketLinks } from "./super-agent-links.ts"
 
 const LEGACY_MISSING_WORKER = "No configured worker provider is available for this ticket."
+export const SA_MAX_EXPLICIT_READ_KEYS = 1000
 
 export interface SaVisibleMarkerRef {
   key: string
@@ -12,6 +14,27 @@ export interface SaVisibleMarkerRef {
 
 export interface SaVisibleMarker extends SaVisibleMarkerRef {
   kind: "reply" | "error" | "attention" | "follow_up"
+  /** Canonical associated ticket IDs (empty for OA-only messages). */
+  ticketIds: string[]
+}
+
+export interface SaReadState {
+  /** Highest contiguous read marker (also used as legacy read watermark when explicit per-message state is absent). */
+  lastRead?: SaVisibleMarkerRef
+  /** Contiguous read order floor: every visible marker with order <= readFloorOrder is read. */
+  readFloorOrder?: number
+  /** Per-message read marker keys shared by OA and ticket views for the same user. */
+  readMarkerKeys?: readonly string[]
+  /** Actionable error keys acknowledged in the viewport. */
+  readErrorKeys?: readonly string[]
+}
+
+export interface AppliedSaReadState {
+  readFloorOrder: number
+  readMarkerKeys: string[]
+  lastRead?: SaVisibleMarkerRef
+  readErrorKeys?: string[]
+  changed: boolean
 }
 
 export type SuperWorkspaceActivity = "permission" | "question" | "working" | false
@@ -20,6 +43,14 @@ export interface SuperWorkspaceSummary {
   workspaceId: SuperWorkspaceId
   latestVisible?: SaVisibleMarkerRef
   lastRead?: SaVisibleMarkerRef
+  /** Contiguous read order floor: every visible marker with order <= readFloorOrder is read. */
+  readFloorOrder?: number
+  /** Per-message read marker keys shared across OA, tickets, and the user's devices. */
+  readMarkerKeys?: string[]
+  /** Ordered marker keys that are still unread in this workspace. */
+  unreadMarkerKeys?: string[]
+  /** Active ticket IDs that currently have at least one unread marker. */
+  unreadTicketIds?: string[]
   activeErrorKeys?: string[]
   readErrorKeys?: string[]
   working: SuperWorkspaceActivity
@@ -51,9 +82,12 @@ export interface SuperMachineSummary {
 
 export interface SuperMarkReadParams {
   workspaceId: SuperWorkspaceId
-  key: string
-  order: number
-  messageId: string
+  /** Per-message marker keys seen in the foreground viewport. */
+  markerKeys?: string[]
+  /** Contiguous read watermark (optional when sending out-of-order markerKeys). */
+  key?: string
+  order?: number
+  messageId?: string
   errorKeys?: string[]
 }
 
@@ -73,6 +107,15 @@ function maxSeqString(left: string | undefined, right: string | undefined): stri
   }
 }
 
+function toMarkerRef(marker: SaVisibleMarkerRef): SaVisibleMarkerRef {
+  return {
+    key: marker.key,
+    order: marker.order,
+    messageId: marker.messageId,
+    ...(marker.createdAt ? { createdAt: marker.createdAt } : {}),
+  }
+}
+
 /**
  * Extract ordered unread-eligible SA visible markers from a workspace room's durable messages.
  * Formal replies, clarifications, user-actionable errors, and background follow-up reports produce markers.
@@ -81,10 +124,13 @@ function maxSeqString(left: string | undefined, right: string | undefined): stri
 export function extractSaVisibleMarkers(
   messages: readonly SuperMessage[],
   tickets: readonly SuperTicket[],
+  messageTicketLinks?: Readonly<SuperMessageTicketLinks>,
 ): SaVisibleMarker[] {
   const byId = new Map(messages.map(message => [message.id, message]))
   const ticketMap = new Map(tickets.map(ticket => [ticket.id, ticket]))
+  const knownTicketIds = new Set(ticketMap.keys())
   const operations = new Set<string>()
+  const dispatchTicketsBySource = new Map<string, string[]>()
   for (const message of messages) {
     const source = message.sourceMessageId ? byId.get(message.sourceMessageId) : undefined
     const ticket = message.ticketId ? ticketMap.get(message.ticketId) : undefined
@@ -96,8 +142,25 @@ export function extractSaVisibleMarkers(
       isMissingWorkerMessage(message) || message.text === source.reason || (ticket.status === "blocked" && message.text === ticket.summary)
       || message.text === "The worker journal confirmed the original delivery."
     ))
-    if (dispatch || delivery) operations.add(message.id)
+    if (dispatch || delivery) {
+      operations.add(message.id)
+      let list = dispatchTicketsBySource.get(source.id)
+      if (!list) dispatchTicketsBySource.set(source.id, list = [])
+      if (!list.includes(ticket.id)) list.push(ticket.id)
+    }
   }
+
+  const resolveTicketIds = (message: SuperMessage): string[] =>
+    resolveCanonicalMessageTicketIds({
+      message,
+      snapshotLinks: messageTicketLinks,
+      sourceMessage: message.sourceMessageId ? byId.get(message.sourceMessageId) : undefined,
+      dispatchTicketIds: dispatchTicketsBySource.get(message.id),
+      knownTicketIds,
+    })
+
+  const isArchivedOnly = (ticketIds: readonly string[]): boolean =>
+    ticketIds.length > 0 && ticketIds.every(id => ticketMap.get(id)?.archiveState === "archived")
 
   const markers: Array<{ marker: SaVisibleMarker; index: number }> = []
   for (let index = 0; index < messages.length; index++) {
@@ -108,6 +171,8 @@ export function extractSaVisibleMarkers(
       : index + 1
     if (message.role === "user") {
       if (message.state === "failed" || message.state === "uncertain") {
+        const ticketIds = resolveTicketIds(message)
+        if (isArchivedOnly(ticketIds)) continue
         markers.push({
           index,
           marker: {
@@ -116,6 +181,7 @@ export function extractSaVisibleMarkers(
             order,
             createdAt: message.createdAt,
             kind: "error",
+            ticketIds,
           },
         })
       }
@@ -123,6 +189,8 @@ export function extractSaVisibleMarkers(
     }
     if (message.role === "assistant") {
       if (message.kind === "dispatch" || message.kind === "delivery") continue
+      const ticketIds = resolveTicketIds(message)
+      if (isArchivedOnly(ticketIds)) continue
       markers.push({
         index,
         marker: {
@@ -131,6 +199,7 @@ export function extractSaVisibleMarkers(
           order,
           createdAt: message.createdAt,
           kind: message.provenance?.origin === "sa_follow_up" ? "follow_up" : "reply",
+          ticketIds,
         },
       })
       continue
@@ -138,6 +207,8 @@ export function extractSaVisibleMarkers(
     if (message.role === "worker") {
       if (message.kind === "delivery" || message.stopState === "stopped") continue
       if (message.workerEvent === "result") {
+        const ticketIds = resolveTicketIds(message)
+        if (isArchivedOnly(ticketIds)) continue
         markers.push({
           index,
           marker: {
@@ -146,9 +217,12 @@ export function extractSaVisibleMarkers(
             order,
             createdAt: message.createdAt,
             kind: message.provenance?.origin === "sa_follow_up" ? "follow_up" : "reply",
+            ticketIds,
           },
         })
       } else if (message.workerEvent === "error") {
+        const ticketIds = resolveTicketIds(message)
+        if (isArchivedOnly(ticketIds)) continue
         markers.push({
           index,
           marker: {
@@ -157,9 +231,12 @@ export function extractSaVisibleMarkers(
             order,
             createdAt: message.createdAt,
             kind: "error",
+            ticketIds,
           },
         })
       } else if (message.workerEvent === "question") {
+        const ticketIds = resolveTicketIds(message)
+        if (isArchivedOnly(ticketIds)) continue
         markers.push({
           index,
           marker: {
@@ -168,6 +245,7 @@ export function extractSaVisibleMarkers(
             order,
             createdAt: message.createdAt,
             kind: "attention",
+            ticketIds,
           },
         })
       }
@@ -180,12 +258,7 @@ export function extractSaVisibleMarkers(
 export function pickLatestSaMarker(markers: readonly SaVisibleMarker[]): SaVisibleMarkerRef | undefined {
   const last = markers.at(-1)
   if (!last) return undefined
-  return {
-    key: last.key,
-    order: last.order,
-    messageId: last.messageId,
-    ...(last.createdAt ? { createdAt: last.createdAt } : {}),
-  }
+  return toMarkerRef(last)
 }
 
 export function mergeSaMarkerRef(
@@ -199,17 +272,203 @@ export function mergeSaMarkerRef(
   return b
 }
 
+export function isSaMarkerRead(
+  marker: Pick<SaVisibleMarker, "key" | "order" | "kind">,
+  state: SaReadState | undefined,
+): boolean {
+  if (!state) return false
+  const hasPerMessageState = state.readMarkerKeys !== undefined || state.readFloorOrder !== undefined
+  if (hasPerMessageState) {
+    const floor = typeof state.readFloorOrder === "number" && Number.isFinite(state.readFloorOrder) && state.readFloorOrder > 0
+      ? state.readFloorOrder
+      : 0
+    if (floor > 0 && marker.order <= floor) return true
+    if (state.readMarkerKeys?.includes(marker.key)) return true
+    if (marker.kind === "error" && state.readErrorKeys?.includes(marker.key)) return true
+    return false
+  }
+  if (state.lastRead) {
+    if (state.lastRead.key === marker.key) return true
+    if (marker.order <= state.lastRead.order) return true
+  }
+  if (marker.kind === "error" && state.readErrorKeys?.includes(marker.key)) return true
+  return false
+}
+
+export function extractUnreadSaMarkers(
+  markers: readonly SaVisibleMarker[],
+  state: SaReadState | undefined,
+): SaVisibleMarker[] {
+  if (!markers.length) return []
+  return markers.filter(marker => !isSaMarkerRead(marker, state))
+}
+
+export function extractTicketUnreadMarkers(
+  markers: readonly SaVisibleMarker[],
+  tickets: readonly Pick<SuperTicket, "id" | "archiveState">[],
+  state: SaReadState | undefined,
+): Map<string, SaVisibleMarker[]> {
+  const activeTicketIds = new Set(tickets.filter(ticket => !ticket.archiveState).map(ticket => ticket.id))
+  const byTicket = new Map<string, SaVisibleMarker[]>()
+  for (const marker of extractUnreadSaMarkers(markers, state)) {
+    for (const ticketId of marker.ticketIds) {
+      if (!activeTicketIds.has(ticketId)) continue
+      let list = byTicket.get(ticketId)
+      if (!list) byTicket.set(ticketId, list = [])
+      list.push(marker)
+    }
+  }
+  return byTicket
+}
+
+export function mergeSaReadKeys(a?: readonly string[], b?: readonly string[]): string[] | undefined {
+  if (a === undefined && b === undefined) return undefined
+  const merged = new Set<string>()
+  for (const key of a ?? []) {
+    if (key) merged.add(key)
+  }
+  for (const key of b ?? []) {
+    if (key) merged.add(key)
+  }
+  return [...merged]
+}
+
+export function mergeSaReadState(a: SaReadState | undefined, b: SaReadState | undefined): SaReadState {
+  const hasPerMessageA = a?.readMarkerKeys !== undefined || a?.readFloorOrder !== undefined
+  const hasPerMessageB = b?.readMarkerKeys !== undefined || b?.readFloorOrder !== undefined
+  const lastRead = mergeSaMarkerRef(a?.lastRead, b?.lastRead)
+  const readErrorKeys = mergeSaReadKeys(a?.readErrorKeys, b?.readErrorKeys)?.slice(-200)
+  if (!hasPerMessageA && !hasPerMessageB) {
+    return {
+      ...(lastRead ? { lastRead } : {}),
+      ...(readErrorKeys?.length ? { readErrorKeys } : {}),
+    }
+  }
+  const floorA = hasPerMessageA ? (a?.readFloorOrder ?? 0) : (a?.lastRead?.order ?? 0)
+  const floorB = hasPerMessageB ? (b?.readFloorOrder ?? 0) : (b?.lastRead?.order ?? 0)
+  const readFloorOrder = Math.max(0, floorA, floorB)
+  const readMarkerKeys = mergeSaReadKeys(a?.readMarkerKeys, b?.readMarkerKeys) ?? []
+  return {
+    ...(lastRead ? { lastRead } : {}),
+    readFloorOrder,
+    readMarkerKeys,
+    ...(readErrorKeys?.length ? { readErrorKeys } : {}),
+  }
+}
+
+/**
+ * Apply newly seen per-message marker keys to a room's read state.
+ * Preserves legacy `lastRead` migration once, advances the contiguous `readFloorOrder`/`lastRead`
+ * strictly without swallowing unread earlier markers, and compacts explicit keys only beyond the cap.
+ */
+export function applySaReadMarkers(
+  markers: readonly SaVisibleMarker[],
+  current: SaReadState | undefined,
+  newlyReadKeys: readonly string[],
+  extraErrorKeys: readonly string[] = [],
+): AppliedSaReadState {
+  const hasExistingPerMessage = current?.readMarkerKeys !== undefined || current?.readFloorOrder !== undefined
+  const prevFloor = hasExistingPerMessage
+    ? Math.max(0, current?.readFloorOrder ?? 0)
+    : Math.max(0, current?.lastRead?.order ?? 0)
+  const prevReadKeys = current?.readMarkerKeys ?? []
+  const prevErrorKeys = current?.readErrorKeys ?? []
+
+  const readSet = new Set<string>(prevReadKeys)
+  if (!hasExistingPerMessage && current?.lastRead) {
+    for (const marker of markers) {
+      if (marker.order <= prevFloor || marker.key === current.lastRead.key) {
+        readSet.add(marker.key)
+      }
+    }
+  }
+  const errorSet = new Set<string>(prevErrorKeys)
+  const markerByKey = new Map(markers.map(marker => [marker.key, marker]))
+  for (const key of newlyReadKeys) {
+    if (!key) continue
+    readSet.add(key)
+    if (markerByKey.get(key)?.kind === "error") errorSet.add(key)
+  }
+  for (const key of extraErrorKeys) {
+    if (!key) continue
+    readSet.add(key)
+    errorSet.add(key)
+  }
+
+  let contiguousFloor = prevFloor
+  let contiguousLast: SaVisibleMarker | undefined
+  for (const marker of markers) {
+    const isRead = (contiguousFloor > 0 && marker.order <= contiguousFloor)
+      || readSet.has(marker.key)
+      || (marker.kind === "error" && errorSet.has(marker.key))
+    if (!isRead) break
+    contiguousLast = marker
+    if (marker.order > contiguousFloor) contiguousFloor = marker.order
+  }
+
+  const readFloorOrder = Math.max(prevFloor, contiguousFloor)
+  let nextLastRead: SaVisibleMarkerRef | undefined
+  if (contiguousLast) {
+    nextLastRead = toMarkerRef(contiguousLast)
+  } else if (current?.lastRead && current.lastRead.order <= readFloorOrder) {
+    nextLastRead = toMarkerRef(current.lastRead)
+  }
+
+  let readMarkerKeys = [...readSet]
+  if (readMarkerKeys.length > SA_MAX_EXPLICIT_READ_KEYS) {
+    readMarkerKeys = readMarkerKeys.filter(key => {
+      const marker = markerByKey.get(key)
+      return !marker || marker.order > readFloorOrder
+    })
+    if (readMarkerKeys.length > SA_MAX_EXPLICIT_READ_KEYS) {
+      readMarkerKeys = readMarkerKeys.slice(-SA_MAX_EXPLICIT_READ_KEYS)
+    }
+  }
+
+  const readErrorKeys = errorSet.size ? [...errorSet].slice(-200) : undefined
+  const prevSet = new Set(prevReadKeys)
+  const keysChanged = !hasExistingPerMessage
+    || readMarkerKeys.length !== prevReadKeys.length
+    || readMarkerKeys.some(key => !prevSet.has(key))
+  const errorsChanged = (readErrorKeys?.length ?? 0) !== prevErrorKeys.length
+  const lastReadChanged = nextLastRead?.key !== current?.lastRead?.key || nextLastRead?.order !== current?.lastRead?.order
+  const changed = readFloorOrder !== prevFloor || keysChanged || errorsChanged || lastReadChanged
+
+  return {
+    readFloorOrder,
+    readMarkerKeys,
+    ...(nextLastRead ? { lastRead: nextLastRead } : {}),
+    ...(readErrorKeys?.length ? { readErrorKeys } : {}),
+    changed,
+  }
+}
+
 export function isSaSummaryUnread(
   latestVisible: SaVisibleMarkerRef | undefined,
   lastRead: SaVisibleMarkerRef | undefined,
   _activeErrorKeys?: readonly string[],
   _readErrorKeys?: readonly string[],
+  unreadMarkerKeys?: readonly string[],
 ): boolean {
+  if (unreadMarkerKeys !== undefined) return unreadMarkerKeys.length > 0
   if (!latestVisible) return false
   if (!lastRead) return true
   if (lastRead.key === latestVisible.key) return false
   if (latestVisible.order !== lastRead.order) return latestVisible.order > lastRead.order
   return true
+}
+
+export function isSaWorkspaceSummaryUnread(
+  summary: Pick<SuperWorkspaceSummary, "latestVisible" | "lastRead" | "activeErrorKeys" | "readErrorKeys" | "unreadMarkerKeys"> | undefined,
+): boolean {
+  if (!summary) return false
+  return isSaSummaryUnread(
+    summary.latestVisible,
+    summary.lastRead,
+    summary.activeErrorKeys,
+    summary.readErrorKeys,
+    summary.unreadMarkerKeys,
+  )
 }
 
 export function mergeSaActivity(
@@ -225,8 +484,11 @@ export interface ComputeSaWorkspaceSummaryInput {
   workspaceId: SuperWorkspaceId
   messages: readonly SuperMessage[]
   tickets: readonly SuperTicket[]
+  messageTicketLinks?: Readonly<SuperMessageTicketLinks>
   pendingRequests?: readonly (SuperWorkerRequest & { ticketId: string })[]
   lastRead?: SaVisibleMarkerRef
+  readFloorOrder?: number
+  readMarkerKeys?: readonly string[]
   readErrorKeys?: readonly string[]
   /** Active non-withdrawn non-stop dispatch intents (daemon side). */
   activeIntents?: readonly { ticketId: string; sessionId?: string; phase: string; operation?: string; stop?: unknown }[]
@@ -265,9 +527,18 @@ export function classifyTicketInputs(input: Pick<ComputeSaWorkspaceSummaryInput,
 
 /** Compute the lightweight SA summary for one workspace from durable room state. */
 export function computeSaWorkspaceSummary(input: ComputeSaWorkspaceSummaryInput): SuperWorkspaceSummary {
-  const markers = extractSaVisibleMarkers(input.messages, input.tickets)
+  const markers = extractSaVisibleMarkers(input.messages, input.tickets, input.messageTicketLinks)
   const latestVisible = pickLatestSaMarker(markers)
   const activeErrorKeys = markers.filter(marker => marker.kind === "error").map(marker => marker.key)
+  const readState: SaReadState = {
+    ...(input.lastRead ? { lastRead: input.lastRead } : {}),
+    ...(input.readFloorOrder !== undefined ? { readFloorOrder: input.readFloorOrder } : {}),
+    ...(input.readMarkerKeys !== undefined ? { readMarkerKeys: input.readMarkerKeys } : {}),
+    ...(input.readErrorKeys?.length ? { readErrorKeys: input.readErrorKeys } : {}),
+  }
+  const unreadMarkers = extractUnreadSaMarkers(markers, readState)
+  const unreadMarkerKeys = unreadMarkers.map(marker => marker.key)
+  const unreadTicketIds = [...extractTicketUnreadMarkers(markers, input.tickets, readState).keys()]
 
   let working: SuperWorkspaceActivity = false
   let saActive = false
@@ -344,6 +615,10 @@ export function computeSaWorkspaceSummary(input: ComputeSaWorkspaceSummaryInput)
     workspaceId: input.workspaceId,
     ...(latestVisible ? { latestVisible } : {}),
     ...(input.lastRead ? { lastRead: input.lastRead } : {}),
+    ...(input.readFloorOrder !== undefined ? { readFloorOrder: input.readFloorOrder } : {}),
+    ...(input.readMarkerKeys !== undefined ? { readMarkerKeys: [...input.readMarkerKeys] } : {}),
+    unreadMarkerKeys,
+    ...(unreadTicketIds.length ? { unreadTicketIds } : {}),
     ...(activeErrorKeys.length ? { activeErrorKeys } : {}),
     ...(input.readErrorKeys?.length ? { readErrorKeys: [...input.readErrorKeys] } : {}),
     working,
@@ -359,33 +634,64 @@ export function computeSaSummaryFromSnapshot(snapshot: SuperSnapshot): SuperWork
     workspaceId: snapshot.workspaceId,
     messages: snapshot.messages,
     tickets: snapshot.tickets,
+    messageTicketLinks: snapshot.messageTicketLinks,
     pendingRequests: snapshot.pendingRequests,
     lastRead: snapshot.lastRead,
+    readFloorOrder: snapshot.readFloorOrder,
+    readMarkerKeys: snapshot.readMarkerKeys,
     readErrorKeys: snapshot.readErrorKeys,
     extraDelegatedCompletedSeqs: snapshot.delegatedCompletedSeqs,
   })
 }
 
+function parseSafeKey(value: unknown, label: string, maxLength = 512): string {
+  if (typeof value !== "string" || !value.trim() || value.length > maxLength || /[\x00-\x1f]/u.test(value)) {
+    throw new Error(`Invalid ${label}`)
+  }
+  return value
+}
+
 export function parseSuperMarkRead(value: unknown): SuperMarkReadParams {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Expected an object")
   const obj = value as Record<string, unknown>
-  const workspaceId = obj.workspaceId === null ? null
-    : typeof obj.workspaceId === "string" && obj.workspaceId.trim() && obj.workspaceId.length <= 256 && !/[\x00-\x1f]/u.test(obj.workspaceId)
-      ? obj.workspaceId
-      : (() => { throw new Error("Invalid workspace ID") })()
-  const key = typeof obj.key === "string" && obj.key.trim() && obj.key.length <= 512 && !/[\x00-\x1f]/u.test(obj.key)
-    ? obj.key
-    : (() => { throw new Error("Invalid read marker key") })()
-  const messageId = typeof obj.messageId === "string" && obj.messageId.trim() && obj.messageId.length <= 256 && !/[\x00-\x1f]/u.test(obj.messageId)
-    ? obj.messageId
-    : (() => { throw new Error("Invalid message ID") })()
-  const order = typeof obj.order === "number" && Number.isSafeInteger(obj.order) && obj.order >= 0
-    ? obj.order
-    : (() => { throw new Error("Invalid read marker order") })()
+  const workspaceId = obj.workspaceId === null ? null : parseSafeKey(obj.workspaceId, "workspace ID", 256)
+
+  let markerKeys: string[] | undefined
+  if (obj.markerKeys !== undefined) {
+    if (!Array.isArray(obj.markerKeys) || obj.markerKeys.length > 500) throw new Error("Invalid read marker keys")
+    const deduped = new Set<string>()
+    for (const item of obj.markerKeys) {
+      deduped.add(parseSafeKey(item, "read marker key"))
+    }
+    markerKeys = [...deduped]
+  }
+
+  const hasLegacyRef = obj.key !== undefined || obj.order !== undefined || obj.messageId !== undefined
+  let key: string | undefined
+  let order: number | undefined
+  let messageId: string | undefined
+  if (hasLegacyRef) {
+    key = parseSafeKey(obj.key, "read marker key")
+    messageId = parseSafeKey(obj.messageId, "message ID", 256)
+    if (typeof obj.order !== "number" || !Number.isSafeInteger(obj.order) || obj.order < 0) {
+      throw new Error("Invalid read marker order")
+    }
+    order = obj.order
+  }
+
+  if (!hasLegacyRef && !markerKeys?.length) {
+    throw new Error("Invalid read marker key")
+  }
+
   let errorKeys: string[] | undefined
   if (obj.errorKeys !== undefined) {
     if (!Array.isArray(obj.errorKeys) || obj.errorKeys.length > 200) throw new Error("Invalid error keys")
     errorKeys = obj.errorKeys.filter((item): item is string => typeof item === "string" && item.trim().length > 0 && item.length <= 512 && !/[\x00-\x1f]/u.test(item))
   }
-  return { workspaceId, key, order, messageId, ...(errorKeys?.length ? { errorKeys } : {}) }
+  return {
+    workspaceId,
+    ...(markerKeys?.length ? { markerKeys } : {}),
+    ...(key !== undefined ? { key, order, messageId } : {}),
+    ...(errorKeys?.length ? { errorKeys } : {}),
+  }
 }

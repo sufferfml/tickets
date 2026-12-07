@@ -28,6 +28,10 @@ export interface WorkspaceSaViewState {
   workspaceId: SuperWorkspaceId
   latestVisible?: SaVisibleMarkerRef
   lastRead?: SaVisibleMarkerRef
+  readFloorOrder?: number
+  readMarkerKeys?: string[]
+  unreadMarkerKeys?: string[]
+  unreadTicketIds?: string[]
   unread: boolean
   working: SuperWorkspaceActivity
   saActive: boolean

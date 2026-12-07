@@ -100,7 +100,7 @@ const singleAccentSlot = computed(() => {
       <slot name="heading" />
     </div>
     <slot name="before" />
-    <AgentContent class="max-w-full" :content="content" markdown final />
+    <AgentContent data-super-message-body class="max-w-full" :content="content" markdown final />
     <div v-if="message.workerEvent === 'result' && message.stopState === 'stopped'" class="my-1 flex flex-wrap items-center gap-x-3 gap-y-1">
       <p role="status" class="m-0 text-sm text-ui-text-muted">{{ t("superAgent.status.stopped") }}</p>
       <slot name="stopped-actions" />

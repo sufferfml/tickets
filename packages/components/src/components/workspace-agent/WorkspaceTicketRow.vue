@@ -9,6 +9,7 @@ import AgentContent from "../session/AgentContent.vue"
 import { deliveryText } from "../../services/workspace-delivery.ts"
 import { resolveTicketBoardState, isValidAccentSlot, type FollowUpRunRecord, type SuperTicket } from "@deskfleet/protocol/super-agent"
 import UiButton from "../common/UiButton.vue"
+import WorkspaceTicketIndicator from "../session/WorkspaceTicketIndicator.vue"
 import WorkspaceTicketStatus from "./WorkspaceTicketStatus.vue"
 import "../../styles/sa-ticket-accents.css"
 import "../../styles/workspace-ticket-row.css"
@@ -29,6 +30,8 @@ const props = defineProps<{
   error?: string
   ticket: SuperTicket
   archived?: boolean
+  indicator?: "working" | "unread"
+  hasUnread?: boolean
   fullWidthDetails?: boolean
   touch?: boolean
   busy?: boolean
@@ -91,6 +94,7 @@ const progress = computed(() => {
             :class="accentSlot !== undefined ? 'sa-ticket-accent sa-ticket-label' : 'font-medium text-ui-text'"
           >{{ ticket.title }}</span>
         </span>
+        <WorkspaceTicketIndicator v-if="indicator" :state="indicator" :accent-slot="accentSlot" />
         <small v-if="boardState" class="text-ui-text-muted">{{ boardState.column === 'backlog' || boardState.column === 'completed' ? t(`superAgent.board.columns.${boardState.column}`) : t(`superAgent.board.execState.${boardState.executionState}`) }}</small>
         <WorkspaceTicketStatus
           v-else-if="showStatus || archiving"
@@ -127,6 +131,7 @@ const progress = computed(() => {
             :aria-label="t('superAgent.board.actions.edit')" :title="t('superAgent.board.actions.edit')" class="inline-flex min-h-7 min-w-7 items-center justify-center rounded hover:bg-ui-hover" @click="editing = !editing">
             <Pencil :size="15" aria-hidden="true" />
           </button>
+          <button v-if="hasUnread" type="button" data-ticket-locate-unread @click="emit('locate')">{{ t("superAgent.locateFirstUnread") }}</button>
           <RouterLink v-if="sessionTo" :to="sessionTo" class="inline-flex items-center no-underline hover:underline">{{ t("superAgent.openSession") }}</RouterLink>
           <button v-if="canArchive" type="button" :disabled="busy" class="hover:underline disabled:op-50" @click="emit('archive')">{{ t(ticket.archiveState === "archived" ? "superAgent.restoreTicket" : "superAgent.archiveTicket") }}</button>
           <span v-else-if="ticket.archiveState && ticket.sessionId && !ticket.workerContext" class="text-ui-text-muted">{{ t("superAgent.workerUnavailable") }}</span>
@@ -178,6 +183,8 @@ const progress = computed(() => {
         variant="ghost"
         size="icon"
         :class="[touch && (fullWidthDetails ? 'min-h-11' : 'min-h-11 min-w-11'), 'group-hover/ticket:text-ui-text-muted']"
+        data-ticket-locate
+        :data-ticket-locate-id="ticket.id"
         :label="t('superAgent.locateTicketMessage', { name: ticket.title })"
         :disabled="!canLocate"
         @click="emit('locate')"

@@ -21,6 +21,8 @@ import WorkspaceTicketRow from "./WorkspaceTicketRow.vue"
  */
 defineProps<{
   resumeAutomation?: (params: { runId: string; ticketId: string }) => Promise<boolean>
+  indicatorFor?: (ticket: SuperTicket) => "working" | "unread" | undefined
+  firstUnread?: ReadonlyMap<string, string>
   fullWidthDetails?: boolean
   supportsBoard?: boolean
   updateBacklog?: (edit: BacklogEdit) => Promise<boolean>
@@ -78,6 +80,8 @@ function runSessionTo(run: FollowUpRunRecord, sessionRoute: (id: string) => Rout
         v-for="ticket in activeTickets"
         :key="ticket.id"
         :ticket="ticket"
+        :indicator="indicatorFor?.(ticket)"
+        :has-unread="firstUnread?.has(ticket.id)"
         :update-backlog="updateBacklog"
         :error="error"
         :touch="touch"
@@ -130,6 +134,8 @@ function runSessionTo(run: FollowUpRunRecord, sessionRoute: (id: string) => Rout
             :resume-automation="resumeAutomation"
             v-if="entry.kind === 'ticket'"
             :ticket="entry.ticket"
+            :indicator="indicatorFor?.(entry.ticket)"
+            :has-unread="firstUnread?.has(entry.ticket.id)"
             archived
             :touch="touch"
             :busy="busy"

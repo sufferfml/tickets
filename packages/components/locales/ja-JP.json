@@ -217,6 +217,8 @@
     },
     "openTicketSession": "セッションを開く · {name}",
     "ticketList": "チケット",
+    "unreadUpdate": "未読の更新あり",
+    "locateFirstUnread": "最初の未読へ移動",
     "locateTicketMessage": "「{name}」の最新メッセージに移動",
     "focusTicket": "「{name}」にフォーカス",
     "exitFocusTicket": "「{name}」のフォーカスを解除",

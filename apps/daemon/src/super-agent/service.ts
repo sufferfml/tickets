@@ -18,7 +18,7 @@ import type { AgentActor, AgentSessionRecord, AgentSnapshot, AgentTurn } from "@
 import type { AgentConfiguration } from "@deskfleet/protocol/agent-configuration"
 import { createSuperEvidence, superHistoryExcerpt } from "./evidence.ts"
 import { allowsStoppedResume, attachedKeys, frontendContext, hasExplicitResumeIntent, PolicyRejectionError, quotedAttachmentSource, StoppedResumeBlockedError, stoppedTicketContinuationError, ticketOfQuote, routeSuperMessage, type SuperDecisionModel, type SuperRouteResult } from "./router.ts"
-import { computeSaWorkspaceSummary, inferLegacyArchiveSource, isConfirmedStoppedTurn, isValidAccentSlot, mergeSaMarkerRef, parseSuperCreateBacklogTicket, parseSuperCreateTicket, parseSuperLinkMessage, parseSuperMarkRead, parseSuperPauseTicket, parseSuperResumeTicket, parseSuperRetryTicketDispatch, parseSuperReusedAttachments, parseSuperSendAttribution, parseSuperUpdateBacklogTicket, resolveTicketBoardState, superRequestObject as object, superResourceId as identifier, parseSuperCommandTarget as commandTarget, superMessageText as text, superWorkerCommandName, superWorkerCommandTarget, type SuperCoordinatorOptions, type SuperCoordinatorPhase, type SuperHistorySource, type SuperMachineSummary, type SuperSend, type SuperSessionArchiveState, type SuperSnapshot, type SuperWorkerRequest, type SuperWorkspaceId, type SuperWorkspaceSummary } from "@deskfleet/protocol/super-agent"
+import { applySaReadMarkers, computeSaWorkspaceSummary, extractSaVisibleMarkers, inferLegacyArchiveSource, isConfirmedStoppedTurn, isValidAccentSlot, mergeSaMarkerRef, parseSuperCreateBacklogTicket, parseSuperCreateTicket, parseSuperLinkMessage, parseSuperMarkRead, parseSuperPauseTicket, parseSuperResumeTicket, parseSuperRetryTicketDispatch, parseSuperReusedAttachments, parseSuperSendAttribution, parseSuperUpdateBacklogTicket, resolveTicketBoardState, superRequestObject as object, superResourceId as identifier, parseSuperCommandTarget as commandTarget, superMessageText as text, superWorkerCommandName, superWorkerCommandTarget, type SuperCoordinatorOptions, type SuperCoordinatorPhase, type SuperHistorySource, type SuperMachineSummary, type SuperSend, type SuperSessionArchiveState, type SuperSnapshot, type SuperWorkerRequest, type SuperWorkspaceId, type SuperWorkspaceSummary } from "@deskfleet/protocol/super-agent"
 import { bumpVisibleSeq, dispatchRecovery, effectiveWorkerSelection, emptyState, errorText, latestRetryableDispatchIntent, missingCoordinatorProvider, missingWorkerDispatch, missingWorkerProvider, note, publicRoom, roomFor, STOP_UNCONFIRMED_MS, superTaskText, userFocus, visibleStopState, type DispatchIntent, type StoredSuperTicket, type SuperRoom, type SuperStateStore, type SuperUserState } from "./state.ts"
 import { applyRestoredTicketState, assertCanArchiveTicket, assertCanRestoreTicket, assertHumanBoardActor, assertHumanNativeSessionActor, assertTicketVersion, BoardPolicyError, bumpTicketVersion, classifyTicketWithIntents, createBacklogTicketInRoom, hasBlockingPause, hasOtherLiveRoundIntents, prepareTicketClaimForRound, recordTicketDeliveryAndComplete, requireWorkerControlTicket, requireWorkspaceTicket, updateBacklogTicketInRoom } from "./board.ts"
 import { executeTicketPause, requestTicketPause, settleTicketPauseOutcome } from "./pause.ts"
@@ -306,8 +306,11 @@ export class SuperAgentService {
       workspaceId,
       messages: pub.messages,
       tickets: pub.tickets,
+      messageTicketLinks: pub.messageTicketLinks,
       pendingRequests,
       lastRead: room.lastRead,
+      readFloorOrder: room.readFloorOrder,
+      readMarkerKeys: room.readMarkerKeys,
       readErrorKeys: room.readErrorKeys,
       activeIntents,
       extraDelegatedCompletedSeqs: this.#extraDelegatedCompletedSeqs(room),
@@ -802,18 +805,41 @@ export class SuperAgentService {
       const parsed = parseSuperMarkRead(value)
       if (parsed.workspaceId !== null) knownWorkspace(await this.#deps.workspaces(actor.userId), parsed.workspaceId)
       const uid = actor.userId
-      await this.#transaction(uid, state => {
+      const changed = await this.#transaction(uid, state => {
         const room = roomFor(state, parsed.workspaceId, this.#defaultExecutorProvider(uid))
-        room.lastRead = mergeSaMarkerRef(room.lastRead, {
-          key: parsed.key,
-          order: parsed.order,
-          messageId: parsed.messageId,
-        })
-        if (parsed.errorKeys?.length) {
-          const merged = new Set([...(room.readErrorKeys ?? []), ...parsed.errorKeys])
-          room.readErrorKeys = [...merged].slice(-200)
+        const archivedView = roomWithArchives(room, this.#workerSessions)
+        const pub = publicRoom(archivedView, undefined, "", state.intents, undefined, this.#stopUnconfirmedMs())
+        const markers = extractSaVisibleMarkers(pub.messages, pub.tickets, pub.messageTicketLinks)
+        const newlyReadKeys = parsed.markerKeys?.length
+          ? parsed.markerKeys
+          : [
+              ...markers
+                .filter(marker => (parsed.order !== undefined && marker.order <= parsed.order) || (parsed.key !== undefined && marker.key === parsed.key))
+                .map(marker => marker.key),
+              ...(parsed.key ? [parsed.key] : []),
+            ]
+        const applied = applySaReadMarkers(markers, room, newlyReadKeys, parsed.errorKeys ?? [])
+        room.readFloorOrder = applied.readFloorOrder
+        room.readMarkerKeys = applied.readMarkerKeys
+        if (!parsed.markerKeys?.length && parsed.key !== undefined && parsed.order !== undefined && parsed.messageId !== undefined) {
+          room.lastRead = mergeSaMarkerRef(applied.lastRead, {
+            key: parsed.key,
+            order: parsed.order,
+            messageId: parsed.messageId,
+          })
+        } else if (applied.lastRead) {
+          room.lastRead = applied.lastRead
+        } else {
+          delete room.lastRead
         }
+        if (applied.readErrorKeys?.length) {
+          room.readErrorKeys = applied.readErrorKeys
+        }
+        return applied.changed
       })
+      if (changed) {
+        this.#feedback.notifySnapshotDirty(uid, parsed.workspaceId)
+      }
       return this.#workspaceSummary(uid, parsed.workspaceId, this.#deps.store.get(uid))
     }
     if (method === "_deskfleet/super-agent/history") {

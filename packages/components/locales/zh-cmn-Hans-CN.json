@@ -217,6 +217,8 @@
     },
     "openTicketSession": "打开执行会话 · {name}",
     "ticketList": "事项",
+    "unreadUpdate": "有未读更新",
+    "locateFirstUnread": "查看第一条未读",
     "locateTicketMessage": "定位到「{name}」的最后一条消息",
     "focusTicket": "聚焦「{name}」",
     "exitFocusTicket": "取消聚焦「{name}」",
