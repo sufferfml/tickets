@@ -82,6 +82,7 @@ export type {
 } from "./super-agent-unread.ts"
 
 export {
+  classifyTicketInputs,
   computeSaSummaryFromSnapshot,
   computeSaWorkspaceSummary,
   extractSaVisibleMarkers,

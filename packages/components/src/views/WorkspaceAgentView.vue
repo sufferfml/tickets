@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Archive, ArrowDown, ArrowRight, ChevronRight, ClipboardList, CornerUpLeft, Focus, Folder, Kanban, MapPin, MessagesSquare, X } from "@lucide/vue"
+import { Archive, ArrowDown, ArrowRight, ChevronRight, ClipboardList, CornerUpLeft, Focus, Folder, Kanban, MapPin, MessagesSquare, Pencil, X } from "@lucide/vue"
 import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from "reka-ui"
 import { onKeyStroke, useDocumentVisibility, useOnline, useResizeObserver, useTimeoutFn } from "@vueuse/core"
 import { computed, nextTick, onBeforeUnmount, ref, useId, useTemplateRef, watch, type FunctionalComponent } from "vue"
@@ -7,7 +7,7 @@ import { useI18n } from "vue-i18n"
 import { RouterLink, useRoute, useRouter } from "vue-router"
 import type { GithubRepositoryItem } from "@deskfleet/client/central"
 import type { DeskfleetDesktopApi } from "@deskfleet/client/desktop-api"
-import { extractSaVisibleMarkers, isValidAccentSlot, resolveRoomTicketAccentSlots, resolveTicketBoardState, type FollowUpRunRecord, type SuperFeedbackItem, type SuperMessage, type SuperTicket, type SuperWorkerRequest, type SuperWorkspaceId } from "@deskfleet/protocol/super-agent"
+import { classifyTicketInputs, extractSaVisibleMarkers, isValidAccentSlot, resolveRoomTicketAccentSlots, resolveTicketBoardState, type FollowUpRunRecord, type SuperFeedbackItem, type SuperMessage, type SuperTicket, type SuperWorkerRequest, type SuperWorkspaceId } from "@deskfleet/protocol/super-agent"
 import { enableTakeoverOnMachine } from "../services/workspace-agent-follow-up.ts"
 import ConfirmDialog from "../components/common/ConfirmDialog.vue"
 import GithubIcon from "../components/common/GithubIcon.vue"
@@ -16,6 +16,7 @@ import { withGithubReference } from "../services/github-composer-reference.ts"
 import PaneHeader from "../components/chrome/PaneHeader.vue"
 import SpringSurface from "../components/common/SpringSurface.ts"
 import UiScrollArea from "../components/common/UiScrollArea.vue"
+import { deliveryForMessage, deliveryText } from "../services/workspace-delivery.ts"
 import AgentContent from "../components/session/AgentContent.vue"
 import AgentMessageActions from "../components/session/AgentMessageActions.vue"
 import AgentOutline from "../components/session/AgentOutline.vue"
@@ -28,6 +29,7 @@ import ProjectModelMenu from "../components/composer/ProjectModelMenu.vue"
 import SessionComposer from "../components/composer/SessionComposer.vue"
 import WorkspaceArchivedSegment from "../components/session/WorkspaceArchivedSegment.vue"
 import WorkspaceFollowUpRunRow from "../components/session/WorkspaceFollowUpRunRow.vue"
+import PendingReplyIcon from "../components/common/PendingReplyIcon.vue"
 import WorkspaceProgressBoard from "../components/session/WorkspaceProgressBoard.vue"
 import WorkspaceProgressDetails from "../components/session/WorkspaceProgressDetails.vue"
 import WorkspaceReEditBanner from "../components/session/WorkspaceReEditBanner.vue"
@@ -36,6 +38,7 @@ import WorkspaceStoppedActions from "../components/session/WorkspaceStoppedActio
 import WorkspaceWorkerRequest from "../components/session/WorkspaceWorkerRequest.vue"
 import WorkspaceMessage from "../components/session/WorkspaceMessage.vue"
 import WorkspaceMessageQuote from "../components/session/WorkspaceMessageQuote.vue"
+import WorkspaceBacklogEditor from "../components/session/WorkspaceBacklogEditor.vue"
 import WorkspaceTicketBrief from "../components/session/WorkspaceTicketBrief.vue"
 import WorkspaceTicketToggle from "../components/session/WorkspaceTicketToggle.vue"
 import "../styles/sa-ticket-accents.css"
@@ -46,7 +49,7 @@ import { useConnectionResume } from "../composables/useConnectionResume.ts"
 import { useWorkspaceAgentDisplayName } from "../composables/useWorkspaceAgentDisplayName.ts"
 import { useWorkspaceAgentSummary } from "../composables/useWorkspaceAgentSummary.ts"
 import { useWorkspaceConversation } from "../composables/useWorkspaceConversation.ts"
-import { ticketAwaitsAcceptance, ticketNeedsHuman } from "../services/progress-board-attention.ts"
+import { ticketNeedsHuman } from "../services/progress-board-attention.ts"
 import { sortArchivedWorkspaceItems } from "../services/workspace-archived-items.ts"
 import { buildWorkspaceTranscript, filterFeedbackForFocusedTicket, filterProgressForFocusedTicket, filterWorkspaceRowsByTicket, hasTicketStatus, indexWorkspaceTranscriptLocateTargets, missingWorker, previousUserMessageId, resolveWorkspaceStoppedTurns, stoppableSteps, workerSummary, workspaceMessageRows, type ArchivedSegmentEntry, type InnerTranscriptEntry, type WorkspaceLocateTarget, type WorkspaceReplyProgress as ReplyProgress, type WorkspaceRow } from "../services/workspace-message-timeline.ts"
 import { useProgressBoardEnabled, workspaceAgentRoute, workspaceSessionRoute } from "../services/workspace-agent-navigation.ts"
@@ -140,13 +143,23 @@ const tickets = computed(() => new Map(resolvedTicketList.value.map(ticket => [t
 const activeTickets = computed(() => resolvedTicketList.value.filter(ticket => !ticket.archiveState))
 const archivedTickets = computed(() => resolvedTicketList.value.filter(ticket => ticket.archiveState))
 const ticketMenuOpen = ref(false)
+const editingMenuTicket = ref<string>()
+function closeMenuEditor(id: string) {
+  editingMenuTicket.value = undefined
+  void nextTick(() => document.querySelector<HTMLButtonElement>(`[data-ticket-menu-edit="${CSS.escape(id)}"]`)?.focus())
+}
 const progressBoardEnabled = useProgressBoardEnabled()
 const progressBoardAvailable = computed(() => Boolean(snapshot.value?.supportsProgressBoard && progressBoardEnabled.value))
+const boardToggle = useTemplateRef<HTMLButtonElement>("boardToggle")
 const progressBoardOpen = ref(false)
 const savedScrollBeforeBoard = ref<SavedFocusScroll>()
 const quotedTicket = computed(() => draft.quotedTicketId ? tickets.value.get(draft.quotedTicketId) : undefined)
 /** Cards waiting on the human, counted on the entry button so they are visible with the board closed. */
-const boardAttentionCount = computed(() => resolvedTicketList.value.reduce((count, ticket) => count + (ticketNeedsHuman(ticket) || ticketAwaitsAcceptance(ticket) ? 1 : 0), 0))
+const ticketInputs = computed(() => snapshot.value && classifyTicketInputs(snapshot.value))
+const boardHasReply = computed(() => activeTickets.value.some(ticket => ticketInputs.value?.replies.has(ticket.id)))
+const boardAttentionCount = computed(() => activeTickets.value.filter(ticket =>
+  ticketNeedsHuman(ticket) || ticketInputs.value?.replies.has(ticket.id) || ticketInputs.value?.permissions.has(ticket.id),
+).length)
 const boardPending = ref<{ ticketId: string; action: "pause" | "resume" | "retry" }>()
 watch(progressBoardAvailable, available => {
   if (!available) progressBoardOpen.value = false
@@ -233,6 +246,7 @@ watch(() => snapshot.value, snap => {
 }, { immediate: true })
 
 watch(ticketMenuOpen, open => {
+  if (!open) editingMenuTicket.value = undefined
   if (open && progressBoardOpen.value) {
     void closeProgressBoard()
   }
@@ -317,7 +331,7 @@ function canChangeTicketArchive(ticket: SuperTicket) {
 function ticketMenuBoardStatusLabel(ticket: SuperTicket): string {
   if (ticket.archiveState === "archiving") return t("superAgent.archivingTicket")
   if (ticket.archiveState === "archived") return ""
-  if (progressBoardAvailable.value) {
+  if (snapshot.value?.supportsProgressBoard) {
     const resolved = resolveTicketBoardState(ticket)
     if (resolved.column === "backlog") return t("superAgent.board.columns.backlog")
     if (resolved.column === "completed") return t("superAgent.board.columns.completed")
@@ -1068,14 +1082,23 @@ function openProgressBoard() {
 }
 async function closeProgressBoard() {
   if (!progressBoardOpen.value) return
+  const returnFocus = document.activeElement?.closest("[data-progress-board]")
   const saved = savedScrollBeforeBoard.value
   progressBoardOpen.value = false
   savedScrollBeforeBoard.value = undefined
   await restoreSavedScroll(saved)
+  if (returnFocus && !ticketMenuOpen.value && (!document.activeElement || document.activeElement === document.body || returnFocus.contains(document.activeElement))) {
+    boardToggle.value?.focus({ preventScroll: true })
+  }
 }
 function toggleProgressBoard() {
   if (progressBoardOpen.value) void closeProgressBoard()
   else openProgressBoard()
+}
+async function navigateFromBoard(id: string, action: "focus" | "locate") {
+  await closeProgressBoard()
+  if (action === "focus") toggleTicketFocus(id)
+  else await locateTicket(id)
 }
 function quoteBoardTicket(ticket: SuperTicket) {
   if (ticket.archiveState) return
@@ -1096,6 +1119,7 @@ async function runBoardAction(ticket: SuperTicket, action: "pause" | "resume" | 
 }
 onKeyStroke("Escape", event => {
   if (!progressBoardOpen.value || event.isComposing || event.keyCode === 229) return
+  if (document.querySelector('[data-board-card-details], [data-board-actions-trigger][aria-expanded="true"]')) return
   if (ticketMenuOpen.value || githubOpen.value || confirmingArchive.value || choosingStop.value || confirmingReEdit.value || confirmingAbandonReEdit.value || showSettings.value) return
   event.preventDefault()
   void closeProgressBoard()
@@ -1453,7 +1477,9 @@ function feedbackGroupAccentSlot(row: WorkspaceRow): number | undefined {
       <button
         v-if="progressBoardAvailable"
         type="button"
+        ref="boardToggle"
         data-progress-board-toggle
+        :title="t(progressBoardOpen ? 'superAgent.board.close' : 'superAgent.board.title')"
         :aria-expanded="progressBoardOpen"
         aria-controls="workspace-progress-board"
         :class="[touchWorkspace && 'min-h-11', progressBoardOpen && 'ui-nav-active']"
@@ -1461,12 +1487,13 @@ function feedbackGroupAccentSlot(row: WorkspaceRow): number | undefined {
         @click="toggleProgressBoard"
       >
         <Kanban :size="15" aria-hidden="true" />{{ t("superAgent.board.button") }}
+        <PendingReplyIcon v-if="boardHasReply" />
         <span
           v-if="boardAttentionCount"
           data-progress-board-attention
           :title="t('superAgent.board.entryBadge', { count: boardAttentionCount })"
           :aria-label="t('superAgent.board.entryBadge', { count: boardAttentionCount })"
-          class="inline-flex min-w-4 items-center justify-center rounded-full bg-ui-warning/14 px-1 text-[11px] leading-4 font-semibold text-ui-text tabular-nums"
+          class="text-xs font-medium text-ui-warning tabular-nums"
         >{{ boardAttentionCount }}</span>
       </button>
       <PopoverRoot v-if="tickets.size || followUpRuns.length" v-model:open="ticketMenuOpen">
@@ -1487,15 +1514,31 @@ function feedbackGroupAccentSlot(row: WorkspaceRow): number | undefined {
                         :data-sa-accent-slot="accentSlotOfTicket(entry.ticket)"
                         :class="accentSlotOfTicket(entry.ticket) !== undefined ? 'sa-ticket-accent sa-ticket-label' : undefined"
                       >{{ entry.ticket.title }}</span> <small v-if="ticketMenuBoardStatusLabel(entry.ticket)" class="text-ui-text-muted">{{ ticketMenuBoardStatusLabel(entry.ticket) }}</small></summary>
-                      <p class="my-1.5 whitespace-pre-wrap text-sm">{{ entry.ticket.scope }}</p>
+                      <p v-if="entry.ticket.scope !== entry.ticket.title" class="my-1.5 whitespace-pre-wrap text-sm">{{ entry.ticket.scope }}</p>
                       <p v-if="entry.ticket.latestAcceptance" class="my-1 select-text whitespace-pre-wrap text-sm">{{ t('superAgent.acceptance', { text: entry.ticket.latestAcceptance }) }}</p>
                       <p v-if="entry.ticket.summary && entry.ticket.summary !== entry.ticket.scope" class="my-1.5 whitespace-pre-wrap text-sm text-ui-text-muted">{{ progressText(entry.ticket.summary) }}</p>
+                      <details v-if="entry.ticket.deliveries?.length" class="my-1 text-sm">
+                        <summary class="cursor-pointer text-ui-text-muted">{{ t("superAgent.delivery.history", { count: entry.ticket.deliveries.length }) }}</summary>
+                        <section v-for="record in entry.ticket.deliveries" :key="record.round" class="my-2">
+                          <h4 class="my-1 font-medium">{{ t("superAgent.board.roundBadge", { round: record.round }) }}</h4>
+                          <AgentContent :content="[{ type: 'text', text: deliveryText('', record, t('superAgent.delivery.evidence'), t('superAgent.delivery.checks')) }]" markdown final />
+                        </section>
+                      </details>
                       <p v-if="entry.ticket.referenceTicketId && tickets.has(entry.ticket.referenceTicketId)" class="my-1 text-xs text-ui-text-muted">{{ t('superAgent.reference', { name: tickets.get(entry.ticket.referenceTicketId)?.title }) }}</p>
                       <div class="flex flex-wrap items-center gap-x-3 text-xs text-ui-accent" :class="touchWorkspace && 'workspace-touch-actions'">
+                        <button v-if="snapshot?.supportsTicketBoardActions && props.api.updateBacklogTicket && resolveTicketBoardState(entry.ticket).column === 'backlog'"
+                          type="button" :data-ticket-menu-edit="entry.id" :disabled="busy" :aria-expanded="editingMenuTicket === entry.id"
+                          :aria-label="t('superAgent.board.actions.edit')" :title="t('superAgent.board.actions.edit')"
+                          class="inline-flex min-h-7 min-w-7 items-center justify-center rounded hover:bg-ui-hover" @click="editingMenuTicket = editingMenuTicket === entry.id ? undefined : entry.id">
+                          <Pencil :size="15" aria-hidden="true" />
+                        </button>
                         <RouterLink v-if="entry.ticket.sessionId && (!snapshot?.supportsTicketArchive || entry.ticket.workerContext)" :to="sessionRoute(entry.ticket.sessionId)" class="inline-flex items-center">{{ t('superAgent.openSession') }}</RouterLink>
                         <button v-if="canChangeTicketArchive(entry.ticket)" type="button" :disabled="busy" @click="chooseArchive(entry.ticket)">{{ t(entry.ticket.archiveState === 'archived' ? 'superAgent.restoreTicket' : 'superAgent.archiveTicket') }}</button>
                         <span v-else-if="entry.ticket.archiveState && entry.ticket.sessionId && !entry.ticket.workerContext" class="text-ui-text-muted">{{ t('superAgent.workerUnavailable') }}</span>
                       </div>
+                      <WorkspaceBacklogEditor v-if="editingMenuTicket === entry.id && snapshot?.supportsTicketBoardActions && resolveTicketBoardState(entry.ticket).column === 'backlog'"
+                        class="py-2" :ticket="entry.ticket" :busy="busy" :touch="touchWorkspace" :submit="updateBacklogTicket" @close="closeMenuEditor(entry.id)" />
+                      <p v-if="editingMenuTicket === entry.id && error" role="alert" class="my-1 text-xs text-ui-danger">{{ error }}</p>
                       <div v-if="entry.ticket.automation" data-ticket-automation class="mt-2 flex flex-col gap-1 rounded-md border border-ui-border px-2 py-1.5 text-xs">
                         <div class="flex flex-wrap items-center justify-between gap-1 text-[11px] font-medium">
                           <span data-ticket-automation-phase>automation · {{ entry.ticket.automation.phase }}</span>
@@ -1657,25 +1700,31 @@ function feedbackGroupAccentSlot(row: WorkspaceRow): number | undefined {
     </div>
   </div>
   <div class="relative flex min-h-0 flex-1">
-    <WorkspaceProgressBoard
-      v-if="progressBoardOpen && progressBoardAvailable"
-      :tickets="resolvedTicketList"
-      :busy="busy"
-      :touch="touchWorkspace"
-      :can-archive-ticket="canChangeTicketArchive"
-      :quoted-ticket-id="draft.quotedTicketId"
-      :pending-action="boardPending"
-      :action-error="error"
-      :submit-create-backlog="createBacklogTicket"
-      :submit-supplement-backlog="updateBacklogTicket"
-      @close="closeProgressBoard"
-      @quote-ticket="quoteBoardTicket"
-      @archive-ticket="chooseArchive"
-      @restore-ticket="chooseArchive"
-      @pause-ticket="ticket => runBoardAction(ticket, 'pause')"
-      @resume-ticket="ticket => runBoardAction(ticket, 'resume')"
-      @retry-dispatch="ticket => runBoardAction(ticket, 'retry')"
-    />
+    <Transition name="pb-panel">
+      <WorkspaceProgressBoard
+        v-if="progressBoardOpen && progressBoardAvailable"
+        :tickets="resolvedTicketList"
+        :ticket-inputs="ticketInputs"
+        :busy="busy"
+        :touch="touchWorkspace"
+        :can-archive-ticket="canChangeTicketArchive"
+        :quoted-ticket-id="draft.quotedTicketId"
+        :focused-ticket-id="focusedTicketId"
+        :last-message-by-ticket="lastMessageByTicket"
+        :pending-action="boardPending"
+        :action-error="error"
+        :submit-create-backlog="createBacklogTicket"
+        :submit-edit-backlog="updateBacklogTicket"
+        @close="closeProgressBoard"
+        @navigate-ticket="navigateFromBoard"
+        @quote-ticket="quoteBoardTicket"
+        @archive-ticket="chooseArchive"
+        @restore-ticket="chooseArchive"
+        @pause-ticket="ticket => runBoardAction(ticket, 'pause')"
+        @resume-ticket="ticket => runBoardAction(ticket, 'resume')"
+        @retry-dispatch="ticket => runBoardAction(ticket, 'retry')"
+      />
+    </Transition>
     <UiScrollArea ref="scrollArea" fade="top" class="min-h-0 min-w-0 flex-1" content-class="flex min-h-full flex-col" data-session-scroll-area
       :viewport-attrs="{ 'data-session-scroll-viewport': '', onScroll: followScroll }">
       <div ref="transcript" class="mx-auto flex min-h-full w-full max-w-3xl flex-1 flex-col px-6 py-6">
@@ -1735,7 +1784,7 @@ function feedbackGroupAccentSlot(row: WorkspaceRow): number | undefined {
           <template v-for="row in (!group.approvals || expandedApprovals.has(group.id) ? group.rows : [])" :key="row.message.id">
             <li :data-super-message="row.message.id" :data-folded-history-member="entry.kind === 'foldedStoppedTurn' ? entry.id : undefined" :data-conversation-located="locatedMessage === row.message.id || undefined" :data-outline-source="sourceForOutline(row.message)" :data-conversation-entry="row.message.role === 'user' ? row.message.id : undefined" class="min-w-0 scroll-mt-6"
               :class="[{ 'workspace-touch-actions': touchWorkspace, 'ui-conversation-history': !row.progress && row.message.id !== displayedRows.at(-1)?.message.id && details !== row.message.id && activeEntry !== row.message.id && locatedMessage !== row.message.id, 'ui-conversation-input': row.message.role === 'user' }, entry.kind === 'foldedStoppedTurn' && 'border-l-2 border-ui-border/70 pl-3 opacity-90']">
-              <WorkspaceMessage :assistant-name="assistantDisplayName" :accent-tickets="row.linkedTickets" :resource-target="row.message.role === 'worker' ? resourceTarget : undefined" :read-attachment="readAttachment" :message="row.message" :touch="touchWorkspace" :animate-send="row.message.id === lastUserMessage" :can-fork="!!row.fork && supportsFork(row.fork.sessionId)" :fork-disabled="!!offlineMachine" :can-locate-previous="touchWorkspace && row.message.role === 'user' && !!previousUserMessageId(displayedRows, row.message.id)"
+              <WorkspaceMessage :delivery="row.message.ticketId ? deliveryForMessage(row.message, tickets.get(row.message.ticketId)) : undefined" :assistant-name="assistantDisplayName" :accent-tickets="row.linkedTickets" :resource-target="resourceTarget" :read-attachment="readAttachment" :message="row.message" :touch="touchWorkspace" :animate-send="row.message.id === lastUserMessage" :can-fork="!!row.fork && supportsFork(row.fork.sessionId)" :fork-disabled="!!offlineMachine" :can-locate-previous="touchWorkspace && row.message.role === 'user' && !!previousUserMessageId(displayedRows, row.message.id)"
                 @quote="quote(row.message)" @fork="row.fork && openFork(row.fork.sessionId, row.fork.turnId)" @avatar-dblclick="locatePreviousUserMessage(row.message.id)" @locate-previous="locatePreviousUserMessage(row.message.id)">
                 <template #heading>
                   <WorkspaceTicketToggle

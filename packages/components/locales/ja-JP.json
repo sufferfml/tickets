@@ -66,7 +66,7 @@
       "displayName": "表示名",
       "displayNameDescription": "この端末の会話で表示される Owner Agent の名前を設定します。空欄にすると既定の「Owner Agent」に戻ります。",
       "progressBoardLabel": "「進捗」ボードを表示",
-      "progressBoardDescription": "プロジェクト会話のヘッダーで「チケット」の左側に「進捗」ボタンを表示し、Backlog / in Progress / Completed / Archived の各列でライフサイクルを管理します。",
+      "progressBoardDescription": "OA の事項を状態別に表示します。非表示でも OA の会話からタスクを進められます。",
       "history": "未所属のセッションをプロジェクトに整理",
       "historyHint": "既存のプロジェクトに属するセッションは自動的に表示されます。他のセッションはそのまま残すか、作業ディレクトリごとに整理できます。",
       "organize": "未所属のセッションを探す",
@@ -231,49 +231,40 @@
       "stopped": "停止済み",
       "blocked": "保留中"
     },
+    "delivery": {
+      "evidence": "証跡",
+      "checks": "確認項目",
+      "history": "納品履歴（{count}）"
+    },
     "board": {
       "button": "進捗",
       "title": "進捗ボード",
       "close": "進捗ボードを閉じる",
       "columns": {
-        "backlog": "Backlog",
-        "inProgress": "in Progress",
-        "completed": "Completed",
-        "archived": "Archived"
+        "backlog": "未着手",
+        "inProgress": "進行中",
+        "completed": "完了",
+        "archived": "アーカイブ済み"
       },
-      "summaryLabel": "ボード概要",
-      "jumpHint": "最初の項目へ移動",
-      "summary": {
-        "running": "実行中",
-        "needsYou": "要対応",
-        "awaitingAcceptance": "確認待ち",
-        "paused": "一時停止済み"
-      },
+      "resizePanel": "進捗ボードの高さを調整（上下矢印キー）",
+      "resizePaused": "一時停止エリアの高さを調整（上下矢印キー）",
       "pausedZone": "一時停止中",
       "empty": {
-        "backlog": "Backlog は空です",
-        "backlogHint": "「新規」でアイデアを記録できます。ワーカーは起動しません。",
+        "backlog": "未着手の項目はありません",
         "inProgress": "実行中のチケットはありません",
-        "inProgressHint": "Backlog のカードを引用して目標を書くと開始できます。",
         "completed": "納品はまだありません",
-        "completedHint": "ラウンドの納品が完了したチケットがここに表示されます。",
-        "archived": "アーカイブはありません",
-        "archivedHint": "アーカイブしたチケットはここに表示され、いつでも復元できます。"
+        "archived": "アーカイブはありません"
       },
-      "newCard": "新規",
-      "newCardHeading": "Backlog に記録",
-      "titleLabel": "タイトル",
-      "scopeLabel": "メモ / アイデア",
+      "newCard": "事項を追加",
+      "titleLabel": "事項",
+      "scopeLabel": "作業範囲",
       "acceptanceLabel": "受け入れ条件（任意）",
-      "saveCard": "Backlog に保存",
-      "saveChanges": "更新を保存",
+      "saveCard": "保存",
       "cancel": "キャンセル",
       "actions": {
-        "supplement": "補足",
+        "more": "「{name}」の操作",
+        "edit": "edit",
         "quote": "引用",
-        "view": "表示",
-        "viewDelivery": "成果を確認",
-        "feedbackInOa": "OA でフィードバック",
         "pauseTicket": "チケットを一時停止",
         "retryPause": "一時停止を再試行",
         "resumeTicket": "実行を継続",
@@ -293,15 +284,10 @@
         "paused": "一時停止済み"
       },
       "roundBadge": "第 {round} ラウンド",
-      "awaitingAcceptance": "要確認 · {count} 件",
       "latestAcceptance": "最新の受け入れ条件",
-      "moreChecks": "ほか {count} 件は「成果を確認」に表示",
-      "deliveryEvidence": "証跡",
-      "deliveryChecks": "確認項目",
-      "deliveryHistory": "納品履歴（{count}）",
       "archivedFrom": {
-        "backlog": "アーカイブ元：Backlog",
-        "completed": "アーカイブ元：Completed",
+        "backlog": "アーカイブ元：未着手",
+        "completed": "アーカイブ元：完了",
         "paused": "アーカイブ元：一時停止中"
       },
       "quotedTicketChip": "引用チケット：{title}",
@@ -310,8 +296,7 @@
       "legacyStoppedHint": "過去の停止記録（ユーザー一時停止へ未自動分類）",
       "pendingDecisionHint": "判断待ち：{text}",
       "nonResumableHint": "元の実行セッションは直接再開できないため、続行すると同じチケットで新しいセッションを開始します。",
-      "unconfirmedPauseHint": "停止未確認のためアーカイブ不可：{reason}",
-      "noActionHint": "ボードを開いたりカードを閲覧・引用してもワーカーは起動されず、後続の無関係なメッセージにも紐づきません。"
+      "unconfirmedPauseHint": "停止未確認のためアーカイブ不可：{reason}"
     },
     "progress": {
       "waitingForCoordinator": "Owner Agent の処理を待っています…",

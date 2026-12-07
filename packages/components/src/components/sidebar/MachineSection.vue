@@ -500,7 +500,7 @@ const machineSummaryUnknown = computed(() => Boolean(projectHome.value && saSide
           <div class="ui-nav-item relative pr-1" :class="route.name === 'new-session' && (!account || account.machineId.value === machine.id) && 'ui-nav-active'">
             <button type="button" data-open-default-workspace class="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-2.5 pl-2.5 text-left" @click="openRoute(workspaceAgentRoute(machine.id, null, account?.teamId.value))">
               <Bot :size="15" class="shrink-0" aria-hidden="true" /><span class="truncate">{{ t("superAgent.defaultWorkspace") }}</span>
-              <SessionWorkingIndicator v-if="defaultWorkspaceIndicator" :state="defaultWorkspaceIndicator" />
+              <SessionWorkingIndicator workspace v-if="defaultWorkspaceIndicator" :state="defaultWorkspaceIndicator" />
               <SessionUnreadIndicator v-else-if="saSidebarSummary?.defaultWorkspace.saUnread" />
             </button>
             <CollapsibleTrigger v-if="defaultWorkspaceSessions.length" type="button" :aria-label="t('superAgent.toggleSessions', { name: t('superAgent.defaultWorkspace') })" class="grid h-7 w-7 shrink-0 cursor-pointer place-items-center rounded hover:bg-ui-hover">
@@ -529,7 +529,7 @@ const machineSummaryUnknown = computed(() => Boolean(projectHome.value && saSide
                 <Bot :size="15" class="shrink-0" aria-hidden="true" />
                 <span class="truncate">{{ workspace.name }}</span>
                 <span v-if="repeatedNames.has(workspace.name)" class="shrink-0 pr-1 text-xs text-ui-text-muted">#{{ workspace.id }}</span>
-                <SessionWorkingIndicator v-if="projectIndicator(workspace.id, isProjectOpen(workspace.id))" :state="projectIndicator(workspace.id, isProjectOpen(workspace.id))" />
+                <SessionWorkingIndicator workspace v-if="projectIndicator(workspace.id, isProjectOpen(workspace.id))" :state="projectIndicator(workspace.id, isProjectOpen(workspace.id))" />
                 <SessionUnreadIndicator v-else-if="projectUnread(workspace.id)" />
               </button>
               <div class="workspace-actions flex shrink-0 items-center pr-1">
@@ -574,7 +574,7 @@ const machineSummaryUnknown = computed(() => Boolean(projectHome.value && saSide
                 <span class="truncate">{{ workspace.name }}</span>
                 <span v-if="repeatedNames.has(workspace.name)" class="shrink-0 pr-1 text-xs text-ui-text-muted">#{{ workspace.id }}</span>
                 <span data-workspace-hidden-badge class="ui-badge shrink-0">{{ t("workspace.hiddenBadge") }}</span>
-                <SessionWorkingIndicator v-if="projectIndicator(workspace.id, isProjectOpen(workspace.id))" :state="projectIndicator(workspace.id, isProjectOpen(workspace.id))" />
+                <SessionWorkingIndicator workspace v-if="projectIndicator(workspace.id, isProjectOpen(workspace.id))" :state="projectIndicator(workspace.id, isProjectOpen(workspace.id))" />
                 <SessionUnreadIndicator v-else-if="projectUnread(workspace.id)" />
               </button>
               <div class="workspace-actions flex shrink-0 items-center pr-1">

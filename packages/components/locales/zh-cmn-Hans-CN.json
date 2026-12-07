@@ -66,7 +66,7 @@
       "displayName": "显示名称",
       "displayNameDescription": "自定义 Owner Agent 在这台设备对话中的显示名称。留空时恢复默认名称「Owner Agent」。",
       "progressBoardLabel": "显示「进展」看板",
-      "progressBoardDescription": "在项目主对话顶部「事项」左侧显示「进展」看板入口，可按 Backlog / in Progress / Completed / Archived 查看与管理事项生命周期。",
+      "progressBoardDescription": "按状态集中查看 OA 事项。隐藏入口后仍可在 OA 对话中处理任务。",
       "history": "将未归属的会话整理到项目",
       "historyHint": "已有项目的会话会自动显示。其他会话可以保留原位，也可以按工作目录整理到项目。",
       "organize": "查找未归属会话",
@@ -231,49 +231,40 @@
       "stopped": "已停止",
       "blocked": "受阻"
     },
+    "delivery": {
+      "evidence": "交付证据",
+      "checks": "待人检查项",
+      "history": "历次交付（{count}）"
+    },
     "board": {
       "button": "进展",
       "title": "进展看板",
       "close": "收起进展看板",
       "columns": {
-        "backlog": "Backlog",
-        "inProgress": "in Progress",
-        "completed": "Completed",
-        "archived": "Archived"
+        "backlog": "待办",
+        "inProgress": "进行中",
+        "completed": "已完成",
+        "archived": "已归档"
       },
-      "summaryLabel": "看板概览",
-      "jumpHint": "跳到第一项",
-      "summary": {
-        "running": "执行中",
-        "needsYou": "待你处理",
-        "awaitingAcceptance": "待验收",
-        "paused": "已暂停"
-      },
+      "resizePanel": "调整进展看板高度（上下方向键）",
+      "resizePaused": "调整暂停区高度（上下方向键）",
       "pausedZone": "暂停区",
       "empty": {
         "backlog": "还没有待办事项",
-        "backlogHint": "用「新建」记下一个想法，不会派工。",
         "inProgress": "没有正在执行的事项",
-        "inProgressHint": "在 Backlog 引用一张卡片并说明目标即可开始。",
         "completed": "还没有交付",
-        "completedHint": "本轮交付完成的事项会出现在这里。",
-        "archived": "没有归档事项",
-        "archivedHint": "归档后的事项会出现在这里，可随时恢复。"
+        "archived": "没有归档事项"
       },
-      "newCard": "新建",
-      "newCardHeading": "记录到 Backlog",
-      "titleLabel": "标题",
-      "scopeLabel": "说明 / 想法",
+      "newCard": "新建事项",
+      "titleLabel": "事项",
+      "scopeLabel": "事项范围",
       "acceptanceLabel": "验收条件（可选）",
-      "saveCard": "保存到 Backlog",
-      "saveChanges": "保存补充",
+      "saveCard": "保存",
       "cancel": "取消",
       "actions": {
-        "supplement": "补充",
+        "more": "「{name}」的操作",
+        "edit": "edit",
         "quote": "引用",
-        "view": "查看",
-        "viewDelivery": "查看交付证据",
-        "feedbackInOa": "在 OA 反馈",
         "pauseTicket": "暂停事项",
         "retryPause": "重试暂停",
         "resumeTicket": "继续执行",
@@ -293,15 +284,10 @@
         "paused": "已暂停"
       },
       "roundBadge": "第 {round} 轮",
-      "awaitingAcceptance": "待你验收 · {count} 项",
       "latestAcceptance": "最新验收要求",
-      "moreChecks": "还有 {count} 项，见「查看交付证据」",
-      "deliveryEvidence": "交付证据",
-      "deliveryChecks": "待人检查项",
-      "deliveryHistory": "历次交付（{count}）",
       "archivedFrom": {
-        "backlog": "归档前：Backlog",
-        "completed": "归档前：Completed",
+        "backlog": "归档前：待办",
+        "completed": "归档前：已完成",
         "paused": "归档前：暂停区"
       },
       "quotedTicketChip": "引用事项：{title}",
@@ -310,8 +296,7 @@
       "legacyStoppedHint": "历史停止记录（未直接归类为用户暂停）",
       "pendingDecisionHint": "待决定：{text}",
       "nonResumableHint": "原执行会话无法直接沿用，继续执行将在原事项下启动新会话。",
-      "unconfirmedPauseHint": "尚未确认停止，暂不可归档：{reason}",
-      "noActionHint": "打开看板、查看卡片或引用均不会派工，也不会改变后续无关消息归属。"
+      "unconfirmedPauseHint": "尚未确认停止，暂不可归档：{reason}"
     },
     "progress": {
       "waitingForCoordinator": "正在等待 Owner Agent 处理…",

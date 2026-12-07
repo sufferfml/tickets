@@ -1,3 +1,4 @@
+import { resolveTicketBoardState } from "./super-agent-board.ts"
 import type { SuperMessage, SuperSnapshot, SuperTicket, SuperWorkerRequest, SuperWorkspaceId } from "./super-agent.ts"
 
 const LEGACY_MISSING_WORKER = "No configured worker provider is available for this ticket."
@@ -229,6 +230,35 @@ export interface ComputeSaWorkspaceSummaryInput {
   extraDelegatedCompletedSeqs?: Readonly<Record<string, string>>
 }
 
+type TicketRequest = NonNullable<SuperSnapshot["pendingRequests"]>[number]
+
+function requestIsPending(request: TicketRequest) {
+  return request.item.state === "pending"
+    || (request.kind === "elicitation" && request.item.request.mode === "url" && request.item.response?.action === "accept" && !request.item.completedAt)
+}
+
+/** A conversational wait needs a reply. Only an outstanding permission request needs authorization. */
+export function classifyTicketInputs(input: Pick<ComputeSaWorkspaceSummaryInput, "tickets" | "messages" | "pendingRequests">) {
+  const replies = new Set<string>()
+  const permissions = new Set<string>()
+  for (const request of input.pendingRequests ?? []) {
+    if (!requestIsPending(request)) continue
+    const targets = request.kind === "permission" ? permissions : replies
+    targets.add(request.ticketId)
+  }
+  for (const ticket of input.tickets) {
+    const state = resolveTicketBoardState(ticket)
+    if (state.column !== "in_progress" || state.executionState !== "waiting_input" || permissions.has(ticket.id) || replies.has(ticket.id)) continue
+    // Hosts without the request list can identify authorization from the latest Worker event.
+    const latest = input.pendingRequests === undefined
+      ? input.messages.findLast(message => message.role === "worker" && message.ticketId === ticket.id && message.workerEvent)
+      : undefined
+    if (latest?.workerEvent === "permission") permissions.add(ticket.id)
+    else replies.add(ticket.id)
+  }
+  return { replies, permissions }
+}
+
 /** Compute the lightweight SA summary for one workspace from durable room state. */
 export function computeSaWorkspaceSummary(input: ComputeSaWorkspaceSummaryInput): SuperWorkspaceSummary {
   const markers = extractSaVisibleMarkers(input.messages, input.tickets)
@@ -239,10 +269,9 @@ export function computeSaWorkspaceSummary(input: ComputeSaWorkspaceSummaryInput)
   let saActive = false
   const activeDelegated = new Set<string>()
 
+  const { replies, permissions } = classifyTicketInputs(input)
   for (const request of input.pendingRequests ?? []) {
-    const isPending = request.item.state === "pending"
-      || (request.kind === "elicitation" && request.item.request.mode === "url" && request.item.response?.action === "accept" && !request.item.completedAt)
-    if (!isPending) continue
+    if (!requestIsPending(request)) continue
     saActive = true
     working = mergeSaActivity(working, request.kind === "permission" ? "permission" : "question")
     if (request.item.sessionId) activeDelegated.add(request.item.sessionId)
@@ -271,11 +300,8 @@ export function computeSaWorkspaceSummary(input: ComputeSaWorkspaceSummaryInput)
 
   for (const ticket of input.tickets) {
     if (ticket.archiveState) continue
-    if (ticket.status === "attention") {
-      const latestAttention = input.messages.findLast(
-        message => message.role === "worker" && message.ticketId === ticket.id && (message.workerEvent === "permission" || message.workerEvent === "question"),
-      )
-      working = mergeSaActivity(working, latestAttention?.workerEvent === "question" ? "question" : "permission")
+    if (permissions.has(ticket.id) || replies.has(ticket.id)) {
+      working = mergeSaActivity(working, permissions.has(ticket.id) ? "permission" : "question")
       if (ticket.sessionId) activeDelegated.add(ticket.sessionId)
       else saActive = true
     } else if (ticket.status === "working" || ticket.status === "queued") {

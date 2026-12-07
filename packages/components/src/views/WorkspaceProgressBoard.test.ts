@@ -6,9 +6,11 @@ import { createMemoryHistory, createRouter } from "vue-router"
 import type { AgentActor, AgentCommand, AgentEvent, AgentMethod, AgentReceipt, AgentSessionRecord, AgentSnapshot } from "@deskfleet/protocol/agent"
 import type { SuperAgentApi } from "@deskfleet/client/desktop-api"
 import type { SuperSnapshot, SuperTicket } from "@deskfleet/protocol/super-agent"
-import { routeSuperMessage, type SuperRouteContext } from "../../../../apps/daemon/src/super-agent/router.ts"
+import { routeSuperMessage, type SuperRouteContext, type SuperDecisionModel } from "../../../../apps/daemon/src/super-agent/router.ts"
 import { SuperAgentService, type SuperUserState } from "../../../../apps/daemon/src/super-agent/service.ts"
 import type { SuperWorkers } from "../../../../apps/daemon/src/super-agent/worker.ts"
+import { agentElicitation, agentPermission } from "../test/agent.ts"
+import { computeSaSummaryFromSnapshot } from "@deskfleet/protocol/super-agent"
 import { i18n } from "../i18n/index.ts"
 import { useProgressBoardEnabled, useWorkspaceAgentMode } from "../services/workspace-agent-navigation.ts"
 import WorkspaceAgentSettings from "../components/settings/WorkspaceAgentSettings.vue"
@@ -127,7 +129,7 @@ afterEach(() => {
 })
 
 describe("WorkspaceProgressBoard & Progress Lifecycle UI", () => {
-  it("places Progress button left of Tickets, renders 4 fixed columns (no Planned/Cancelled), conditional 1/4 paused zone, same-slot Restore, no drag or start button", async () => {
+  it("places Progress button left of Tickets, renders 4 fixed columns (no Planned/Cancelled), adjustable paused zone, direct Restore, no drag or start button", async () => {
     const snap = ref(makeSnapshot())
     const { wrapper, sendCalls, createBacklogCalls, pauseCalls, resumeCalls, retryDispatchCalls } = await mountWorkspaceView(snap)
 
@@ -144,18 +146,33 @@ describe("WorkspaceProgressBoard & Progress Lifecycle UI", () => {
     await nextTick()
     const board = wrapper.find("[data-progress-board]")
     expect(board.exists()).toBe(true)
-    expect(board.classes().join(" ")).toContain("66.6667dvh")
+    expect(board.get("[data-resize-board]").attributes("role")).toBe("separator")
     const columns = wrapper.findAll("[data-board-column]").map(el => el.attributes("data-board-column"))
     expect(columns).toEqual(["backlog", "in_progress", "completed", "archived"])
     expect(wrapper.text()).not.toContain("Planned")
     expect(wrapper.text()).not.toContain("Cancelled")
     expect(sendCalls.length).toBe(0)
 
+    const idea = board.get("[data-board-card='t-backlog']")
+    expect(idea.text()).not.toContain("登录体验优化 说明")
+    expect(board.findAll("h3").map(heading => heading.text())).toEqual(["待办", "进行中", "已完成", "已归档"])
+    await idea.trigger("click")
+    const dialog = () => new DOMWrapper(document.querySelector<HTMLElement>("[data-board-card-details]")!)
+    expect(dialog().get("[data-board-full-title]").text()).toBe("登录体验优化")
+    expect(dialog().text()).toContain("登录体验优化 说明")
+    expect(idea.find("[data-board-card-details]").exists()).toBe(false)
+    await dialog().get("[data-board-detail-close]").trigger("click")
+    await vi.waitFor(() => expect(document.querySelector("[data-board-card-details]")).toBeNull())
+
     // 3. No drag-and-drop and no daily start button on Backlog cards.
     expect(wrapper.findAll("[draggable='true']").length).toBe(0)
     const backlogCard = wrapper.find("[data-board-card='t-backlog']")
     expect(backlogCard.exists()).toBe(true)
-    expect(backlogCard.find("[data-board-action='supplement']").exists()).toBe(true)
+    const edit = backlogCard.get("[data-board-action='edit']")
+    expect(edit.attributes("title")).toBe("edit")
+    expect(edit.attributes("aria-label")).toBe("edit")
+    expect(edit.text()).toBe("")
+    expect(edit.get("svg").attributes("aria-hidden")).toBe("true")
     expect(backlogCard.find("[data-board-action='quote']").exists()).toBe(true)
     expect(backlogCard.find("[data-board-action='archive']").exists()).toBe(true)
     expect(backlogCard.text()).not.toContain("开始做")
@@ -163,7 +180,9 @@ describe("WorkspaceProgressBoard & Progress Lifecycle UI", () => {
     // 4. Ordinary in Progress cards cannot be archived; dispatch_failed exposes retryDispatch; pause uses scoped copy "暂停事项".
     const runningCard = wrapper.find("[data-board-card='t-running']")
     expect(runningCard.find("[data-board-action='archive']").exists()).toBe(false)
-    expect(runningCard.find("[data-board-action='pause']").text()).toContain("暂停事项")
+    expect(runningCard.find("[data-board-action='pause']").attributes("aria-label")).toContain("暂停事项")
+    expect(runningCard.get("[data-board-action='pause']").attributes("title")).toBe("暂停事项")
+    expect(runningCard.get("[data-board-action='pause']").text()).toBe("")
     await runningCard.find("[data-board-action='pause']").trigger("click")
     await flushPromises()
     expect(pauseCalls.length).toBe(1)
@@ -175,29 +194,42 @@ describe("WorkspaceProgressBoard & Progress Lifecycle UI", () => {
     await flushPromises()
     expect(retryDispatchCalls.length).toBe(1)
 
-    // 5. Paused zone exists inside in Progress (h-1/4) with 继续执行 & 归档.
+    // 5. Paused zone exists inside in Progress with a draggable separator with 继续执行 & 归档.
     const pausedZone = wrapper.find("[data-board-column='in_progress'] [data-board-paused-zone]")
     expect(pausedZone.exists()).toBe(true)
-    expect(pausedZone.classes()).toContain("h-1/4")
+    expect(pausedZone.get("[data-resize-paused]").attributes("aria-controls")).toBe("board-paused-zone")
     const pausedCard = pausedZone.find("[data-board-card='t-paused']")
-    expect(pausedCard.find("[data-board-action='resume']").text()).toContain("继续执行")
+    expect(pausedCard.find("[data-board-action='resume']").attributes("aria-label")).toContain("继续执行")
+    expect(pausedCard.get("[data-board-action='resume']").attributes("title")).toBe("继续执行")
+    expect(pausedCard.get("[data-board-action='resume']").text()).toBe("")
     expect(pausedCard.find("[data-board-action='archive']").exists()).toBe(true)
     await pausedCard.find("[data-board-action='resume']").trigger("click")
     await flushPromises()
     expect(resumeCalls.length).toBe(1)
 
-    // 6. Completed card expands delivery summary, evidence, and human checks without dispatching.
-    const doneCard = wrapper.find("[data-board-card='t-done']")
-    await doneCard.find("[data-board-action='view']").trigger("click")
-    await nextTick()
-    expect(doneCard.find("[data-board-card-details]").text()).toContain("通过对比度检查")
-    expect(doneCard.find("[data-board-card-details]").text()).toContain("检查深色模式下次级按钮可读性")
-    expect(sendCalls.length).toBe(0)
+    const doneCard = wrapper.get("[data-board-card='t-done']")
+    expect(doneCard.findAll("[data-board-action]").map(button => button.attributes("data-board-action"))).toEqual(["focus", "locate", "quote", "archive"])
+    expect(doneCard.get("[data-board-action='locate']").element).toHaveProperty("disabled", true)
+    expect(board.findAll("[data-board-card]:not([data-board-card-column='completed'])").every(card => card.findAll("[data-board-action]").length <= 3)).toBe(true)
+    await doneCard.get("[data-board-action='focus']").trigger("click")
+    await flushPromises()
+    expect(wrapper.get("[data-ticket-focus-banner]").attributes("data-focused-ticket-id")).toBe("t-done")
+    expect(document.querySelector("[data-board-card-details]")).toBeNull()
+    expect(wrapper.find("[data-composer-ticket-quote]").exists()).toBe(false)
+    expect(sendCalls).toHaveLength(0)
+    await wrapper.get("[data-progress-board-toggle]").trigger("click")
 
-    // 7. Archived card shows 恢复 in the exact same [data-board-archive-slot] as 归档.
+    // 7. Archived cards expose Restore directly. Opening their title still shows the full details.
     const archCard = wrapper.find("[data-board-card='t-arch']")
-    expect(archCard.find("[data-board-card-archived-from]").text()).toContain("暂停区")
-    expect(archCard.find("[data-board-archive-slot] [data-board-action='restore']").text()).toContain("恢复")
+    expect(archCard.find("[data-board-card-archived-from]").exists()).toBe(false)
+    expect(archCard.text().trim()).toBe("历史已归档项")
+    await archCard.get("[data-board-card-title]").trigger("click")
+    expect(dialog().get("[data-board-card-archived-from]").text()).toContain("暂停区")
+    await dialog().get("[data-board-detail-close]").trigger("click")
+    await vi.waitFor(() => expect(document.querySelector("[data-board-card-details]")).toBeNull())
+    expect(archCard.find("[data-board-actions-trigger]").exists()).toBe(false)
+    expect(archCard.find("[data-board-card-actions]").exists()).toBe(false)
+    expect(archCard.get("[data-board-action='restore']").attributes("aria-label")).toBe("恢复 · 历史已归档项")
 
     // 8. Backlog inline create saves without dispatching.
     await wrapper.find("[data-board-backlog-new]").trigger("click")
@@ -209,24 +241,77 @@ describe("WorkspaceProgressBoard & Progress Lifecycle UI", () => {
     expect(sendCalls.length).toBe(0)
   })
 
-  it("surfaces what needs the human: entry count, overview chips, acceptance callout, labelled states, and quoted card", async () => {
+  it("keeps card actions open across the trigger and popover, and dismisses them independently of details", async () => {
+    const { wrapper, sendCalls } = await mountWorkspaceView(ref(makeSnapshot()))
+    await wrapper.get("[data-progress-board-toggle]").trigger("click")
+    const card = wrapper.get("[data-board-card='t-backlog']")
+    const trigger = card.get("[data-board-actions-trigger]")
+    const panel = () => new DOMWrapper(document.getElementById(trigger.attributes("aria-controls")!)!)
+    expect(trigger.attributes("aria-expanded")).toBe("false")
+    await trigger.trigger("pointerenter", { pointerType: "mouse" })
+    await trigger.trigger("pointerleave", { pointerType: "mouse" })
+    await panel().trigger("pointerenter", { pointerType: "mouse" })
+    expect(trigger.attributes("aria-expanded")).toBe("true")
+    expect(panel().findAll("[data-board-action]")).toHaveLength(3)
+    await panel().trigger("pointerleave", { pointerType: "mouse" })
+    await vi.waitFor(() => expect(trigger.attributes("aria-expanded")).toBe("false"))
+    await trigger.trigger("keydown", { key: "ArrowDown" })
+    await panel().get("[data-board-action='edit']").trigger("click")
+    expect(card.find("[data-board-edit-form]").exists()).toBe(true)
+    expect(document.querySelector("[data-board-card-details]")).toBeNull()
+    expect(sendCalls).toHaveLength(0)
+  })
+
+  it("quotes the selected Completed card from its menu without sending or reopening either ticket", async () => {
+    const tickets = [
+      makeTicket({ id: "done-export", title: "导出月报", stage: "completed", executionState: "idle" }),
+      makeTicket({ id: "done-filter", title: "筛选结果", stage: "completed", executionState: "idle" }),
+    ]
+    const { wrapper, api } = await mountWorkspaceView(ref(makeSnapshot({ tickets })))
+    const composer = wrapper.get("[data-composer-input]")
+    await composer.setValue("待补充的草稿")
+    await wrapper.get("[data-progress-board-toggle]").trigger("click")
+    const completed = wrapper.get("[data-board-column='completed']")
+
+    for (const ticket of tickets) {
+      const card = completed.get(`[data-board-card="${ticket.id}"]`)
+      const trigger = card.get("[data-board-actions-trigger]")
+      await trigger.trigger("click")
+      expect(trigger.attributes("aria-expanded")).toBe("true")
+      const menu = new DOMWrapper(document.getElementById(trigger.attributes("aria-controls")!)!)
+      const quote = menu.get("[data-board-action='quote']")
+      expect(quote.attributes("title")).toBe("引用")
+      await quote.trigger("click")
+      await flushPromises()
+
+      const chip = wrapper.get("[data-composer-ticket-quote]")
+      expect(chip.attributes("data-quoted-ticket-id")).toBe(ticket.id)
+      expect(chip.text()).toContain(ticket.title)
+      expect(completed.findAll("[data-board-card-quoted]").map(card => card.attributes("data-board-card"))).toEqual([ticket.id])
+      expect(trigger.attributes("aria-expanded")).toBe("false")
+      expect(document.activeElement).toBe(composer.element)
+      expect(composer.element).toHaveProperty("value", "待补充的草稿")
+    }
+
+    expect(completed.findAll("[data-board-card]")).toHaveLength(2)
+    expect(api.send).not.toHaveBeenCalled()
+    expect(api.resumeTicket).not.toHaveBeenCalled()
+    expect(api.retryTicketDispatch).not.toHaveBeenCalled()
+    expect(api.archiveTicket).not.toHaveBeenCalled()
+  })
+
+  it("surfaces what needs the human: entry count, labelled states, and quoted card", async () => {
     const snap = ref(makeSnapshot())
     const { wrapper } = await mountWorkspaceView(snap)
 
-    // Entry: cards waiting on the human are counted with the board closed (dispatch failure + pending human check).
-    expect(wrapper.get("[data-progress-board-attention]").text()).toBe("2")
+    // A delivery checklist is evidence, not an outstanding execution request.
+    expect(wrapper.get("[data-progress-board-attention]").text()).toBe("1")
 
     await wrapper.get("[data-progress-board-toggle]").trigger("click")
     await nextTick()
 
-    // Overview: one chip per non-zero count, each naming its state in words rather than by color.
-    const chips = wrapper.findAll("[data-board-jump]").map(el => `${el.attributes("data-board-jump")}:${el.text().replace(/\s+/g, " ").trim()}`)
-    expect(chips).toEqual(["running:执行中 1", "needs-you:待你处理 1", "awaiting-acceptance:待验收 1", "paused:已暂停 1"])
-
-    // A delivered card shows the checks the human still owes, without expanding.
-    const checks = wrapper.get("[data-board-card='t-done'] [data-board-card-checks]")
-    expect(checks.text()).toContain("待你验收")
-    expect(checks.text()).toContain("检查深色模式下次级按钮可读性")
+    expect(wrapper.get("[data-progress-board]").find("header").exists()).toBe(false)
+    expect(wrapper.find("[data-board-jump]").exists()).toBe(false)
 
     // Every active in Progress card carries a labelled state badge; the paused zone is labelled by its header.
     expect(wrapper.get("[data-board-card='t-running'] [data-board-card-badge]").text().trim()).toBe("执行中")
@@ -239,13 +324,86 @@ describe("WorkspaceProgressBoard & Progress Lifecycle UI", () => {
     await runningCard.get("[data-board-action='quote']").trigger("click")
     await nextTick()
     expect(runningCard.attributes("data-board-card-quoted")).toBe("")
-    expect(runningCard.get("[data-board-action='quote']").text()).toContain("已引用")
+    expect(runningCard.get("[data-board-action='quote']").attributes("aria-label")).toContain("已引用")
     await wrapper.get("[data-clear-quoted-ticket]").trigger("click")
     await nextTick()
     expect(runningCard.attributes("data-board-card-quoted")).toBeUndefined()
   })
 
-  it("gives each empty column its own copy and drops zero-count overview chips", async () => {
+  it("keeps pending replies distinct from permissions across the OA summary, entry and cards", async () => {
+    const tickets = ["one", "two", "auth"].map(id => makeTicket({ id, title: id, stage: "in_progress", executionState: "waiting_input", status: "attention" }))
+    const snap = ref(makeSnapshot({ tickets, pendingRequests: [
+      { ticketId: "two", kind: "elicitation", item: agentElicitation() },
+      { ticketId: "auth", kind: "permission", item: agentPermission() },
+    ] }))
+    const { wrapper } = await mountWorkspaceView(snap)
+    const entry = wrapper.get("[data-progress-board-toggle]")
+    await entry.trigger("click")
+    const icon = "[data-pending-reply]"
+    const card = (id: string) => wrapper.get(`[data-board-card="${id}"]`)
+    async function refresh() {
+      window.dispatchEvent(new Event("online"))
+      await flushPromises()
+    }
+    expect(entry.find(icon).exists()).toBe(true)
+    expect(card("one").get(icon).attributes("aria-label")).toBe("待答复")
+    expect(card("two").get(icon).attributes("title")).toBe("待答复")
+    expect(card("two").text()).not.toContain("待答复")
+    expect(card("auth").find(icon).exists()).toBe(false)
+    expect(card("auth").find("[data-session-working='permission']").exists()).toBe(true)
+    expect(computeSaSummaryFromSnapshot(snap.value).working).toBe("permission")
+    snap.value.pendingRequests = []
+    Object.assign(snap.value.tickets[2]!, { executionState: "running", status: "working" })
+    Object.assign(snap.value.tickets[1]!, { executionState: "running", status: "working" })
+    await refresh()
+    expect(computeSaSummaryFromSnapshot(snap.value).working).toBe("question")
+    expect(card("two").find(icon).exists()).toBe(false)
+    expect(entry.find(icon).exists()).toBe(true)
+    Object.assign(snap.value.tickets[0]!, { executionState: "running", status: "working" })
+    await refresh()
+    expect(computeSaSummaryFromSnapshot(snap.value).working).toBe("working")
+    expect(entry.find(icon).exists()).toBe(false)
+  })
+
+  it.each([true, false])("keeps a confirmed card in the same movement across repeated snapshots (first pause: %s)", async first => {
+    const snap = ref(makeSnapshot())
+    if (first) snap.value.tickets = snap.value.tickets.filter(ticket => ticket.executionState !== "paused")
+    const { wrapper } = await mountWorkspaceView(snap)
+    await wrapper.get("[data-progress-board-toggle]").trigger("click")
+    const scope = wrapper.get("[data-progress-board]").element
+    const captured = Promise.withResolvers<void>()
+    const landed = Promise.withResolvers<void>()
+    const skipTransition = vi.fn()
+    let apply!: () => Promise<void>
+    const start = vi.fn((update: () => Promise<void>) => {
+      apply = update
+      return { ready: captured.promise, finished: landed.promise, skipTransition }
+    })
+    Object.defineProperty(scope, "startViewTransition", { value: start })
+    const card = () => wrapper.get("[data-board-card='t-running']")
+    const refresh = async () => { window.dispatchEvent(new Event("online")); await flushPromises() }
+    const ticket = snap.value.tickets.find(item => item.id === "t-running")!
+    ticket.executionState = "pausing"
+    await refresh()
+    expect(card().find("[data-session-working='pausing']").exists()).toBe(true)
+    ticket.executionState = "paused"
+    await refresh()
+    await refresh()
+    expect(card().element.closest("[data-board-paused-zone]")).toBeNull()
+    await apply()
+    captured.resolve()
+    await refresh()
+    expect(card().element.closest("[data-board-paused-zone]")).not.toBeNull()
+    expect((card().element as HTMLElement).style.viewTransitionName).toBe("pb-t-running")
+    expect(card().find("[data-session-working='pausing']").exists()).toBe(false)
+    expect(start).toHaveBeenCalledTimes(1)
+    expect(skipTransition).not.toHaveBeenCalled()
+    landed.resolve()
+    await flushPromises()
+    expect((card().element as HTMLElement).style.viewTransitionName).toBe("")
+  })
+
+  it("gives each empty column a short empty state", async () => {
     const snap = ref(makeSnapshot({
       tickets: [makeTicket({ id: "t-only", title: "只有待办", stage: "backlog", executionState: "idle" })],
     }))
@@ -275,10 +433,23 @@ describe("WorkspaceProgressBoard & Progress Lifecycle UI", () => {
     expect(pauseTicket).toHaveBeenCalledTimes(1)
     expect(runningCard.attributes("aria-busy")).toBe("true")
     expect(runningCard.get("[data-board-action='pause']").attributes("aria-busy")).toBe("true")
+    const spinner = "[data-session-working='pausing']"
+    expect(runningCard.get(spinner).attributes("role")).toBe("status")
+    expect(runningCard.get(spinner).get("svg").classes()).toContain("animate-spin")
+    const ticket = snap.value.tickets.find(item => item.id === "t-running")!
+    ticket.executionState = "pausing"
     release(JSON.parse(JSON.stringify(snap.value)) as SuperSnapshot)
     await flushPromises()
     await nextTick()
     expect(runningCard.attributes("aria-busy")).toBeUndefined()
+    expect(runningCard.get(spinner).text()).toBe("正在暂停")
+    expect(runningCard.get("[data-board-action='pause']").attributes("disabled")).toBeDefined()
+    ticket.executionState = "paused"
+    window.dispatchEvent(new Event("online"))
+    await flushPromises()
+    const confirmed = wrapper.get("[data-board-paused-zone] [data-board-card='t-running']")
+    expect(confirmed.find(spinner).exists()).toBe(false)
+    expect(confirmed.get("[data-board-action='resume']").attributes("disabled")).toBeUndefined()
 
     // A failed resume is announced inside the open board, and not repeated above the composer.
     await wrapper.get("[data-board-card='t-paused'] [data-board-action='resume']").trigger("click")
@@ -301,6 +472,55 @@ describe("WorkspaceProgressBoard & Progress Lifecycle UI", () => {
     await wrapper.find("[data-progress-board-toggle]").trigger("click")
     await nextTick()
     expect(wrapper.find("[data-board-paused-zone]").exists()).toBe(false)
+    expect(wrapper.find("[data-resize-paused]").exists()).toBe(false)
+  })
+
+  it("keeps a completed drag across reopening and clamps the view without saving a shorter window over it", async () => {
+    let hostHeight = 680
+    let resizeHost: () => void = () => {}
+    const NativeResizeObserver = window.ResizeObserver
+    const observer = vi.spyOn(window, "ResizeObserver").mockImplementation(class extends NativeResizeObserver {
+      readonly notify: ResizeObserverCallback
+      constructor(notify: ResizeObserverCallback) { super(notify); this.notify = notify }
+      override observe(el: Element) {
+        if (!el.hasAttribute("data-progress-board-backdrop")) return super.observe(el)
+        resizeHost = () => this.notify([{ target: el, contentRect: { width: 1000, height: hostHeight } } as ResizeObserverEntry], this)
+        queueMicrotask(resizeHost)
+      }
+    })
+    try {
+      const { wrapper } = await mountWorkspaceView(ref(makeSnapshot()))
+      const toggle = wrapper.get("[data-progress-board-toggle]")
+      await toggle.trigger("click")
+      await flushPromises()
+      const handle = () => wrapper.get<HTMLElement>("[data-resize-board]")
+      const key = "deskfleet.workspace-agent.progress-board.height"
+      handle().element.setPointerCapture = vi.fn()
+      const start = Number(handle().attributes("aria-valuenow"))
+      const target = start - 48
+      const pointer = { pointerId: 7, isPrimary: true, button: 0, clientY: 100 }
+      await handle().trigger("pointerdown", pointer)
+      await handle().trigger("pointermove", { ...pointer, clientY: 52 })
+      expect(Number(handle().attributes("aria-valuenow"))).toBe(target)
+      expect(localStorage.getItem(key)).toBeNull()
+      await handle().trigger("pointercancel", pointer)
+      expect(Number(handle().attributes("aria-valuenow"))).toBe(start)
+      await handle().trigger("pointerdown", pointer)
+      await handle().trigger("pointerup", { ...pointer, clientY: 52 })
+      expect(localStorage.getItem(key)).toBe(String(target))
+      await toggle.trigger("click")
+      await toggle.trigger("click")
+      await flushPromises()
+      expect(Number(handle().attributes("aria-valuenow"))).toBe(target)
+      hostHeight = 270
+      resizeHost()
+      await nextTick()
+      expect(Number(handle().attributes("aria-valuenow"))).toBe(238)
+      await handle().trigger("keydown", { key: "ArrowDown" })
+      expect(localStorage.getItem(key)).toBe(String(target))
+    } finally {
+      observer.mockRestore()
+    }
   })
 
   it("supports all 3 dismiss paths (toggle button, Esc, click below board), restores scroll position, preserves draft, and keeps quote isolated from unrelated sends", async () => {
@@ -382,6 +602,10 @@ describe("WorkspaceProgressBoard & Progress Lifecycle UI", () => {
     await trigger.trigger("click")
     await flushPromises()
     const panel = new DOMWrapper(document.getElementById(trigger.attributes("aria-controls")!)!)
+    const history = panel.findAll("details").find(item => item.get(":scope > summary").text().startsWith("历次交付"))
+    expect(history?.text()).toContain("第 1 轮")
+    expect(history?.text()).toContain("通过对比度检查")
+    expect(history?.text()).toContain("检查深色模式下次级按钮可读性")
     const panelHtml = panel.html()
     expect(panelHtml).toContain("归档事项 · 登录体验优化")
     expect(panelHtml).toContain("归档事项 · 搜索索引优化")
@@ -409,7 +633,7 @@ describe("WorkspaceProgressBoard & Progress Lifecycle UI", () => {
     disposePinia(settingsPinia)
   })
 
-  it("E2E (isolated UI <-> real SuperAgentService): single ticket ID flows through Backlog create -> supplement -> quote -> OA claim -> pause -> archive -> restore (stays paused, 0 dispatches) -> resume (1 dispatch)", async () => {
+  async function mountWithDaemon(model: SuperDecisionModel) {
     const humanActor: AgentActor = { kind: "user", userId: "e2e-user", deviceId: "e2e-dev" }
     const data = new Map<string, SuperUserState>()
     const sessions = new Map<string, AgentSnapshot>()
@@ -508,13 +732,7 @@ describe("WorkspaceProgressBoard & Progress Lifecycle UI", () => {
       workspaces: async () => [{ id: "ws-1", name: "Main App", roots: [] }],
       providers: () => [{ id: "codex", name: "Codex" }],
       coordinatorOptions: async () => ({ defaultModel: "gpt-5.4", defaultReasoningEfforts: ["medium"], models: [{ id: "gpt-5.4", name: "GPT-5.4", reasoningEfforts: ["medium"] }] }),
-      coordinatorModel: () => async packet => {
-        const quote = packet.quote as { ticketId?: string } | undefined
-        return {
-          reason: "claim quoted backlog card for explicit execution request",
-          actions: [{ kind: "claim", ticketId: quote!.ticketId!, prompt: String(packet.message) }],
-        }
-      },
+      coordinatorModel: () => model,
       route: (ctx: SuperRouteContext, opts) => routeSuperMessage(ctx, opts),
       enableProgressBoard: true,
     })
@@ -573,6 +791,172 @@ describe("WorkspaceProgressBoard & Progress Lifecycle UI", () => {
       throw new Error(`Timed out waiting for E2E UI state: ${label}`)
     }
 
+    function deliver(sessionId: string, text = "已完成登录提示。\n证据：\n- 登录回归测试已通过。\n待人检查：\n- 输入错误密码查看提示。") {
+      const session = sessions.get(sessionId)!
+      const turn = session.turns.at(-1)!
+      emit(sessionId, "acp", {
+        sessionId: session.session.providerSessionId!,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+      }, turn.id)
+      turn.state = "completed"
+      turn.endedAt = now()
+      emit(sessionId, "turn", { ...turn }, turn.id)
+    }
+    return { wrapper, liveApi, daemon, waitForUi, workerCalls, deliver }
+  }
+
+  it("records, clarifies, dispatches, pauses, resumes and delivers one ticket through OA with Progress hidden", async () => {
+    useProgressBoardEnabled().value = false
+    const { wrapper, liveApi, daemon, waitForUi, workerCalls, deliver } = await mountWithDaemon(async packet => {
+      const message = String(packet.message)
+      const ticketId = packet.focusTicketId ?? (packet.cards as SuperTicket[])[0]?.id
+      if (message === "先记下登录提示") return { reason: "record only", actions: [{ kind: "record_backlog", title: "登录提示", scope: "登录提示" }] }
+      if (message === "开始处理登录提示") return { reason: "missing scope", actions: [{ kind: "clarify", text: "需要改哪种错误提示？", ticketId }] }
+      if (message === "错误密码时说明原因") return { reason: "clarified scope", actions: [{ kind: "claim", ticketId, prompt: message }] }
+      if (message === "暂停登录提示") return { reason: "pause", actions: [{ kind: "stop", ticketId, prompt: message }] }
+      if (message === "恢复前请我确认") return { reason: "confirm target", actions: [{ kind: "clarify", ticketId, resumeTicketIds: [ticketId], text: "是否继续登录提示？" }] }
+      if (message === "确认。") return { reason: "explicit confirmation", actions: [{ kind: "continue", ticketId, prompt: "继续登录提示", resumeStopped: true }] }
+      if (message === "怎样检查登录提示？") return { reason: "delivery question", actions: [{ kind: "answer", ticketId, text: "输入错误密码后检查提示。" }] }
+      if (message === "窄窗口仍看不到，请继续改登录提示") return { reason: "explicit rework", actions: [{ kind: "continue", ticketId, prompt: message, rework: true, acceptanceUpdate: "窄窗口可以看到完整提示" }] }
+      throw new Error(message)
+    })
+    const snapshot = () => liveApi.snapshot({ workspaceId: "ws-1" })
+    async function say(text: string) {
+      expect(wrapper.find("[data-progress-board-toggle]").exists()).toBe(false)
+      const input = wrapper.get("textarea")
+      await input.setValue(text)
+      await input.trigger("keydown", { key: "Enter" })
+      await flushPromises()
+    }
+    try {
+      await flushPromises()
+      await say("先记下登录提示")
+      await waitForUi(async () => (await snapshot()).tickets.length === 1, "recorded through chat")
+      await say("开始处理登录提示")
+      await waitForUi(async () => (await snapshot()).messages.some(m => m.text === "需要改哪种错误提示？"), "clarification")
+      expect(workerCalls).toHaveLength(0)
+      await say("错误密码时说明原因")
+      await waitForUi(async () => (await snapshot()).tickets[0]?.executionState === "running", "claimed")
+      const original = (await snapshot()).tickets[0]!
+      await say("暂停登录提示")
+      await waitForUi(async () => (await snapshot()).tickets[0]?.executionState === "paused", "paused")
+      await say("恢复前请我确认")
+      await waitForUi(async () => (await snapshot()).messages.some(m => m.text === "是否继续登录提示？"), "confirmation")
+      expect(workerCalls.filter(c => c.method === "_deskfleet/input/submit")).toHaveLength(1)
+      await say("确认。")
+      await waitForUi(async () => (await snapshot()).tickets[0]?.executionState === "running", "resumed")
+      deliver(original.sessionId!)
+      await waitForUi(async () => (await snapshot()).tickets[0]?.stage === "completed", "delivered")
+      expect((await snapshot()).tickets).toMatchObject([{ id: original.id, sessionId: original.sessionId, title: "登录提示" }])
+      expect(workerCalls.filter(c => c.method === "_deskfleet/input/submit")).toHaveLength(2)
+      window.dispatchEvent(new Event("online"))
+      await flushPromises()
+      const first = (await snapshot()).messages.findLast(message => message.workerEvent === "result")!
+      const row = (id: string) => wrapper.get(`[data-super-message="${id}"]`).text()
+      expect(row(first.id)).toContain("已完成登录提示。")
+      expect(row(first.id).match(/登录回归测试已通过。/g)).toHaveLength(1)
+      expect(row(first.id).match(/输入错误密码查看提示。/g)).toHaveLength(1)
+      await say("怎样检查登录提示？")
+      await waitForUi(async () => (await snapshot()).messages.some(m => m.text === "输入错误密码后检查提示。"), "delivery question answered")
+      expect(workerCalls.filter(c => c.method === "_deskfleet/input/submit")).toHaveLength(2)
+      const firstDelivery = (await snapshot()).tickets[0]!.deliveries![0]!
+      await say("窄窗口仍看不到，请继续改登录提示")
+      await waitForUi(async () => (await snapshot()).tickets[0]?.executionState === "running", "rework dispatched")
+      expect((await snapshot()).tickets[0]).toMatchObject({ id: original.id, round: firstDelivery.round + 1, deliveries: [firstDelivery] })
+      deliver((await snapshot()).tickets[0]!.sessionId!, "已修复窄窗口。\n证据：\n- 窄窗口测试通过。")
+      await waitForUi(async () => (await snapshot()).tickets[0]?.deliveries?.length === 2, "second delivery recorded")
+      expect(workerCalls.filter(c => c.method === "_deskfleet/input/submit")).toHaveLength(3)
+      window.dispatchEvent(new Event("online"))
+      await flushPromises()
+      const second = (await snapshot()).messages.findLast(message => message.workerEvent === "result")!
+      expect(row(second.id)).toContain("窄窗口测试通过。")
+      expect(row(second.id)).toContain("核对验收条件：窄窗口可以看到完整提示")
+      expect(row(first.id)).not.toContain("窄窗口")
+      expect(row(second.id)).not.toContain("输入错误密码查看提示。")
+    } finally {
+      await daemon.close()
+    }
+  })
+
+  it("shows evidence and human checks on the actual OA delivery receipt without opening Progress", async () => {
+    useProgressBoardEnabled().value = false
+    const { wrapper, daemon, liveApi, waitForUi, deliver, workerCalls } = await mountWithDaemon(async packet => {
+      if (packet.message === "先记下页面布局") return { reason: "record", actions: [{ kind: "record_backlog", title: "检查页面布局", scope: "检查页面布局" }] }
+      const ticketId = packet.focusTicketId ?? (packet.cards as SuperTicket[])[0]?.id
+      return { reason: "explicit request", actions: [String(packet.message) === "开始检查"
+        ? { kind: "claim", ticketId, prompt: "检查页面布局" }
+        : { kind: "deliver", ticketId, summary: "已调整页面布局", evidence: ["窄屏截图已生成"], humanChecks: ["核对小窗口的按钮"] }] }
+    })
+    const snapshot = () => liveApi.snapshot({ workspaceId: "ws-1" })
+    try {
+      await flushPromises()
+      const composer = wrapper.get("textarea")
+      async function say(text: string) {
+        await composer.setValue(text)
+        await composer.trigger("keydown", { key: "Enter" })
+        await flushPromises()
+      }
+      await say("先记下页面布局")
+      await waitForUi(async () => (await snapshot()).tickets.length === 1, "recorded")
+      await say("开始检查")
+      await waitForUi(async () => (await snapshot()).tickets[0]?.executionState === "running", "started")
+      deliver((await snapshot()).tickets[0]!.sessionId!, "等待你确认页面布局。")
+      await waitForUi(async () => (await snapshot()).tickets[0]?.executionState === "waiting_input", "worker stopped for confirmation")
+      await say("确认布局并登记交付")
+      await waitForUi(async () => (await snapshot()).tickets[0]?.stage === "completed", "OA delivery recorded")
+      window.dispatchEvent(new Event("online"))
+      await flushPromises()
+      expect(wrapper.find("[data-progress-board-toggle]").exists()).toBe(false)
+      const receipt = (await snapshot()).messages.findLast(message => message.role === "assistant" && message.text.includes("已记录交付"))!
+      const row = wrapper.get(`[data-super-message="${receipt.id}"]`).text()
+      for (const text of ["已调整页面布局", "窄屏截图已生成", "核对小窗口的按钮"]) expect(row).toContain(text)
+      expect(workerCalls.filter(call => call.method === "_deskfleet/input/submit")).toHaveLength(1)
+    } finally {
+      await daemon.close()
+    }
+  })
+
+  it("edits an unclaimed ticket from OA while Progress is disabled, preserving identity and rejecting stale edits", async () => {
+    useProgressBoardEnabled().value = false
+    const { wrapper, liveApi, daemon, workerCalls } = await mountWithDaemon(async () => { throw new Error("Manual edits must not route") })
+    const workspaceId = "ws-1"
+    try {
+      const created = await liveApi.createBacklogTicket!({ workspaceId, requestId: "idea-edit", title: "原事项" })
+      const ticketId = created.tickets[0]!.id
+      window.dispatchEvent(new Event("online"))
+      await flushPromises()
+      expect(wrapper.find("[data-progress-board-toggle]").exists()).toBe(false)
+      const trigger = wrapper.get("[data-tickets-menu]")
+      await trigger.trigger("click")
+      await flushPromises()
+      const menu = new DOMWrapper(document.getElementById(trigger.attributes("aria-controls")!)!)
+      const edit = menu.get(`[data-ticket-menu-edit="${ticketId}"]`)
+      await edit.trigger("click")
+      const form = () => menu.get("[data-board-edit-form]")
+      await form().get("input").setValue("更新事项")
+      await form().trigger("submit")
+      await flushPromises()
+      expect((await liveApi.snapshot({ workspaceId })).tickets).toMatchObject([{ id: ticketId, title: "更新事项", scope: "更新事项", stage: "backlog" }])
+      await edit.trigger("click")
+      await form().get("textarea").setValue("草稿")
+      await liveApi.updateBacklogTicket!({ workspaceId, ticketId, scope: "另一位用户的新范围" })
+      window.dispatchEvent(new Event("online"))
+      await flushPromises()
+      await form().trigger("submit")
+      await flushPromises()
+      expect((form().get("textarea").element as HTMLTextAreaElement).value).toBe("草稿")
+      expect((await liveApi.snapshot({ workspaceId })).tickets[0]?.scope).toBe("另一位用户的新范围")
+      expect(workerCalls).toHaveLength(0)
+    } finally {
+      await daemon.close()
+    }
+  })
+
+  it("E2E (isolated UI <-> real SuperAgentService): single ticket ID flows through Backlog create -> edit -> quote -> OA claim -> pause -> archive -> restore (stays paused, 0 dispatches) -> resume (1 dispatch)", async () => {
+    const { wrapper, liveApi, daemon, waitForUi, workerCalls } = await mountWithDaemon(async packet => ({
+      reason: "claim quoted backlog card for explicit execution request",
+      actions: [{ kind: "claim", ticketId: (packet.quote as { ticketId: string }).ticketId, prompt: String(packet.message) }],
+    }))
     try {
       await flushPromises()
       await nextTick()
@@ -583,7 +967,7 @@ describe("WorkspaceProgressBoard & Progress Lifecycle UI", () => {
       await wrapper.get("[data-board-backlog-new]").trigger("click")
       await nextTick()
       await wrapper.get("#board-new-title").setValue("端到端同卡事项")
-      await wrapper.get("#board-new-scope").setValue("初始想法")
+      expect(wrapper.get("[data-board-backlog-form]").findAll("input, textarea")).toHaveLength(1)
       await wrapper.get("[data-board-backlog-form]").trigger("submit")
       await flushPromises()
       await nextTick()
@@ -592,8 +976,25 @@ describe("WorkspaceProgressBoard & Progress Lifecycle UI", () => {
       const ticketId = backlogCards[0]!.attributes("data-board-card")!
       expect(workerCalls.length).toBe(0)
 
+      await backlogCards[0]!.get("[data-board-action='edit']").trigger("click")
+      const editor = backlogCards[0]!.get("[data-board-edit-form]")
+      await editor.get("input").setValue("端到端同卡事项（已编辑）")
+      await editor.trigger("submit")
+      await flushPromises()
+      expect(workerCalls).toHaveLength(0)
+      const created = (await liveApi.snapshot({ workspaceId: "ws-1" })).tickets[0]!
+      expect(created).toMatchObject({ id: ticketId, title: "端到端同卡事项（已编辑）", scope: "端到端同卡事项（已编辑）", stage: "backlog" })
+      await wrapper.get("[data-tickets-menu]").trigger("click")
+      await flushPromises()
+      const menuTitle = document.querySelector(`[data-sa-ticket-menu-title][data-sa-ticket-id="${ticketId}"]`)
+      expect(menuTitle?.textContent).toBe(created.title)
+      await wrapper.get("[data-tickets-menu]").trigger("click")
+      await flushPromises()
+      await wrapper.get("[data-progress-board-toggle]").trigger("click")
+      await flushPromises()
+
       // 2. Quote the Backlog card into composer, send clear instruction -> real OA claims the SAME ticket ID!
-      await backlogCards[0]!.get("[data-board-action='quote']").trigger("click")
+      await wrapper.get(`[data-board-card="${ticketId}"] [data-board-action="quote"]`).trigger("click")
       await nextTick()
       expect(wrapper.find("[data-composer-ticket-quote]").text()).toContain("端到端同卡事项")
       await liveApi.send({ workspaceId: "ws-1", messageId: "e2e-claim", text: "现在按具体错误提示实现它", quotedTicketId: ticketId })
@@ -616,7 +1017,7 @@ describe("WorkspaceProgressBoard & Progress Lifecycle UI", () => {
       expect(runningCard.exists()).toBe(true)
       expect(runningCard.find("[data-board-action='archive']").exists()).toBe(false)
 
-      // 3. Click 「暂停事项」 -> real daemon cancels turn -> card moves to 1/4 Paused zone!
+      // 3. Click 「暂停事项」 -> real daemon cancels turn -> card moves to Paused zone!
       await runningCard.get("[data-board-action='pause']").trigger("click")
       await waitForUi(async () => {
         const s = await liveApi.snapshot({ workspaceId: "ws-1" })
@@ -638,9 +1039,14 @@ describe("WorkspaceProgressBoard & Progress Lifecycle UI", () => {
       expect(wrapper.find(`[data-board-column='archived'] [data-board-card='${ticketId}']`).exists()).toBe(true)
       expect(wrapper.find(`[data-board-column='archived'] [data-board-card='${ticketId}'] [data-board-action='restore']`).exists()).toBe(true)
 
-      // 5. Restore archived card -> returns to 1/4 Paused zone with ZERO dispatches!
-      const afterArch = (await liveApi.snapshot({ workspaceId: "ws-1" })).tickets.find(t => t.id === ticketId)!
-      await liveApi.archiveTicket!({ workspaceId: "ws-1", ticketId, sessionId: afterArch.sessionId!, archived: false, operationId: "e2e-rest", expectedVersion: afterArch.stateVersion })
+      // 5. Restore archived card -> returns to Paused zone with ZERO dispatches!
+      await wrapper.get(`[data-board-card='${ticketId}'] [data-board-action='restore']`).trigger("click")
+      await flushPromises()
+      expect(document.querySelector("[data-board-card-details]")).toBeNull()
+      expect((await liveApi.snapshot({ workspaceId: "ws-1" })).tickets.find(t => t.id === ticketId)?.archiveState).toBe("archived")
+      const confirm = new DOMWrapper(document.body).get("[data-confirm-cancel]").element.closest('[role="dialog"]')!
+      await new DOMWrapper(confirm).findAll("button").find(button => button.text() === "恢复事项")!.trigger("click")
+      await flushPromises()
       window.dispatchEvent(new Event("online"))
       await flushPromises()
       await nextTick()

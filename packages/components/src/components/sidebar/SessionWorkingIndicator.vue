@@ -2,12 +2,13 @@
 import { Archive, Hand, LoaderCircle, ShieldCheck } from "@lucide/vue"
 import { computed } from "vue"
 import { useI18n } from "vue-i18n"
+import PendingReplyIcon from "../common/PendingReplyIcon.vue"
 import type { SessionActivity } from "../../services/agent-conversation.ts"
 
-const { state = "working" } = defineProps<{ state?: SessionActivity | "archiving" | false }>()
+const { state = "working" } = defineProps<{ workspace?: boolean; state?: SessionActivity | "pausing" | "archiving" | false }>()
 const { t } = useI18n()
 const label = computed(() => t(
-  state === "archiving"
+  state === "pausing" ? "superAgent.board.execState.pausing" : state === "archiving"
     ? "agent.archiving"
     : state === "permission"
       ? "agent.permissionRequired"
@@ -18,9 +19,10 @@ const label = computed(() => t(
 </script>
 
 <template>
-  <span
+  <PendingReplyIcon v-if="workspace && state === 'question'" data-session-working="question" />
+  <span v-else
     class="inline-flex shrink-0 items-center"
-    :class="state === 'permission' ? 'text-ui-warning' : 'text-ui-text-muted [.ui-nav-active_&]:text-current'"
+    :class="state === 'pausing' ? 'text-ui-accent' : state === 'permission' ? 'text-ui-warning' : 'text-ui-text-muted [.ui-nav-active_&]:text-current'"
     role="status"
     :title="label"
     :data-session-working="state"
@@ -28,7 +30,7 @@ const label = computed(() => t(
     <Archive v-if="state === 'archiving'" :size="14" :stroke-width="2" class="animate-pulse" aria-hidden="true" />
     <ShieldCheck v-else-if="state === 'permission'" :size="14" :stroke-width="2" class="animate-bounce" aria-hidden="true" />
     <Hand v-else-if="state === 'question'" :size="14" :stroke-width="2" class="animate-bounce" aria-hidden="true" />
-    <LoaderCircle v-else :size="14" :stroke-width="2" class="animate-spin" aria-hidden="true" />
+    <LoaderCircle v-else :size="14" :stroke-width="2" class="animate-spin motion-reduce:animate-none" aria-hidden="true" />
     <span class="sr-only">{{ label }}</span>
   </span>
 </template>

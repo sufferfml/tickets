@@ -4,16 +4,17 @@ import { useI18n } from "vue-i18n"
 import type { FileTarget } from "@deskfleet/client/files"
 import { agentResourceContextKey } from "../../services/agent-resources.ts"
 import type { AgentInput } from "@deskfleet/protocol/agent"
-import { isValidAccentSlot, type SuperAttachmentPreview, type SuperMessage, type SuperTicket } from "@deskfleet/protocol/super-agent"
+import { isValidAccentSlot, type SuperAttachmentPreview, type SuperMessage, type SuperTicket, type SuperTicketDeliveryRecord } from "@deskfleet/protocol/super-agent"
 import { useAccountSession } from "../../composables/useAccountSession.ts"
 import { resolveWorkspaceAgentDisplayName, useWorkspaceAgentDisplayName } from "../../composables/useWorkspaceAgentDisplayName.ts"
 import "../../styles/sa-ticket-accents.css"
+import { deliveryText } from "../../services/workspace-delivery.ts"
 import AgentContent from "./AgentContent.vue"
 import WorkspaceMessageAttachment from "./WorkspaceMessageAttachment.vue"
 import AgentMessageActions from "./AgentMessageActions.vue"
 import AgentUserMessage from "./AgentUserMessage.vue"
 
-const props = defineProps<{ message: SuperMessage; assistantName?: string; accentTickets?: readonly SuperTicket[]; resourceTarget?: FileTarget; readAttachment?: (id: string, index: number) => Promise<SuperAttachmentPreview>; animateSend: boolean; touch: boolean; canFork: boolean; forkDisabled: boolean; canLocatePrevious?: boolean }>()
+const props = defineProps<{ message: SuperMessage; delivery?: SuperTicketDeliveryRecord; assistantName?: string; accentTickets?: readonly SuperTicket[]; resourceTarget?: FileTarget; readAttachment?: (id: string, index: number) => Promise<SuperAttachmentPreview>; animateSend: boolean; touch: boolean; canFork: boolean; forkDisabled: boolean; canLocatePrevious?: boolean }>()
 const emit = defineEmits<{ quote: []; fork: []; avatarDblclick: []; locatePrevious: [] }>()
 const { t } = useI18n()
 const fallbackAssistantName = props.assistantName === undefined
@@ -25,10 +26,15 @@ const roleName = computed(() => {
     ? resolveWorkspaceAgentDisplayName(props.assistantName, t("superAgent.role.assistant"))
     : fallbackAssistantName!.value
 })
-provide(agentResourceContextKey, computed(() => props.resourceTarget && props.message.sessionId
+provide(agentResourceContextKey, computed(() => props.resourceTarget && props.message.sessionId && (props.message.role === "worker" || props.delivery)
   ? { target: props.resourceTarget, sessionId: props.message.sessionId } : undefined))
 const account = useAccountSession()
-const messageText = computed(() => props.message.adhdModeNotice ? t(`composer.completions.adhdMode.${props.message.adhdModeNotice}`) : props.message.text)
+const messageText = computed(() => {
+  if (props.message.adhdModeNotice) return t(`composer.completions.adhdMode.${props.message.adhdModeNotice}`)
+  return props.delivery
+    ? deliveryText(props.message.text, props.delivery, t("superAgent.delivery.evidence"), t("superAgent.delivery.checks"))
+    : props.message.text
+})
 const content = computed<AgentInput["content"]>(() => messageText.value ? [{ type: "text", text: messageText.value }] : [])
 const pastes = reactive(new Map<number, string>())
 watch([() => props.readAttachment, () => props.message.id], () => pastes.clear(), { flush: "sync" })
