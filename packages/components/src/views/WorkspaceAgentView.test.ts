@@ -1236,11 +1236,15 @@ test.each([false, true])("sets native mode and tool approval independently for n
   await choose("approval", "auto")
   expect(api.settings).toHaveBeenCalledTimes(1)
   await body.get('[data-confirm-cancel]').trigger("click")
-  await flushPromises()
+  await vi.waitFor(() => expect(body.find('[data-confirm-cancel]').exists()).toBe(false))
   expect(api.settings).toHaveBeenCalledTimes(1)
   await menu()
   await choose("approval", "auto")
-  const dialog = body.findAll('[role="dialog"]').find(item => item.find("[data-confirm-cancel]").exists())!
+  const dialog = await vi.waitFor(() => {
+    const confirm = body.get("[data-confirm-cancel]").element.closest('[role="dialog"]')
+    if (!confirm) throw new Error("Waiting for the approval confirmation dialog")
+    return new DOMWrapper(confirm)
+  })
   await dialog.findAll("button").find(b => b.text() === i18n.global.t("superAgent.autoApproval"))!.trigger("click")
   await flushPromises()
   expect(api.settings.mock.lastCall?.[0]).toEqual({ workspaceId: "A", workerAutoApprove: true })

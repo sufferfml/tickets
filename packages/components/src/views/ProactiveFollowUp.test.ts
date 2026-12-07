@@ -6,7 +6,7 @@ import { flushPromises, mount } from "@vue/test-utils"
 import { createPinia, disposePinia, setActivePinia } from "pinia"
 import { defineComponent, h } from "vue"
 import { createMemoryHistory, createRouter, RouterView } from "vue-router"
-import { afterEach, expect, test, vi } from "vitest"
+import { afterAll, afterEach, expect, test, vi } from "vitest"
 import type { SuperSnapshot } from "@deskfleet/protocol/super-agent"
 import * as accountSessionModule from "../composables/useAccountSession.ts"
 import { accountSessionKey, createAccountSession, type AccountSession } from "../composables/useAccountSession.ts"
@@ -40,6 +40,7 @@ const ConfigurationStub = defineComponent({
 })
 
 const cleanup: (() => void)[] = []
+afterAll(() => vi.dynamicImportSettled())
 afterEach(() => {
   for (const stop of cleanup.splice(0)) stop()
   useWorkspaceAgentMode().value = false
