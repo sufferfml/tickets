@@ -14,6 +14,7 @@ import ProjectProviderUsageMenu from "./ProjectProviderUsageMenu.vue"
 import BottomSheet from "../common/BottomSheet.vue"
 import ConfirmDialog from "../common/ConfirmDialog.vue"
 import ProviderIcon from "../common/ProviderIcon.vue"
+import UiScrollArea from "../common/UiScrollArea.vue"
 import UiDropdownMenu from "../common/UiDropdownMenu.vue"
 import { UiMenuItem, UiMenuRadioGroup, UiMenuRadioItem, UiMenuSeparator, UiMenuSub } from "../common/ui-menu.ts"
 

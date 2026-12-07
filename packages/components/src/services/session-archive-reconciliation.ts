@@ -1,5 +1,7 @@
 import type { AgentSignalingApi } from "@deskfleet/client/agent"
 import type { CatalogApi } from "@deskfleet/client/catalog"
+import type { SuperSnapshot } from "@deskfleet/protocol/super-agent"
+import type { useAgentSessionsStore } from "../stores/agent-sessions.ts"
 import type { AgentSessionRecord } from "@deskfleet/protocol/agent"
 import type { SessionActivity } from "./agent-conversation.ts"
 import { AgentClient } from "./agent-client.ts"
@@ -168,4 +170,23 @@ export async function fetchAuthoritativeSessionArchiveStates(
   }
 
   return undefined
+}
+
+export function reconcileSnapshotArchives(
+  value: SuperSnapshot,
+  authoritative: SuperSnapshot["sessionArchiveStates"],
+  agents: Pick<ReturnType<typeof useAgentSessionsStore>, "sessions" | "applyArchiveState" | "reconcileArchiveStates" | "reconcileSessionList">,
+) {
+  if (value.sessionArchiveStates) { agents.reconcileArchiveStates(value.sessionArchiveStates); return }
+  let needsReconcile = false
+  for (const ticket of value.tickets) {
+    if (!ticket.sessionId || !ticket.archiveState) continue
+    const known = authoritative?.[ticket.sessionId]
+    if (known) {
+      agents.applyArchiveState(ticket.sessionId, known.archiveState, known.lastEventSeq, known.working)
+    } else if (agents.sessions[ticket.sessionId]?.archiveState !== ticket.archiveState) {
+      needsReconcile = true
+    }
+  }
+  if (needsReconcile) void agents.reconcileSessionList()
 }

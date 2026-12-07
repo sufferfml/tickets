@@ -842,6 +842,7 @@ test("tickets menu colors only ticket title text in both active and expanded arc
     expect(summary.classList.contains("sa-ticket-accent")).toBe(false)
     expect(details.classList.contains("sa-ticket-accent")).toBe(false)
     expect(row.classList.contains("sa-ticket-accent")).toBe(false)
+    expect(!!summary.querySelector('[data-ticket-indicator="working"]')).toBe(isWorking)
     // Status is tone-coded from global theme tokens, never from the ticket's SA accent slot.
     const status = summary.querySelector<HTMLElement>("[data-ticket-status]")
     expect(status).toBeTruthy()

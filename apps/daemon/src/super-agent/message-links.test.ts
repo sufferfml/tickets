@@ -469,7 +469,7 @@ test("manual linkMessage to A and B does not dispatch; subsequent correct to C d
   const ticketC = snapInit.tickets.find(item => item.title === "执行重构")!
   assert.ok(ticketA.sessionId && ticketB.sessionId && ticketC.sessionId)
   for (const tk of [ticketA, ticketB, ticketC]) f.completeTurn(tk.sessionId!, `${tk.title} 初始完成`)
-  await waitFor(() => f.snap(service), s => s.tickets.every(item => item.status === undefined))
+  await waitFor(() => f.snap(service), s => [ticketA, ticketB, ticketC].every(ticket => s.messages.some(m => m.role === "worker" && m.workerEvent === "result" && m.ticketId === ticket.id)))
 
   // Send a user message that is answered directly without dispatching any Worker
   f.setRoute(async () => ({
@@ -851,10 +851,12 @@ test("cross-ticket quote preserves replyTo and honors chosen attribution (keep A
     }, actor),
     /Message ID already used for a different request/,
   )
+  await service.handle("_deskfleet/super-agent/createBacklogTicket", { workspaceId, requestId: "archivable", title: "Archive fixture" }, actor)
+  const archivable = (await f.snap(service)).tickets.find(ticket => ticket.title === "Archive fixture")!
   await service.handle("_deskfleet/super-agent/archiveTicket", {
     workspaceId,
-    ticketId: ticketB.id,
-    sessionId: ticketB.sessionId ?? null,
+    ticketId: archivable.id,
+    sessionId: null,
     archived: true,
     operationId: "op-arch-b",
   }, actor)
@@ -863,7 +865,7 @@ test("cross-ticket quote preserves replyTo and honors chosen attribution (keep A
       workspaceId,
       messageId: "u-archived-attr",
       text: "发给已归档事项",
-      attributionTicketId: ticketB.id,
+      attributionTicketId: archivable.id,
     }, actor),
     new RegExp(archivedTicketError.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")),
   )

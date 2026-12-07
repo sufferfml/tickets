@@ -118,6 +118,7 @@ describe.each([
         { path: "/schedules/:scheduleId?", name: "schedules", component: { template: "<div />" } },
         {
           path: "/settings",
+          name: "settings",
           component: SettingsView,
           children: [
             { path: "preferences", name: "settings-preferences", component: { template: "<div />" } },
@@ -146,7 +147,13 @@ describe.each([
     await flushPromises()
 
     expect(settingsWrapper.text()).toContain("Owner Agent")
-    expect(settingsWrapper.get('a[href="/settings/labs"]').classes()).toContain("[@media(pointer:coarse)]:min-h-11")
+    if (settingsWrapper.find("[data-mobile-settings]").exists()) {
+      await settingsWrapper.get("[data-settings-back]").trigger("click")
+      await flushPromises()
+      expect(settingsWrapper.get('a[href="/settings/labs"]').classes()).toContain("min-h-12.5")
+    } else {
+      expect(settingsWrapper.get('a[href="/settings/labs"]').classes()).toContain("[@media(pointer:coarse)]:min-h-11")
+    }
 
     // 2. New Session Defaults uses responsive full-width mobile selects and label-wrapped coarse touch radios.
     const defaultsWrapper = mount(NewSessionDefaultsSettings, {

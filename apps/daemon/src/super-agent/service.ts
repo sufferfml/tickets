@@ -2710,7 +2710,7 @@ export class SuperAgentService {
         : source.sendAttribution !== undefined
           ? (source.sendAttribution ?? undefined)
           : focus
-      if (room.messageLinks && Object.prototype.hasOwnProperty.call(room.messageLinks, source.id) && chosen.size > 0) {
+      if (source.sendAttribution === undefined && room.messageLinks && Object.prototype.hasOwnProperty.call(room.messageLinks, source.id) && chosen.size > 0) {
         for (const tid of chosen) appendMessageTicketLinks(room, [source.id], tid)
       }
       schedule.feedbackItems.push(...recordAppliedRouteFeedback({ room, source, focus: feedbackFocus, intents: schedule.intents, publicFeedback: decision.publicFeedback }))
