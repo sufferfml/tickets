@@ -376,6 +376,13 @@
       "assistant": "Owner Agent",
       "worker": "执行 Agent"
     },
+    "automation": {
+      "onboardingPrompt": "为当前工作区配置自动化交付：",
+      "useDefaults": "使用默认值",
+      "customize": "修改参数",
+      "defer": "暂不开启",
+      "resume": "继续交付"
+    },
     "empty": "和{name}聊聊",
     "acceptance": "最新验收要求 · {text}",
     "reference": "参考事项 · {name}",

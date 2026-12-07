@@ -23,6 +23,7 @@ import { captureCentralRequestError, initializeErrorReporting } from "@deskfleet
 import { installVitePreloadRecovery } from "@deskfleet/components/services/module-recovery.ts"
 import { watch } from "vue"
 import { capacitorClientOptions } from "./capacitor-auth.ts"
+import { applyIosInterfaceTextScale } from "./interface-text-scale.ts"
 import { syncIosKeyboardInset } from "./ios-keyboard.ts"
 import { listenForNativeBackground, listenForNativeResume } from "./native-resume.ts"
 import "virtual:uno.css"
@@ -47,7 +48,7 @@ if (Capacitor.getPlatform() === "ios") {
   syncIosKeyboardInset(Keyboard)
   adapter.remoteWorkspaceAgent = true
   adapter.setInterfaceTextScale = percent => {
-    document.documentElement.style.setProperty("-webkit-text-size-adjust", `${percent}%`)
+    applyIosInterfaceTextScale(percent)
   }
   adapter.outlineAudio = createCapacitorOutlineAudioApi()
 }

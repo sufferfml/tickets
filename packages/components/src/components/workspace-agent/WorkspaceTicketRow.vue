@@ -22,6 +22,7 @@ import "../../styles/sa-ticket-accents.css"
  * click targets for pointer or assistive-technology users.
  */
 const props = defineProps<{
+  resumeAutomation?: (params: { runId: string; ticketId: string }) => Promise<boolean>
   supportsBoard?: boolean
   updateBacklog?: (edit: BacklogEdit) => Promise<boolean>
   error?: string
@@ -136,10 +137,10 @@ const progress = computed(() => {
               <span data-ticket-automation-phase>automation · {{ ticket.automation.phase }}</span>
               <span data-ticket-automation-rounds class="text-ui-text-muted">fix {{ ticket.automation.fixRoundsUsed }}/{{ ticket.automation.maxFixRounds }}</span>
             </div>
-            <p v-if="ticket.automation.candidateSnapshot" data-ticket-automation-snapshot class="m-0 select-text font-mono text-[11px] text-ui-text-muted">
+            <p v-if="ticket.automation.candidateSnapshot" data-ticket-automation-snapshot class="m-0 select-text break-words font-mono text-[11px] text-ui-text-muted">
               {{ ticket.automation.candidateSnapshot.snapshotId }} ({{ ticket.automation.candidateSnapshot.mode }} · tree {{ ticket.automation.candidateSnapshot.treeId.slice(0, 12) }})
             </p>
-            <p v-if="ticket.automation.tracks" data-ticket-automation-tracks class="m-0 text-[11px] text-ui-text-muted">
+            <p v-if="ticket.automation.tracks" data-ticket-automation-tracks class="m-0 break-words text-[11px] text-ui-text-muted">
               build={{ ticket.automation.tracks.build }} · install={{ ticket.automation.tracks.install }} · launch={{ ticket.automation.tracks.launch }} · functional={{ ticket.automation.tracks.functional }}
             </p>
             <ul v-if="ticket.automation.remainingBlockers?.length" data-ticket-automation-blockers class="m-0 list-disc pl-4 text-[11px] text-ui-danger">
@@ -149,6 +150,7 @@ const progress = computed(() => {
               <li v-for="pending in ticket.automation.pendingItems" :key="pending.id">[{{ pending.category }}] {{ pending.reason }}</li>
             </ul>
             <p v-if="ticket.automation.evidenceDir" data-ticket-automation-evidence class="m-0 select-text break-all font-mono text-[11px] text-ui-text-muted">{{ ticket.automation.evidenceDir }}</p>
+            <UiButton v-if="ticket.automation.phase === 'timed_out' && resumeAutomation" type="button" size="sm" data-ticket-automation-resume :class="touch && 'min-h-11'" :disabled="busy" @click="resumeAutomation({ runId: ticket.automation.runId, ticketId: ticket.id })">{{ t("superAgent.automation.resume") }}</UiButton>
           </div>
           <div v-if="runs?.length" data-ticket-linked-runs class="mt-0.5 flex flex-col gap-1 border-t border-ui-border pt-2">
             <span class="text-[11px] font-medium text-ui-text-faint">{{ t("superAgent.followUp.linkedRuns") }}</span>

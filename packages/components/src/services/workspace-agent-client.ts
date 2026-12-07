@@ -1,6 +1,7 @@
 import type { AgentSignalingApi } from "@deskfleet/client/agent"
 import type { SuperAgentApi, SuperFeedbackHandle } from "@deskfleet/client/desktop-api"
 import type {
+  AutomationDrainStatus,
   FollowUpAuthReceipt, FollowUpRunsPage, FollowUpSourceRecord, FollowUpSourcesResponse,
   SuperFeedbackProcessParams, SuperFeedbackProcessResult, SuperFeedbackPush,
   SuperFeedbackSubscribeParams, SuperFeedbackSubscribeResult,
@@ -86,6 +87,10 @@ export function createWorkspaceAgentClient(signaling: AgentSignalingApi, availab
     feedbackProcess: (params: SuperFeedbackProcessParams) => call<SuperFeedbackProcessResult>("feedbackProcess", params),
     summary: () => call<SuperMachineSummary>("summary", {}),
     markRead: (params: SuperMarkReadParams) => call<SuperWorkspaceSummary>("markRead", params),
+    automationConfigure: params => call("automationConfigure", params),
+    automationRun: params => call("automationRun", params),
+    automationResume: params => call("automationResume", params),
+    automationDrain: params => call<AutomationDrainStatus>("automationDrain", params),
   }
   return { api, close: () => { feedbackListeners.clear(); client.close() } }
 }

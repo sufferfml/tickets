@@ -269,7 +269,7 @@ async function organize(group?: SuperHistoryGroup) {
           type="text"
           name="super-agent-display-name"
           data-super-agent-display-name
-          class="ui-input w-56 max-w-full"
+          class="ui-input w-full max-w-full sm:w-56"
           :placeholder="t('superAgent.role.assistant')"
           :maxlength="MAX_WORKSPACE_AGENT_DISPLAY_NAME_LENGTH"
           autocomplete="off"
@@ -310,7 +310,7 @@ async function organize(group?: SuperHistoryGroup) {
         <p v-if="groups?.length === 0" role="status" class="mx-4 mb-3 text-sm text-ui-text-muted">{{ t("superAgent.mode.empty") }}</p>
         <SettingsRow v-for="group in groups" :key="key(group)" :label="group.paths.join(' · ')">
           <template #description>{{ t("superAgent.mode.count", { count: group.sessionIds.length }) }}</template>
-          <UiSelect v-if="group.projects.length" :model-value="choice(group)" :options="group.projects.map(p => ({ value: p.id, label: group.projects.filter(other => other.name === p.name).length > 1 ? p.name + ' (' + p.id + ')' : p.name }))" :placeholder="t('superAgent.mode.choose')" :aria-label="t('superAgent.mode.choose')" :disabled="busy" @update:model-value="selected[key(group)] = $event" />
+          <UiSelect v-if="group.projects.length" class="min-w-40 max-w-full" :model-value="choice(group)" :options="group.projects.map(p => ({ value: p.id, label: group.projects.filter(other => other.name === p.name).length > 1 ? p.name + ' (' + p.id + ')' : p.name }))" :placeholder="t('superAgent.mode.choose')" :aria-label="t('superAgent.mode.choose')" :disabled="busy" @update:model-value="selected[key(group)] = $event" />
           <UiButton size="sm" :disabled="busy || (!!group.projects.length && !choice(group))" @click="organize(group)">{{ t(group.projects.length ? "superAgent.mode.assign" : "superAgent.mode.create") }}</UiButton>
         </SettingsRow>
         <p v-if="error" role="alert" class="mx-4 mb-3 text-sm text-ui-danger">{{ error }}</p>

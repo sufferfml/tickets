@@ -276,34 +276,36 @@ function selectOnTouch(role: Role, row: Row, event: Event) {
     />
   </UiDropdownMenu>
   <BottomSheet v-if="touch" :open="open" :title="t('superAgent.projectModels')" @close="open = false">
-    <div data-project-model-menu class="flex flex-col gap-3 px-4 pb-4">
-      <fieldset v-for="group in groups" :key="group.role" class="m-0 min-w-0 border-0 border-b border-solid border-ui-border px-0 pb-2 last:border-b-0">
-        <legend class="sr-only">{{ group.rows[0]!.label }}</legend>
-        <label v-for="row in group.rows" :key="row.field" class="relative flex min-h-11 items-center gap-3 border-b border-ui-border px-1 py-2 text-sm last:border-b-0">
-          <span class="shrink-0">{{ row.label }}</span>
-          <span aria-hidden="true" class="ml-auto min-w-0 truncate text-ui-text-muted">{{ label(row) }}</span>
-          <ChevronDown :size="15" class="shrink-0 text-ui-text-muted" aria-hidden="true" />
-          <select :aria-label="row.label" :data-project-model-row="group.role + '-' + row.field" :disabled="busy || row.disabled || !row.choices.some(choice => !choice.disabledReason)" class="absolute inset-0 h-full w-full opacity-0" @change="selectOnTouch(group.role, row, $event)">
-            <option v-if="!row.choices.some(choice => choice.id === (row.value ?? ''))" :value="row.value ?? ''" selected disabled>{{ label(row) }}</option>
-            <option v-for="choice in row.choices" :key="choice.id" :value="choice.id" :selected="choice.id === (row.value ?? '')" :disabled="!!choice.disabledReason">{{ choice.name }}{{ choice.disabledReason ? ' · ' + choice.disabledReason : '' }}</option>
-          </select>
-        </label>
-        <button v-if="isAntigravity(group.role)" type="button" class="ui-text-button min-h-11 text-ui-accent" :data-project-periodic-table="group.role" :disabled="busy || group.rows.find(row => row.field === 'model')?.disabled" @click="showTable(group.role)">{{ t("composer.geminiPeriodicTable.trigger") }}</button>
-        <button v-if="!group.rows[0]!.choices.some(choice => !choice.disabledReason)" type="button" class="ui-text-button min-h-11 text-ui-accent" @click="open = false; router.push({ name: 'settings-agents' })">{{ t("providers.manage") }}</button>
-      </fieldset>
-      <ProjectProviderUsageMenu
-        :targets="usageTargets"
-        :open="active === 'usage'"
-        :prefetch="open"
-        touch
-        @update:open="toggle('usage', $event)"
-      />
-      <p v-if="loading" role="status" class="m-0 text-sm text-ui-text-muted">{{ t("composer.loadingConfiguration") }}</p>
-      <div v-if="error" role="alert" class="break-words text-sm text-ui-danger">
-        {{ error }} <button type="button" class="ui-text-button min-h-11 text-ui-accent" @click="epoch++">{{ t("composer.reloadConfiguration") }}</button>
+    <UiScrollArea :focusable="false" fade-size="sm" class="min-h-0 flex-1" viewport-class="overscroll-contain" content-class="px-4 pb-4">
+      <div data-project-model-menu class="flex flex-col gap-3">
+        <fieldset v-for="group in groups" :key="group.role" class="m-0 min-w-0 border-0 border-b border-solid border-ui-border px-0 pb-2 last:border-b-0">
+          <legend class="sr-only">{{ group.rows[0]!.label }}</legend>
+          <label v-for="row in group.rows" :key="row.field" class="relative flex min-h-11 items-center gap-3 border-b border-ui-border px-1 py-2 text-sm last:border-b-0">
+            <span class="shrink-0">{{ row.label }}</span>
+            <span aria-hidden="true" class="ml-auto min-w-0 truncate text-ui-text-muted">{{ label(row) }}</span>
+            <ChevronDown :size="15" class="shrink-0 text-ui-text-muted" aria-hidden="true" />
+            <select :aria-label="row.label" :data-project-model-row="group.role + '-' + row.field" :disabled="busy || row.disabled || !row.choices.some(choice => !choice.disabledReason)" class="absolute inset-0 h-full w-full opacity-0" @change="selectOnTouch(group.role, row, $event)">
+              <option v-if="!row.choices.some(choice => choice.id === (row.value ?? ''))" :value="row.value ?? ''" selected disabled>{{ label(row) }}</option>
+              <option v-for="choice in row.choices" :key="choice.id" :value="choice.id" :selected="choice.id === (row.value ?? '')" :disabled="!!choice.disabledReason">{{ choice.name }}{{ choice.disabledReason ? ' · ' + choice.disabledReason : '' }}</option>
+            </select>
+          </label>
+          <button v-if="isAntigravity(group.role)" type="button" class="ui-text-button min-h-11 text-ui-accent" :data-project-periodic-table="group.role" :disabled="busy || group.rows.find(row => row.field === 'model')?.disabled" @click="showTable(group.role)">{{ t("composer.geminiPeriodicTable.trigger") }}</button>
+          <button v-if="!group.rows[0]!.choices.some(choice => !choice.disabledReason)" type="button" class="ui-text-button min-h-11 text-ui-accent" @click="open = false; router.push({ name: 'settings-agents' })">{{ t("providers.manage") }}</button>
+        </fieldset>
+        <ProjectProviderUsageMenu
+          :targets="usageTargets"
+          :open="active === 'usage'"
+          :prefetch="open"
+          touch
+          @update:open="toggle('usage', $event)"
+        />
+        <p v-if="loading" role="status" class="m-0 text-sm text-ui-text-muted">{{ t("composer.loadingConfiguration") }}</p>
+        <div v-if="error" role="alert" class="break-words text-sm text-ui-danger">
+          {{ error }} <button type="button" class="ui-text-button min-h-11 text-ui-accent" @click="epoch++">{{ t("composer.reloadConfiguration") }}</button>
+        </div>
+        <p v-if="saveError" role="alert" class="m-0 break-words text-sm text-ui-danger">{{ saveError }}</p>
       </div>
-      <p v-if="saveError" role="alert" class="m-0 break-words text-sm text-ui-danger">{{ saveError }}</p>
-    </div>
+    </UiScrollArea>
   </BottomSheet>
   <ConfirmDialog v-if="confirmAutoApprove" :title="t('superAgent.confirmAutoApproval')" :description="t('superAgent.autoApprovalScope')"
     :confirm-label="t('superAgent.autoApproval')" :confirm="enableAutoApprove" @close="confirmAutoApprove = false" />

@@ -92,7 +92,7 @@ const offlineMachine = computed(() => {
   }
   return undefined
 })
-const { snapshot, draft, attachments, mentions, missingAttachments, discardMissing, error, sending, saving, refresh, canRefresh, commandMenu, canSendPlain, send, retry, correct, linkMessage, createTicket, createBacklogTicket, updateBacklogTicket, pauseTicket, resumeTicket, retryTicketDispatch, saveSettings, stop, localStops, archiveTicket, archiveFollowUpRun, feedbackMap, loadProcess, hasExistingDraft, reEdit, hasStashedDraft, isReEditModified, beginReEdit, hydrateReEditImagePreview, cancelReEdit, manuallyFoldedIds, foldStoppedTurn, unfoldStoppedTurn } = useWorkspaceConversation(
+const { snapshot, draft, attachments, mentions, missingAttachments, discardMissing, error, sending, saving, refresh, canRefresh, commandMenu, canSendPlain, send, retry, correct, linkMessage, createTicket, createBacklogTicket, updateBacklogTicket, pauseTicket, resumeTicket, retryTicketDispatch, saveSettings, configureAutomation, resumeAutomation, stop, localStops, archiveTicket, archiveFollowUpRun, feedbackMap, loadProcess, hasExistingDraft, reEdit, hasStashedDraft, isReEditModified, beginReEdit, hydrateReEditImagePreview, cancelReEdit, manuallyFoldedIds, foldStoppedTurn, unfoldStoppedTurn } = useWorkspaceConversation(
   props.api,
   props.workspaceId,
   goToProject,
@@ -809,6 +809,10 @@ watch(attachmentScope, () => {
 const transcriptRevision = computed(() => `${displayedRows.value.length}:${displayedRows.value.at(-1)?.message.id ?? ""}:${messages.value.length}`)
 function handlePaneScroll() { updateWorkspaceOutline(); scanViewportRead() }
 function quote(message: Pick<SuperMessage, "id">) { draft.replyTo = message.id; editor.value?.focus() }
+function customizeAutomationOnboarding() {
+  draft.text = "/automation configure maxFixRounds=3 "
+  editor.value?.focus(true)
+}
 async function submit() { if (!focusedTicket.value) stickToBottom.value = true; await send() }
 function supportsFork(sessionId: string) {
   const session = agents.sessions[sessionId]
@@ -872,6 +876,7 @@ function hasVisibleFeedbackGroup(row: WorkspaceRow): boolean {
         <PopoverPortal>
           <PopoverContent :as="SpringSurface" align="end" :side-offset="6" :collision-padding="8" :aria-label="t('superAgent.ticketList')" class="ui-menu z-50 w-96 max-w-[calc(100vw-1rem)] max-h-[min(60dvh,var(--reka-popover-content-available-height))] overflow-y-auto overscroll-contain p-3">
             <WorkspaceTicketPanel
+              :resume-automation="props.api.automationResume && !offlineMachine ? resumeAutomation : undefined"
               :supports-board="snapshot?.supportsProgressBoard"
               :update-backlog="snapshot?.supportsTicketBoardActions && props.api.updateBacklogTicket ? updateBacklogTicket : undefined"
               :active-tickets="activeTickets"
@@ -926,6 +931,14 @@ function hasVisibleFeedbackGroup(row: WorkspaceRow): boolean {
   <div v-if="needsFollowUpConsent" data-follow-up-consent-banner role="region" class="mx-auto flex w-full max-w-3xl shrink-0 flex-wrap items-center justify-between gap-2 border-b border-ui-border px-6 py-2.5 text-xs">
     <span class="text-ui-text-muted">{{ pendingAuthScheduleCount > 0 ? t("superAgent.followUp.pendingAuthPrompt", { machine: machineName, count: pendingAuthScheduleCount }, pendingAuthScheduleCount) : t("superAgent.followUp.consentPrompt", { machine: machineName }) }}</span>
     <UiButton type="button" size="sm" variant="primary" data-follow-up-consent-enable :loading="followUpBusy" @click="consentBackgroundFollowUp">{{ t("superAgent.followUp.takeoverAllLabel") }}</UiButton>
+  </div>
+  <div v-if="snapshot?.automation?.pendingOnboarding && !offlineMachine" data-automation-onboarding-banner role="region" class="mx-auto flex w-full max-w-3xl shrink-0 flex-wrap items-center justify-between gap-2 border-b border-ui-border px-6 py-2.5 text-xs">
+    <span class="min-w-0 text-ui-text-muted">{{ t("superAgent.automation.onboardingPrompt") }}<template v-if="snapshot.automation.projectKey"> ({{ snapshot.automation.projectKey }})</template></span>
+    <div class="flex flex-wrap items-center gap-2">
+      <UiButton v-if="props.api.automationConfigure" type="button" size="sm" variant="primary" data-automation-onboard-choice="use_defaults" :class="touchWorkspace && 'min-h-11'" :disabled="busy" @click="configureAutomation('use_defaults')">{{ t("superAgent.automation.useDefaults") }}</UiButton>
+      <UiButton type="button" size="sm" data-automation-onboard-choice="customize" :class="touchWorkspace && 'min-h-11'" :disabled="busy" @click="customizeAutomationOnboarding">{{ t("superAgent.automation.customize") }}</UiButton>
+      <UiButton v-if="props.api.automationConfigure" type="button" size="sm" variant="ghost" data-automation-onboard-choice="defer" :class="touchWorkspace && 'min-h-11'" :disabled="busy" @click="configureAutomation('defer')">{{ t("superAgent.automation.defer") }}</UiButton>
+    </div>
   </div>
   <div v-if="focusedTicket" data-ticket-focus-banner :data-focused-ticket-id="focusedTicket.id" role="region" :aria-label="t('superAgent.focusing', { name: focusedTicket.title })" class="mx-auto flex w-full max-w-3xl shrink-0 items-center justify-between gap-3 border-b border-ui-border bg-ui-canvas/95 px-6 py-2 text-xs">
     <span class="min-w-0 truncate font-medium text-ui-text">{{ t('superAgent.focusing', { name: focusedTicket.title }) }}</span>

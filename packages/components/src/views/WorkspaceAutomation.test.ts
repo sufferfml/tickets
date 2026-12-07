@@ -5,7 +5,9 @@ import { expect, test, vi } from "vitest"
 import { nextTick } from "vue"
 import { createMemoryHistory, createRouter } from "vue-router"
 import type { DeskfleetDesktopApi } from "@deskfleet/client/desktop-api"
+import { getClient } from "@deskfleet/client/platform"
 import type { SuperSnapshot } from "@deskfleet/protocol/super-agent"
+import { platformClientKey } from "../composables/usePlatformClient.ts"
 import { i18n } from "../i18n/index.ts"
 import WorkspaceAgentView from "./WorkspaceAgentView.vue"
 
@@ -139,6 +141,128 @@ test("WorkspaceAgentView offers built-in /automation and $automation and renders
   expect(panel?.querySelector("[data-ticket-automation-tracks]")?.textContent).toContain("install=pending_verification")
   expect(panel?.querySelector("[data-ticket-automation-pending]")?.textContent).toContain("missing_authorization")
   expect(panel?.querySelector("[data-ticket-automation-evidence]")?.textContent).toContain("/tmp/evidence/auto-demo1-r1")
+
+  wrapper.unmount()
+})
+
+test("touch WorkspaceAgentView provides tappable automation onboarding, resume control, and scrollable project model sheet", async () => {
+  const workspaceId = "ws-auto-ios"
+  const pendingSnap: SuperSnapshot = {
+    workspaceId,
+    provider: "codex",
+    coordinator: "claude-code",
+    coordinatorProviders: [{ id: "claude-code", name: "Claude Code" }, { id: "codex", name: "Codex" }],
+    workerProviders: [{ id: "claude-code", name: "Claude Code" }, { id: "codex", name: "Codex" }],
+    supportsAutomationSkill: true,
+    automation: {
+      configured: false,
+      status: "unconfigured",
+      projectKey: "deskfleet-sa",
+      pendingOnboarding: true,
+    },
+    messages: [],
+    tickets: [{
+      id: "ticket-timeout-1",
+      title: "Timed out delivery",
+      scope: "Deliver iOS OA update",
+      summary: "Timed out during acceptance",
+      provider: "codex",
+      automation: {
+        runId: "auto-timeout-1",
+        phase: "timed_out",
+        fixRoundsUsed: 1,
+        maxFixRounds: 3,
+        remainingBlockerCount: 0,
+        updatedAt: "2026-12-02T00:00:00.000Z",
+      },
+      updatedAt: "2026-12-02T00:00:00.000Z",
+    }],
+  }
+  const configuredSnap: SuperSnapshot = {
+    ...pendingSnap,
+    automation: {
+      configured: true,
+      status: "enabled",
+      projectKey: "deskfleet-sa",
+      pendingOnboarding: false,
+    },
+  }
+  const resumedSnap: SuperSnapshot = {
+    ...configuredSnap,
+    tickets: [{
+      ...configuredSnap.tickets[0]!,
+      automation: {
+        ...configuredSnap.tickets[0]!.automation!,
+        phase: "running_checks",
+      },
+    }],
+  }
+
+  const automationConfigure = vi.fn(async () => configuredSnap)
+  const automationResume = vi.fn(async () => resumedSnap)
+  const api: NonNullable<DeskfleetDesktopApi["superAgent"]> = {
+    snapshot: vi.fn(async () => pendingSnap),
+    send: vi.fn(async () => pendingSnap),
+    correct: vi.fn(async () => pendingSnap),
+    settings: vi.fn(async () => pendingSnap),
+    automationConfigure,
+    automationResume,
+  }
+
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: "/", name: "home", component: { template: "<div />" } },
+      { path: "/workspace/:workspaceId", name: "workspace-agent", component: WorkspaceAgentView },
+      { path: "/session/:sessionId", name: "session", component: { template: "<div />" } },
+    ],
+  })
+  await router.push(`/workspace/${workspaceId}`)
+  await router.isReady()
+
+  const touchHost = { ...getClient(), platform: "web" as const, mobile: true, remoteWorkspaceAgent: true }
+  const wrapper = mount(WorkspaceAgentView, {
+    props: { api, workspaceId },
+    attachTo: document.body,
+    global: {
+      plugins: [createPinia(), router, i18n],
+      provide: { [platformClientKey as symbol]: touchHost },
+    },
+  })
+  await flush()
+
+  // 1. Onboarding quick actions appear with 44pt touch height.
+  const banner = wrapper.get("[data-automation-onboarding-banner]")
+  const customizeBtn = banner.get('[data-automation-onboard-choice="customize"]')
+  const useDefaultsBtn = banner.get('[data-automation-onboard-choice="use_defaults"]')
+  expect(useDefaultsBtn.classes()).toContain("min-h-11")
+  expect(customizeBtn.classes()).toContain("min-h-11")
+
+  await customizeBtn.trigger("click")
+  await flush()
+  expect(wrapper.get<HTMLTextAreaElement>("textarea").element.value).toContain("/automation configure")
+
+  await useDefaultsBtn.trigger("click")
+  await flush()
+  expect(automationConfigure).toHaveBeenCalledWith({ workspaceId, choice: "use_defaults" })
+  expect(wrapper.find("[data-automation-onboarding-banner]").exists()).toBe(false)
+
+  // 2. Timed-out ticket exposes touch-sized resume button.
+  await wrapper.get("[data-tickets-menu]").trigger("click")
+  await flush()
+  const resumeBtn = document.body.querySelector<HTMLButtonElement>("[data-ticket-automation-resume]")
+  expect(resumeBtn).not.toBeNull()
+  expect(resumeBtn?.className).toContain("min-h-11")
+  resumeBtn?.click()
+  await flush()
+  expect(automationResume).toHaveBeenCalledWith({ workspaceId, runId: "auto-timeout-1", ticketId: "ticket-timeout-1" })
+
+  // 3. Touch ProjectModelMenu opens inside a scrollable UiScrollArea inside BottomSheet.
+  await wrapper.get("[data-project-model-trigger]").trigger("click")
+  await flush()
+  const modelMenu = document.body.querySelector("[data-project-model-menu]")
+  expect(modelMenu).not.toBeNull()
+  expect(modelMenu?.closest("[data-ui-scroll-area]")).not.toBeNull()
 
   wrapper.unmount()
 })

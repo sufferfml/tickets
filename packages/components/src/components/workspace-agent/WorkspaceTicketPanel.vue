@@ -20,6 +20,7 @@ import WorkspaceTicketRow from "./WorkspaceTicketRow.vue"
  * body serves the header popover and the docked rail, so the two can never drift.
  */
 defineProps<{
+  resumeAutomation?: (params: { runId: string; ticketId: string }) => Promise<boolean>
   supportsBoard?: boolean
   updateBacklog?: (edit: BacklogEdit) => Promise<boolean>
   activeTickets: readonly SuperTicket[]
@@ -71,6 +72,7 @@ function runSessionTo(run: FollowUpRunRecord, sessionRoute: (id: string) => Rout
   <div class="flex flex-col gap-1" :class="touch && 'workspace-ticket-panel-touch'">
     <section v-if="activeTickets.length" :aria-label="t('superAgent.ticketList')">
       <WorkspaceTicketRow
+        :resume-automation="resumeAutomation"
         v-for="ticket in activeTickets"
         :key="ticket.id"
         :ticket="ticket"
@@ -122,6 +124,7 @@ function runSessionTo(run: FollowUpRunRecord, sessionRoute: (id: string) => Rout
       <div class="flex flex-col gap-1 pt-0.5">
         <template v-for="entry in archivedEntries" :key="`${entry.kind}:${entry.id}`">
           <WorkspaceTicketRow
+            :resume-automation="resumeAutomation"
             v-if="entry.kind === 'ticket'"
             :ticket="entry.ticket"
             archived

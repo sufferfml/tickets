@@ -495,7 +495,7 @@ async function clearAllDefaults(): Promise<void> {
               <span>{{ t("sessionDefaults.coordinator.description") }}</span>
               <span v-if="coordinatorCatalogError" class="mt-1 block text-xs text-ui-danger">{{ coordinatorCatalogError }}</span>
             </template>
-            <div class="flex flex-wrap items-center gap-2">
+            <div class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
               <UiSelect
                 :model-value="coordinatorProvider"
                 :options="providerOptions"
@@ -504,7 +504,7 @@ async function clearAllDefaults(): Promise<void> {
                 data-defaults-coordinator-provider
                 :aria-label="t('sessionDefaults.coordinator.providerLabel')"
                 aria-describedby="defaults-coordinator-desc"
-                class="w-44"
+                class="w-full max-w-full sm:min-w-44 sm:w-auto"
                 @update:model-value="onCoordinatorProviderChange"
               />
               <UiSelect
@@ -515,7 +515,7 @@ async function clearAllDefaults(): Promise<void> {
                 name="coordinatorModel"
                 data-defaults-coordinator-model
                 :aria-label="t('sessionDefaults.coordinator.modelLabel')"
-                class="w-44"
+                class="w-full max-w-full sm:min-w-44 sm:w-auto"
                 @update:model-value="onCoordinatorModelChange"
               />
               <UiSelect
@@ -526,7 +526,7 @@ async function clearAllDefaults(): Promise<void> {
                 name="coordinatorEffort"
                 data-defaults-coordinator-effort
                 :aria-label="t('sessionDefaults.coordinator.effortLabel')"
-                class="w-36"
+                class="w-full max-w-full sm:min-w-36 sm:w-auto"
                 @update:model-value="coordinatorEffort = $event; saveError = ''; saveStatus = ''"
               />
             </div>
@@ -545,7 +545,7 @@ async function clearAllDefaults(): Promise<void> {
               <span>{{ t("sessionDefaults.executor.description") }}</span>
               <span v-if="executorCatalogError" class="mt-1 block text-xs text-ui-danger">{{ executorCatalogError }}</span>
             </template>
-            <div class="flex flex-wrap items-center gap-2">
+            <div class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
               <UiSelect
                 :model-value="executorProvider"
                 :options="providerOptions"
@@ -554,7 +554,7 @@ async function clearAllDefaults(): Promise<void> {
                 data-defaults-executor-provider
                 :aria-label="t('sessionDefaults.executor.providerLabel')"
                 aria-describedby="defaults-executor-desc"
-                class="w-44"
+                class="w-full max-w-full sm:min-w-44 sm:w-auto"
                 @update:model-value="onExecutorProviderChange"
               />
               <UiSelect
@@ -565,7 +565,7 @@ async function clearAllDefaults(): Promise<void> {
                 name="executorModel"
                 data-defaults-executor-model
                 :aria-label="t('sessionDefaults.executor.modelLabel')"
-                class="w-44"
+                class="w-full max-w-full sm:min-w-44 sm:w-auto"
                 @update:model-value="onExecutorModelChange"
               />
               <UiSelect
@@ -576,7 +576,7 @@ async function clearAllDefaults(): Promise<void> {
                 name="executorEffort"
                 data-defaults-executor-effort
                 :aria-label="t('sessionDefaults.executor.effortLabel')"
-                class="w-36"
+                class="w-full max-w-full sm:min-w-36 sm:w-auto"
                 @update:model-value="executorEffort = $event; saveError = ''; saveStatus = ''"
               />
             </div>
@@ -598,7 +598,7 @@ async function clearAllDefaults(): Promise<void> {
                 {{ t("sessionDefaults.permissionMode.noneSupported") }}
               </span>
             </template>
-            <div class="flex flex-wrap items-center gap-2">
+            <div class="flex w-full flex-wrap items-center gap-2 sm:w-auto">
               <UiSelect
                 :model-value="permissionModeProvider"
                 :options="providerOptions"
@@ -606,7 +606,7 @@ async function clearAllDefaults(): Promise<void> {
                 name="permissionModeProvider"
                 data-defaults-mode-provider
                 :aria-label="t('sessionDefaults.permissionMode.providerLabel')"
-                class="w-44"
+                class="w-full max-w-full sm:min-w-44 sm:w-auto"
                 @update:model-value="onPermissionModeProviderChange"
               />
               <UiSelect
@@ -617,7 +617,7 @@ async function clearAllDefaults(): Promise<void> {
                 data-defaults-permission-mode
                 :aria-label="t('sessionDefaults.permissionMode.modeLabel')"
                 aria-describedby="defaults-permission-mode-desc"
-                class="w-44"
+                class="w-full max-w-full sm:min-w-44 sm:w-auto"
                 @update:model-value="permissionMode = $event; saveError = ''; saveStatus = ''"
               />
             </div>
@@ -636,7 +636,7 @@ async function clearAllDefaults(): Promise<void> {
               <span>{{ t("sessionDefaults.toolApproval.description") }}</span>
             </template>
             <div class="flex flex-wrap items-center gap-4" role="radiogroup" aria-labelledby="defaults-tool-approval-label" aria-describedby="defaults-tool-approval-desc">
-              <div class="inline-flex items-center gap-2">
+              <label for="defaults-tool-approval-manual" class="inline-flex cursor-pointer items-center gap-2 text-[13px] text-ui-text [@media(pointer:coarse)]:min-h-11">
                 <input
                   id="defaults-tool-approval-manual"
                   v-model="toolApproval"
@@ -648,11 +648,9 @@ async function clearAllDefaults(): Promise<void> {
                   class="h-4 w-4 accent-[var(--ui-color-accent)]"
                   @change="saveError = ''; saveStatus = ''"
                 >
-                <label for="defaults-tool-approval-manual" class="cursor-pointer text-[13px] text-ui-text">
-                  {{ t("superAgent.manualApproval") }}
-                </label>
-              </div>
-              <div class="inline-flex items-center gap-2">
+                <span>{{ t("superAgent.manualApproval") }}</span>
+              </label>
+              <label for="defaults-tool-approval-auto" class="inline-flex cursor-pointer items-center gap-2 text-[13px] text-ui-text [@media(pointer:coarse)]:min-h-11">
                 <input
                   id="defaults-tool-approval-auto"
                   v-model="toolApproval"
@@ -664,10 +662,8 @@ async function clearAllDefaults(): Promise<void> {
                   class="h-4 w-4 accent-[var(--ui-color-accent)]"
                   @change="saveError = ''; saveStatus = ''"
                 >
-                <label for="defaults-tool-approval-auto" class="cursor-pointer text-[13px] text-ui-text">
-                  {{ t("superAgent.autoApproval") }}
-                </label>
-              </div>
+                <span>{{ t("superAgent.autoApproval") }}</span>
+              </label>
             </div>
           </SettingsRow>
         </fieldset>

@@ -4,7 +4,7 @@ import { useI18n } from "vue-i18n"
 import type { DeskfleetDesktopApi, SuperFeedbackHandle } from "@deskfleet/client/desktop-api"
 import { parseWorkerReference } from "@deskfleet/client/worker-reference"
 import { adhdCommand } from "@deskfleet/protocol/adhd-command"
-import { automationCommand } from "@deskfleet/protocol/automation-command"
+import { automationCommand, type AutomationOnboardingChoice } from "@deskfleet/protocol/automation-command"
 import { archivedTicketError, superWorkerCommandName, type SuperFeedbackPush, type SuperMessage, type SuperSettings, type SuperSnapshot, type SuperWorkerCommandTarget, type SuperWorkspaceId } from "@deskfleet/protocol/super-agent"
 import { useWorkspaceCommands } from "./useWorkspaceCommands.ts"
 import { createStoredWorkspaceAttachment, workspacePromptAttachments, workspaceReusedAttachments, type ComposerAttachment } from "../services/composer-attachments.ts"
@@ -774,6 +774,8 @@ export function useWorkspaceConversation(
     linkMessage: (messageId: string, ticketIds: string[]) => api.linkMessage ? change(() => api.linkMessage!({ workspaceId, messageId, ticketIds })) : Promise.resolve(false),
     createTicket: (messageId: string, title: string, scope?: string) => api.createTicket ? change(() => api.createTicket!({ workspaceId, messageId, title, ...(scope ? { scope } : {}) })) : Promise.resolve(false),
     saveSettings: (settings: Omit<SuperSettings, "workspaceId">) => change(() => api.settings({ ...settings, workspaceId })),
+    configureAutomation: (choice: AutomationOnboardingChoice) => api.automationConfigure ? change(() => api.automationConfigure!({ workspaceId, choice })) : Promise.resolve(false),
+    resumeAutomation: (params: { runId?: string; ticketId?: string }) => api.automationResume ? change(() => api.automationResume!({ workspaceId, ...params })) : Promise.resolve(false),
   }
 }
 function sameTarget(a: SuperWorkerCommandTarget, b: SuperWorkerCommandTarget): boolean {

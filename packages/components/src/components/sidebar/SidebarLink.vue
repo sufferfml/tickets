@@ -17,7 +17,7 @@ defineProps<{
   <RouterLink
     :to="to"
     :replace="replace"
-    class="ui-nav-item px-2.5"
+    class="ui-nav-item px-2.5 [@media(pointer:coarse)]:min-h-11"
     :active-class="section ? 'ui-nav-active' : undefined"
     exact-active-class="ui-nav-active"
   >

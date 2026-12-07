@@ -376,6 +376,13 @@
       "assistant": "Owner Agent",
       "worker": "Worker"
     },
+    "automation": {
+      "onboardingPrompt": "Configure delivery automation for this workspace:",
+      "useDefaults": "Use defaults",
+      "customize": "Customize",
+      "defer": "Not now",
+      "resume": "Resume delivery"
+    },
     "empty": "Message {name}",
     "acceptance": "Latest acceptance criteria · {text}",
     "reference": "Based on · {name}",

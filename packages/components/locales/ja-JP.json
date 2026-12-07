@@ -376,6 +376,13 @@
       "assistant": "Owner Agent",
       "worker": "実行エージェント"
     },
+    "automation": {
+      "onboardingPrompt": "このワークスペースの自動化配信を設定：",
+      "useDefaults": "既定値を使用",
+      "customize": "設定を変更",
+      "defer": "今は有効にしない",
+      "resume": "配信を再開"
+    },
     "empty": "{name} にメッセージを送る",
     "acceptance": "最新の受け入れ条件 · {text}",
     "reference": "参照チケット · {name}",
