@@ -1,4 +1,5 @@
-import type { SuperAgentApi } from "@deskfleet/client/desktop-api"
+import type { DeskfleetDesktopApi, SuperAgentApi } from "@deskfleet/client/desktop-api"
+import { getClient } from "@deskfleet/client/platform"
 import {
   type SuperMessage,
   type SuperMessageTicketLinks,
@@ -9,6 +10,7 @@ import { DOMWrapper, flushPromises, mount, type VueWrapper } from "@vue/test-uti
 import { createPinia, disposePinia } from "pinia"
 import { afterEach, expect, test, vi } from "vitest"
 import { createMemoryHistory, createRouter } from "vue-router"
+import { platformClientKey } from "../composables/usePlatformClient.ts"
 import { i18n } from "../i18n/index.ts"
 import WorkspaceAgentView from "./WorkspaceAgentView.vue"
 
@@ -44,7 +46,11 @@ let wrappers: VueWrapper[] = []
 let pinia: ReturnType<typeof createPinia> | undefined
 const originalLocale = i18n.global.locale.value
 
-async function mountView(initial: SuperSnapshot, locale: "zh-cmn-Hans-CN" | "en-US" = "zh-cmn-Hans-CN") {
+async function mountView(
+  initial: SuperSnapshot,
+  locale: "zh-cmn-Hans-CN" | "en-US" = "zh-cmn-Hans-CN",
+  options: { ios?: boolean; platform?: DeskfleetDesktopApi["platform"] } = {},
+) {
   i18n.global.locale.value = locale
   let state: SuperSnapshot = initial
   let createdSeq = 0
@@ -113,6 +119,7 @@ async function mountView(initial: SuperSnapshot, locale: "zh-cmn-Hans-CN" | "en-
       return state
     }),
     settings: vi.fn<SuperAgentApi["settings"]>(async () => state),
+    archiveFollowUpRun: vi.fn<NonNullable<SuperAgentApi["archiveFollowUpRun"]>>(async () => state),
   }
   const router = createRouter({
     history: createMemoryHistory(),
@@ -120,6 +127,7 @@ async function mountView(initial: SuperSnapshot, locale: "zh-cmn-Hans-CN" | "en-
       { path: "/", name: "new-session", component: {} },
       { path: "/workspaces/:workspaceId/agent", name: "workspace-agent", component: {} },
       { path: "/sessions/:sessionId", name: "session", component: {} },
+      { path: "/schedules/:scheduleId?", name: "schedules", component: {} },
       { path: "/settings/agents", name: "settings-agents", component: {} },
     ],
   })
@@ -130,6 +138,16 @@ async function mountView(initial: SuperSnapshot, locale: "zh-cmn-Hans-CN" | "en-
     attachTo: document.body,
     global: {
       plugins: [pinia, i18n, router],
+      provide: {
+        ...((options.ios || options.platform) && {
+          [platformClientKey as symbol]: {
+            ...getClient(),
+            platform: options.ios ? "web" : (options.platform ?? getClient().platform),
+            mobile: !!options.ios,
+            remoteWorkspaceAgent: !!options.ios,
+          },
+        }),
+      },
       stubs: {
         PaneHeader: { template: '<header><slot/><slot name="actions"/></header>' },
         AgentMarkdown: { props: ["text"], template: "<span>{{ text }}</span>" },
@@ -456,4 +474,181 @@ test("one objective in the ticket list shows both workers, their status and sour
   expect(panel.get('a[href^="/sessions/worker-b"]').text()).toBe("Independent review")
   expect(panel.text()).toContain("abc123 · Parser fixed")
   expect(panel.text()).toContain("Working")
+})
+
+test("Mac and iOS share the full-width ticket disclosure layout while keeping platform button sizing and leaving other platforms unchanged", async () => {
+  const activeTicket = makeTicket("t-ios-active", "评估 DeskFleet SA 的长期维护方式与本轮 PR 提交时机", {
+    accentSlot: 12,
+    scope: "目标：为个人 SA 版制定长期同步策略，并给出本轮 PR 的拆分、顺序和提交条件。",
+    summary: "结果摘要：把 SA 工作区里未提交文件先存成本地提交并打上标签。",
+    latestAcceptance: "明确维护方式、PR 拆分顺序及提交前检查项",
+    sessionId: "sess-1",
+    workerContext: "worktree",
+  })
+  const archivedTicket = makeTicket("t-ios-archived", "已归档事项标题", {
+    accentSlot: 24,
+    archiveState: "archived",
+    scope: "已归档事项说明",
+    sessionId: "sess-2",
+    workerContext: "directory",
+  })
+  const snapshot = makeRoom({
+    supportsProactiveFollowUp: true,
+    supportsFollowUpRunArchive: true,
+    tickets: [activeTicket, archivedTicket],
+    followUpRuns: [
+      {
+        id: "run-active",
+        userId: "user-1",
+        workspaceId: "ws-1",
+        sourceKind: "schedule",
+        sourceId: "sched-1",
+        runKey: "run:active",
+        scheduleId: "sched-1",
+        scheduleTitle: "每日巡检任务",
+        status: "completed",
+        delivered: true,
+        summary: "巡检摘要应按卡片全宽换行。",
+        deliveredMessageId: "m-run",
+        evidenceAvailability: "available",
+        startedAt: "2026-12-02T10:00:00.000Z",
+        finishedAt: "2026-12-02T10:01:00.000Z",
+        createdAt: "2026-12-02T10:00:00.000Z",
+        updatedAt: "2026-12-02T10:01:00.000Z",
+      },
+      {
+        id: "run-archived",
+        userId: "user-1",
+        workspaceId: "ws-1",
+        sourceKind: "schedule",
+        sourceId: "sched-1",
+        runKey: "run:archived",
+        scheduleId: "sched-1",
+        scheduleTitle: "已归档巡检任务",
+        status: "completed",
+        delivered: true,
+        summary: "已归档巡检摘要。",
+        deliveredMessageId: "m-run",
+        evidenceAvailability: "available",
+        archiveState: "archived",
+        archivedAt: "2026-12-02T11:00:00.000Z",
+        startedAt: "2026-12-01T10:00:00.000Z",
+        finishedAt: "2026-12-01T10:01:00.000Z",
+        createdAt: "2026-12-01T10:00:00.000Z",
+        updatedAt: "2026-12-01T10:01:00.000Z",
+      },
+    ],
+    messageTicketLinks: { "m-active": [activeTicket.id], "m-archived": [archivedTicket.id] },
+    messages: [
+      makeMessage("m-active", { role: "user", text: "评估维护方式", ticketId: activeTicket.id, ticketIds: [activeTicket.id], state: "assigned" }),
+      makeMessage("m-archived", { role: "user", text: "已归档事项", ticketId: archivedTicket.id, ticketIds: [archivedTicket.id], state: "answered" }),
+      makeMessage("m-run", { role: "assistant", text: "巡检完成" }),
+    ],
+  })
+
+  // 1. Both Mac (darwin) and iOS (touchWorkspace) share the isomorphic full-width disclosure structure
+  for (const mode of [
+    { label: "ios", mountOptions: { ios: true }, touch: true },
+    { label: "mac", mountOptions: { platform: "darwin" as const }, touch: false },
+  ]) {
+    const view = await mountView(snapshot, "zh-cmn-Hans-CN", mode.mountOptions)
+    const panel = await openTicketsPanel(view.wrapper)
+    const activeTitle = panel.get(`[data-sa-ticket-menu-title][data-sa-ticket-id="${activeTicket.id}"]`)
+    const activeSummary = activeTitle.element.closest("summary")!
+    const activeDetails = activeSummary.closest("details")!
+    const activeRow = activeDetails.parentElement!
+    const activeActions = activeRow.querySelector(".workspace-ticket-actions")!
+    const activeButtons = [...activeActions.querySelectorAll("button")]
+
+    expect(activeRow.classList.contains("workspace-ticket-row"), mode.label).toBe(true)
+    expect(activeRow.classList.contains("workspace-ticket-row-touch"), mode.label).toBe(mode.touch)
+    expect(activeRow.classList.contains("relative"), mode.label).toBe(true)
+    expect(activeRow.classList.contains("flex"), mode.label).toBe(false)
+    expect(activeRow.style.getPropertyValue("--ticket-action-count"), mode.label).toBe("3")
+    expect(activeDetails.classList.contains("w-full"), mode.label).toBe(true)
+    expect(activeDetails.classList.contains("flex-1"), mode.label).toBe(false)
+    expect(activeSummary.classList.contains("workspace-ticket-summary"), mode.label).toBe(true)
+    expect(activeSummary.classList.contains("min-h-11"), mode.label).toBe(mode.touch)
+    expect(activeActions.classList.contains("absolute"), mode.label).toBe(true)
+    expect(activeButtons, mode.label).toHaveLength(3)
+    expect(activeButtons.map(b => b.getAttribute("aria-label")), mode.label).toEqual([
+      i18n.global.t("superAgent.focusTicket", { name: activeTicket.title }),
+      i18n.global.t("superAgent.locateTicketMessage", { name: activeTicket.title }),
+      `${i18n.global.t("superAgent.archiveTicket")} · ${activeTicket.title}`,
+    ])
+    for (const button of activeButtons) {
+      expect(button.closest("details"), mode.label).toBeNull()
+      expect(button.classList.contains("h-7"), mode.label).toBe(true)
+      expect(button.classList.contains("w-7"), mode.label).toBe(true)
+      expect(button.classList.contains("min-h-11"), mode.label).toBe(mode.touch)
+      expect(button.classList.contains("min-w-11"), mode.label).toBe(false)
+    }
+
+    // Archived ticket reserves space for only 2 action buttons (Focus + Locate)
+    const archivedGroup = panel.get("[data-archived-list]")
+    await archivedGroup.get("summary").trigger("click")
+    const archivedTicketRow = archivedGroup.get(`[data-archived-ticket="${archivedTicket.id}"]`)
+    expect(archivedTicketRow.classes(), mode.label).toContain("workspace-ticket-row")
+    expect(archivedTicketRow.classes().includes("workspace-ticket-row-touch"), mode.label).toBe(mode.touch)
+    expect((archivedTicketRow.element as HTMLElement).style.getPropertyValue("--ticket-action-count"), mode.label).toBe("2")
+    expect(archivedTicketRow.findAll(".workspace-ticket-actions button"), mode.label).toHaveLength(2)
+
+    // Follow-up run rows share the exact same layout with dynamic button count (2 active, 1 archived)
+    const activeRunRow = panel.get('[data-ticket-runs-section] [data-ticket-run="run-active"]')
+    expect(activeRunRow.classes(), mode.label).toContain("workspace-ticket-row")
+    expect(activeRunRow.classes().includes("workspace-ticket-row-touch"), mode.label).toBe(mode.touch)
+    expect((activeRunRow.element as HTMLElement).style.getPropertyValue("--ticket-action-count"), mode.label).toBe("2")
+    expect(activeRunRow.get("details").classes(), mode.label).toContain("w-full")
+    expect(activeRunRow.get("summary").classes(), mode.label).toContain("workspace-ticket-summary")
+    expect(activeRunRow.get("[data-ticket-run-archive]").element.closest("details"), mode.label).toBeNull()
+    expect(activeRunRow.get("[data-ticket-run-archive]").classes().includes("min-h-11"), mode.label).toBe(mode.touch)
+    expect(activeRunRow.get("[data-ticket-run-archive]").classes(), mode.label).not.toContain("min-w-11")
+
+    const archivedRunRow = archivedGroup.get('[data-ticket-run="run-archived"]')
+    expect(archivedRunRow.classes(), mode.label).toContain("workspace-ticket-row")
+    expect((archivedRunRow.element as HTMLElement).style.getPropertyValue("--ticket-action-count"), mode.label).toBe("1")
+
+    // Interactive checks: expand details, locate message, and toggle focus remain functional on both Mac and iOS
+    activeSummary.click()
+    await flushPromises()
+    expect(activeDetails.open || activeDetails.hasAttribute("open"), mode.label).toBe(true)
+    expect(activeDetails.textContent, mode.label).toContain(activeTicket.scope)
+    expect(activeDetails.textContent, mode.label).toContain(activeTicket.summary)
+
+    const scrollSpy = vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(() => {})
+    activeButtons[1]!.click()
+    await flushPromises()
+    expect(scrollSpy.mock.contexts, mode.label).toContain(view.wrapper.get('[data-super-message="m-active"]').element)
+    scrollSpy.mockRestore()
+
+    const panelReopened = await openTicketsPanel(view.wrapper)
+    await panelReopened.get(`[data-ticket-focus-id="${activeTicket.id}"]`).trigger("click")
+    await flushPromises()
+    expect(view.wrapper.get("[data-ticket-focus-banner]").text(), mode.label).toContain(`聚焦中：${activeTicket.title}`)
+
+    view.wrapper.unmount()
+  }
+
+  // 2. Other platforms (Linux, Windows, desktop Web) stay on the existing side-by-side layout
+  for (const platform of ["linux", "win32", "web"] as const) {
+    const other = await mountView(snapshot, "zh-cmn-Hans-CN", { platform })
+    const otherPanel = await openTicketsPanel(other.wrapper)
+    const otherTitle = otherPanel.get(`[data-sa-ticket-menu-title][data-sa-ticket-id="${activeTicket.id}"]`)
+    const otherDetails = otherTitle.element.closest("details")!
+    const otherRow = otherDetails.parentElement!
+    expect(otherRow.classList.contains("flex"), platform).toBe(true)
+    expect(otherRow.classList.contains("workspace-ticket-row"), platform).toBe(false)
+    expect(otherRow.classList.contains("workspace-ticket-row-touch"), platform).toBe(false)
+    expect(otherRow.style.getPropertyValue("--ticket-action-count"), platform).toBe("")
+    expect(otherDetails.classList.contains("flex-1"), platform).toBe(true)
+    expect(otherDetails.classList.contains("w-full"), platform).toBe(false)
+    expect(otherTitle.element.closest("summary")!.classList.contains("workspace-ticket-summary"), platform).toBe(false)
+    expect(otherRow.querySelector(".workspace-ticket-actions"), platform).toBeNull()
+
+    const otherRunRow = otherPanel.get('[data-ticket-runs-section] [data-ticket-run="run-active"]')
+    expect(otherRunRow.classes(), platform).toContain("flex")
+    expect(otherRunRow.classes(), platform).not.toContain("workspace-ticket-row")
+    expect(otherRunRow.get("details").classes(), platform).toContain("flex-1")
+    other.wrapper.unmount()
+  }
 })

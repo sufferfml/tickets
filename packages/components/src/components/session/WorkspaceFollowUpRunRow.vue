@@ -3,11 +3,13 @@ import { Archive, ChevronRight, MapPin } from "@lucide/vue"
 import { useI18n } from "vue-i18n"
 import { RouterLink, type RouteLocationRaw } from "vue-router"
 import type { FollowUpRunRecord } from "@deskfleet/protocol/super-agent"
+import "../../styles/workspace-ticket-row.css"
 import UiButton from "../common/UiButton.vue"
 
 defineProps<{
   run: FollowUpRunRecord
   archived?: boolean
+  fullWidthDetails?: boolean
   touchWorkspace?: boolean
   busy?: boolean
   canArchive?: boolean
@@ -32,10 +34,11 @@ const { t } = useI18n()
 </script>
 
 <template>
-  <div :data-ticket-run="run.id" :data-archived-item="archived ? 'run' : undefined" class="flex items-start gap-1">
-    <details class="min-w-0 flex-1 break-words py-1.5">
+  <div :data-ticket-run="run.id" :data-archived-item="archived ? 'run' : undefined" :class="fullWidthDetails ? ['workspace-ticket-row relative', touchWorkspace && 'workspace-ticket-row-touch'] : 'flex items-start gap-1'"
+    :style="fullWidthDetails ? { '--ticket-action-count': !archived && canArchive ? 2 : 1 } : undefined">
+    <details class="min-w-0 break-words py-1.5" :class="fullWidthDetails ? 'w-full' : 'flex-1'">
       <summary
-        :class="touchWorkspace && 'min-h-11 py-2'"
+        :class="[fullWidthDetails && 'workspace-ticket-summary', touchWorkspace && 'min-h-11 py-2']"
         class="flex cursor-pointer list-none items-start gap-1.5 text-sm [&::-webkit-details-marker]:hidden"
       >
         <ChevronRight :size="13" :stroke-width="2" aria-hidden="true" class="run-chevron mt-[3px] shrink-0 text-ui-text-faint ui-motion" />
@@ -65,11 +68,11 @@ const { t } = useI18n()
         >{{ t(archived ? "superAgent.followUp.restoreRun" : "superAgent.followUp.archiveRun") }}</button>
       </div>
     </details>
-    <div class="mt-0.5 flex shrink-0 items-center">
+    <div class="flex shrink-0 items-center" :class="fullWidthDetails ? 'workspace-ticket-actions absolute top-0.5' : 'mt-0.5'">
       <UiButton
         variant="ghost"
         size="icon"
-        :class="touchWorkspace && 'min-h-11 min-w-11'"
+        :class="touchWorkspace && (fullWidthDetails ? 'min-h-11' : 'min-h-11 min-w-11')"
         data-ticket-run-locate
         :label="locateLabel"
         :disabled="!canLocate"
@@ -81,7 +84,7 @@ const { t } = useI18n()
         v-if="!archived && canArchive"
         variant="ghost"
         size="icon"
-        :class="touchWorkspace && 'min-h-11 min-w-11'"
+        :class="touchWorkspace && (fullWidthDetails ? 'min-h-11' : 'min-h-11 min-w-11')"
         data-ticket-run-archive
         :label="archiveLabel"
         :disabled="busy"

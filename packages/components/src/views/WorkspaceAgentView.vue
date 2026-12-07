@@ -876,6 +876,7 @@ function hasVisibleFeedbackGroup(row: WorkspaceRow): boolean {
         <PopoverPortal>
           <PopoverContent :as="SpringSurface" align="end" :side-offset="6" :collision-padding="8" :aria-label="t('superAgent.ticketList')" class="ui-menu z-50 w-96 max-w-[calc(100vw-1rem)] max-h-[min(60dvh,var(--reka-popover-content-available-height))] overflow-y-auto overscroll-contain p-3">
             <WorkspaceTicketPanel
+              :full-width-details="touchWorkspace || client.platform === 'darwin'"
               :resume-automation="props.api.automationResume && !offlineMachine ? resumeAutomation : undefined"
               :supports-board="snapshot?.supportsProgressBoard"
               :update-backlog="snapshot?.supportsTicketBoardActions && props.api.updateBacklogTicket ? updateBacklogTicket : undefined"

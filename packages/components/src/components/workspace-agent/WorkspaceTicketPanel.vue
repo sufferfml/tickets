@@ -21,6 +21,7 @@ import WorkspaceTicketRow from "./WorkspaceTicketRow.vue"
  */
 defineProps<{
   resumeAutomation?: (params: { runId: string; ticketId: string }) => Promise<boolean>
+  fullWidthDetails?: boolean
   supportsBoard?: boolean
   updateBacklog?: (edit: BacklogEdit) => Promise<boolean>
   activeTickets: readonly SuperTicket[]
@@ -72,6 +73,7 @@ function runSessionTo(run: FollowUpRunRecord, sessionRoute: (id: string) => Rout
   <div class="flex flex-col gap-1" :class="touch && 'workspace-ticket-panel-touch'">
     <section v-if="activeTickets.length" :aria-label="t('superAgent.ticketList')">
       <WorkspaceTicketRow
+        :full-width-details="fullWidthDetails || touch"
         :resume-automation="resumeAutomation"
         v-for="ticket in activeTickets"
         :key="ticket.id"
@@ -124,6 +126,7 @@ function runSessionTo(run: FollowUpRunRecord, sessionRoute: (id: string) => Rout
       <div class="flex flex-col gap-1 pt-0.5">
         <template v-for="entry in archivedEntries" :key="`${entry.kind}:${entry.id}`">
           <WorkspaceTicketRow
+            :full-width-details="fullWidthDetails || touch"
             :resume-automation="resumeAutomation"
             v-if="entry.kind === 'ticket'"
             :ticket="entry.ticket"
@@ -165,6 +168,7 @@ function runSessionTo(run: FollowUpRunRecord, sessionRoute: (id: string) => Rout
             v-else
             :run="entry.run"
             archived
+            :full-width-details="fullWidthDetails || touch"
             :touch-workspace="touch"
             :busy="busy"
             :can-archive="canArchiveRun()"
@@ -195,6 +199,7 @@ function runSessionTo(run: FollowUpRunRecord, sessionRoute: (id: string) => Rout
         v-for="run in activeStandaloneRuns"
         :key="run.id"
         :run="run"
+        :full-width-details="fullWidthDetails || touch"
         :touch-workspace="touch"
         :busy="busy"
         :can-archive="canArchiveRun()"
