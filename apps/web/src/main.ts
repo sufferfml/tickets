@@ -1,5 +1,6 @@
 import { App as CapApp } from "@capacitor/app"
 import { Capacitor, SystemBars, SystemBarsStyle } from "@capacitor/core"
+import { Keyboard, KeyboardStyle } from "@capacitor/keyboard"
 import {
   DeskFleetBridge,
   createCapacitorFilesApi,
@@ -8,6 +9,7 @@ import {
   createCapacitorOutlineAudioApi,
   createCapacitorPortsApi,
   createCapacitorPushNotifications,
+  createCapacitorSelectionMenuApi,
   createCapacitorSpeechApi,
   createCapacitorTelemetrySink,
 } from "@deskfleet/capacitor-bridge"
@@ -21,7 +23,8 @@ import { captureCentralRequestError, initializeErrorReporting } from "@deskfleet
 import { installVitePreloadRecovery } from "@deskfleet/components/services/module-recovery.ts"
 import { watch } from "vue"
 import { capacitorClientOptions } from "./capacitor-auth.ts"
-import { listenForNativeResume } from "./native-resume.ts"
+import { syncIosKeyboardInset } from "./ios-keyboard.ts"
+import { listenForNativeBackground, listenForNativeResume } from "./native-resume.ts"
 import "virtual:uno.css"
 
 initializeErrorReporting("web")
@@ -33,12 +36,15 @@ const adapter = await browserClient(configuredServerUrl, captureCentralRequestEr
 })
 if (Capacitor.isNativePlatform()) {
   void listenForNativeResume((event, listener) => CapApp.addListener(event, listener))
+  void listenForNativeBackground((event, listener) => CapApp.addListener(event, listener))
   setNativeTelemetrySink(createCapacitorTelemetrySink())
+  adapter.selectionMenu = createCapacitorSelectionMenuApi()
   adapter.speech = createCapacitorSpeechApi()
   adapter.haptic = kind => { void DeskFleetBridge.haptic({ kind }) }
   adapter.openExternal = url => DeskFleetBridge.openExternal({ url })
 }
 if (Capacitor.getPlatform() === "ios") {
+  syncIosKeyboardInset(Keyboard)
   adapter.remoteWorkspaceAgent = true
   adapter.setInterfaceTextScale = percent => {
     document.documentElement.style.setProperty("-webkit-text-size-adjust", `${percent}%`)
@@ -108,6 +114,11 @@ if (Capacitor.isNativePlatform()) {
     void SystemBars.setStyle({
       style: isDark ? SystemBarsStyle.Dark : SystemBarsStyle.Light,
     })
+    if (Capacitor.getPlatform() === "ios") {
+      void Keyboard.setStyle({
+        style: isDark ? KeyboardStyle.Dark : KeyboardStyle.Light,
+      }).catch(() => {})
+    }
   }, { immediate: true })
   void CapApp.addListener("backButton", ({ canGoBack }) => {
     const overlay = document.querySelector('[data-dismissable-layer]:not([data-state="closed"]):not(:has([role="tooltip"])), [data-view-overview]')

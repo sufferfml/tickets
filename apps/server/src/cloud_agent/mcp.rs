@@ -1,7 +1,7 @@
 //! Stateless MCP Streamable HTTP endpoint for Eve's private DeskFleet connection.
 use super::{
-    AppState, HttpRequest, HttpResponse, Result, TeamAction, require_rollout, require_session,
-    rollout_for_member, runtime, web,
+    AppState, HttpRequest, HttpResponse, Result, TeamAction, require_active_session,
+    require_rollout, rollout_for_member, runtime, web,
 };
 use crate::{api, error::ApiError, remote_mcp};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -45,6 +45,8 @@ struct Principal {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Delegation {
+    #[serde(default)]
+    user_request_hash: Option<String>,
     login_id: String,
     team_id: String,
     session_id: String,
@@ -119,7 +121,7 @@ async fn call_tool(
     require_rollout(
         rollout_for_member(&login, state, &scope.team_id, TeamAction::UseSuperAgent).await?,
     )?;
-    require_session(state, &scope.team_id, &scope.session_id).await?;
+    require_active_session(state, &scope.team_id, &scope.session_id).await?;
 
     let Ok(mut call) = Call::deserialize(params) else {
         return Ok(rpc_error(id, -32602, "Invalid tool parameters"));
@@ -127,12 +129,20 @@ async fn call_tool(
     let Some(tool) = TOOLS.iter().find(|tool| tool.name == call.name) else {
         return Ok(rpc_error(id, -32602, "Unknown DeskFleet tool"));
     };
+    if tool.operation == RemoteMcpOperation::TeamObjective {
+        call.arguments.remove("trustedUserRequestHash");
+        if let Some(proof) = scope.user_request_hash {
+            call.arguments
+                .insert("trustedUserRequestHash".into(), Value::String(proof));
+        }
+    }
     let target = match call.arguments.remove("machineId") {
         Some(Value::String(machine_id)) => Some(machine_id),
         None => None,
         _ => return Ok(rpc_error(id, -32602, "Invalid machineId")),
     };
     let source = remote_mcp::Source {
+        login_id: Some(&login.id),
         team_id: &scope.team_id,
         session_id: &scope.session_id,
         machine_id: None,

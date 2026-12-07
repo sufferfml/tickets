@@ -26,8 +26,22 @@ pub use scale::FrameScaler;
 pub use surface::NativeSurface;
 pub use types::{CaptureConfig, Display};
 
+#[cfg(target_os = "linux")]
+pub use linux::system_audio_supported as linux_audio_supported;
+
 #[cfg(target_os = "windows")]
 pub use windows::create_d3d11_device as create_d3d11_device_for_display;
+#[cfg(target_os = "windows")]
+pub use windows::windows_audio_supported;
+
+/// One admitted video sample from the selected Windows output.
+#[cfg(target_os = "windows")]
+pub struct DisplayTick {
+    /// A new desktop image, or `None` to reuse it for a refresh or requested keyframe.
+    pub frame: Option<Frame>,
+    /// Monotonic stream time of the observed refresh or admitted fallback sample.
+    pub timestamp_ns: u64,
+}
 
 /// Check screen recording access without prompting or starting capture.
 ///
@@ -102,6 +116,18 @@ impl CaptureStream {
     /// within the frame-period timeout.
     pub fn poll_frame(&self) -> Result<Option<Frame>, CaptureError> {
         self.inner.poll_frame()
+    }
+
+    /// Poll for a vertical blank on the duplicated output, or a changed image
+    /// if no refresh signal is available. `request_cached_frame` also admits a
+    /// rate-limited keyframe on an idle output without a signal. Each wait is bounded.
+    /// Use only in synchronous capture mode, before calling `start()`.
+    #[cfg(target_os = "windows")]
+    pub fn poll_display_tick(
+        &self,
+        request_cached_frame: bool,
+    ) -> Result<Option<DisplayTick>, CaptureError> {
+        self.inner.poll_display_tick(request_cached_frame)
     }
 
     /// Changes when Windows loses access to its desktop or rebinds after a
@@ -344,5 +370,66 @@ mod tests {
                 Err(e) => panic!("unexpected error after stop: {e}"),
             }
         }
+    }
+
+    /// PyroWave reads capture surfaces on the GPU, which only works when
+    /// ScreenCaptureKit delivers the biplanar YUV it asked for.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a logged-in graphical session and screen recording permission"]
+    fn nv12_capture_delivers_biplanar_yuv_surfaces() {
+        use std::time::{Duration, Instant};
+
+        let Some(display) = require_display() else {
+            return;
+        };
+        let config = CaptureConfig {
+            fps: 30.0,
+            pixel_format: PixelFormat::Nv12,
+            ..CaptureConfig::default()
+        };
+        let Ok(stream) = create_capture_stream(&display, &config) else {
+            eprintln!("SKIP: cannot create NV12 capture stream");
+            return;
+        };
+        if stream.start().is_err() {
+            eprintln!("SKIP: cannot start NV12 capture");
+            return;
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let frame = loop {
+            if Instant::now() > deadline {
+                stream.stop().ok();
+                panic!("timed out waiting for an NV12 frame (5 s)");
+            }
+            match stream.try_next_frame() {
+                Ok(Some(frame)) => break frame,
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(error) => {
+                    stream.stop().ok();
+                    panic!("error while receiving NV12 frame: {error}");
+                }
+            }
+        };
+
+        assert_eq!(frame.pixel_format, PixelFormat::Nv12);
+        // Luma is one byte per pixel here, so a BGRA-sized stride means the
+        // reported format and the delivered buffer disagree.
+        assert!(
+            frame.stride >= frame.width && frame.stride < frame.width * 4,
+            "expected a luma-plane stride, got {} for width {}",
+            frame.stride,
+            frame.width
+        );
+        let surface = frame.surface().as_io_surface_ref();
+        assert_eq!(
+            surface.plane_count(),
+            2,
+            "PyroWave's GPU entry point requires a biplanar NV12 surface"
+        );
+        assert!(!frame.surface().as_raw_ptr().is_null());
+
+        stream.stop().expect("stop should succeed");
     }
 }

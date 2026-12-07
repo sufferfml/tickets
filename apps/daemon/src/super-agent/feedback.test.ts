@@ -269,7 +269,8 @@ test("WP1/WP3: Worker A -> tool -> milestone B -> final C delivers B while runni
   assert.ok(!results[0]!.text.includes("Opening A"))
   assert.ok(!results[0]!.text.includes("Finding B"))
   assert.equal(results[0]!.logicalId, `worker-final:${sessionId}:${turn.id}`)
-  assert.equal(finalSnapshot.tickets[0]!.status, undefined)
+  assert.equal(finalSnapshot.tickets[0]!.executionState, "waiting_input", "A final answer without verification stays in progress")
+  assert.equal(finalSnapshot.tickets[0]!.status, "attention")
 
   // Restart service and verify journal reconstruction + zero duplicate final delivery + no private leakage!
   await service.close()
@@ -765,7 +766,7 @@ test("WP4/WP5: stop race, mid-turn crash, parallel branches, cross-project hando
   // Finish Branch B -> single formal delivery for B; Branch A remains stopped (no overwrite!).
   f.emit(ticketB.sessionId, "acp", {
     sessionId: f.sessions.get(ticketB.sessionId)!.session.providerSessionId!,
-    update: { sessionUpdate: "agent_message_chunk", messageId: "b-final", content: { type: "text", text: "Branch B completed cleanly." }, _meta: { codex: { phase: "final_answer" } } } as never,
+    update: { sessionUpdate: "agent_message_chunk", messageId: "b-final", content: { type: "text", text: "Branch B completed cleanly. Verification passed." }, _meta: { codex: { phase: "final_answer" } } } as never,
   }, { turnId: turnB.id, inputId: intentB!.inputId })
   const completedB = { ...turnB, state: "completed" as const }
   f.sessions.get(ticketB.sessionId)!.turns = [completedB]
@@ -776,7 +777,7 @@ test("WP4/WP5: stop race, mid-turn crash, parallel branches, cross-project hando
   assert.equal(endPar.tickets.find(item => item.id === ticketA.id)?.status, "stopped")
   assert.equal(endPar.tickets.find(item => item.id === ticketB.id)?.status, undefined)
   assert.equal(endPar.messages.filter(m => m.ticketId === ticketB.id && m.workerEvent === "result").length, 1)
-  assert.equal(endPar.messages.find(m => m.ticketId === ticketB.id && m.workerEvent === "result")?.text, "Branch B completed cleanly.")
+  assert.equal(endPar.messages.find(m => m.ticketId === ticketB.id && m.workerEvent === "result")?.text, "Branch B completed cleanly. Verification passed.")
 
   // Mid-turn Worker crash on Handoff Task marks ticket blocked with error message and keeps known state honest.
   const hoTicket = endPar.tickets.find(item => item.title === "Handoff Task")!

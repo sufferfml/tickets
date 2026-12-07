@@ -43,6 +43,7 @@ export interface RegisterSuperAgentMachineSessionInput {
 }
 
 export interface SuperAgentSession {
+  archived?: boolean
   sessionId: string
   title: string | null
   /** UTC milliseconds. Older idle sessions predate activity tracking. */
@@ -53,6 +54,24 @@ export interface SuperAgentSession {
   machineName?: string | null
   providerId?: string | null
   providerName?: string | null
+}
+
+export interface SuperAgentConclusion {
+  objectiveId: string
+  revision: number
+  conclusion: string
+  /** UTC milliseconds at the owner's acceptance. */
+  acceptedAt: number
+  evidence: {
+    assignment: string
+    role: "implement" | "verify" | "work"
+    machineId: string
+    sessionId: string
+    turnId: string
+    reportId: string
+    artifact: string
+    references: string[]
+  }[]
 }
 
 export interface SuperAgentUsage {

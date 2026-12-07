@@ -36,6 +36,16 @@ use crate::queue::FrameQueue;
 use crate::stream_stats::{self, DecodeTotals, Meter};
 use crate::{Error, Frame, WindowEvent, WindowNotifier};
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "android",
+    target_os = "ios"
+))]
+#[path = "decode_input.rs"]
+mod decode_input;
+
 pub(crate) type Frames = Arc<Mutex<FrameQueue<Frame>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,11 +86,15 @@ pub(crate) async fn run_peer(
             ice_servers,
             relay_only,
             mut control,
+            audio,
+            audio_muted,
             codec,
             width,
             height,
             #[cfg(target_os = "ios")]
             clipboard,
+            force_codec,
+            pyrowave_probe_delay_ms,
         } = start
         else {
             return Err("expected viewer start command".into());
@@ -92,7 +106,7 @@ pub(crate) async fn run_peer(
         let peer = Arc::new(
             Peer::new_video_receiver(PeerConfig {
                 video: Some(codec),
-                audio: false,
+                audio,
                 relay_only,
                 ice_servers: ice_servers.into_iter().map(Into::into).collect(),
             })
@@ -102,18 +116,59 @@ pub(crate) async fn run_peer(
             // Negotiate input once so the settings checkbox can enable it without
             // interrupting the video. Authorization still gates every input event.
             peer.create_data_channel("deskfleet-input".into()).await?;
+            // Pre-negotiate the reserved LAN bandwidth probe channel only when
+            // PyroWave auto-upgrade or active PyroWave health checks apply.
+            let monitor_lan = !force_codec
+                && (pyrowave_probe_delay_ms.is_some() || codec == VideoCodec::PyroWave);
+            if monitor_lan {
+                peer.create_lan_probe_channel().await?;
+            }
             let offer = peer.create_offer().await?;
             protocol::emit(json!({"type":"offer", "sdp":offer}))?;
             let receiver = peer.take_video_receiver()?;
             let decode_proxy = proxy.clone();
             let (decode_stop, mut decode_shutdown) = watch::channel(false);
+            let mute = Arc::new(std::sync::atomic::AtomicBool::new(audio_muted));
+            let playback = if audio {
+                let receiver = peer.take_audio_receiver()?;
+                let mute = Arc::clone(&mute);
+                let shutdown = decode_stop.subscribe();
+                Some(tokio::spawn(async move {
+                    if let Err(error) = crate::audio::receive(receiver, mute, shutdown).await {
+                        tracing::warn!(%error, "native viewer audio stopped");
+                    }
+                }))
+            } else { None };
+            let (video_ready_tx, video_ready_rx) = watch::channel(false);
+            let (connected_tx, connected_rx) = watch::channel(false);
             let decode = tokio::spawn(async move {
-                let result = receive(receiver, frames, decode_proxy.clone(), &mut decode_shutdown, width, height).await;
+                let result = receive(
+                    receiver,
+                    frames,
+                    decode_proxy.clone(),
+                    &mut decode_shutdown,
+                    video_ready_tx,
+                    width,
+                    height,
+                )
+                .await;
                 if let Err(error) = &result {
                     let _ = protocol::emit(json!({"type":"error", "reason":"decoder", "error":error.to_string()}));
                 }
                 result
             });
+            let lan_monitor = if monitor_lan {
+                Some(tokio::spawn(crate::pyrowave_lan::monitor(
+                    Arc::clone(&peer),
+                    codec,
+                    pyrowave_probe_delay_ms.unwrap_or_default(),
+                    connected_rx,
+                    video_ready_rx,
+                    decode_stop.subscribe(),
+                )))
+            } else {
+                None
+            };
             let _ = proxy.send_event(WindowEvent::Start {
                 title,
                 control,
@@ -148,25 +203,28 @@ pub(crate) async fn run_peer(
                                 input.clear()?;
                                 // Always release before changing authorization on the ordered channel.
                                 if input_open {
-                                    peer.send_text("deskfleet-input", &serde_json::to_string(&InputEvent::ReleaseAll)?).await?;
+                                    crate::input_wire::send(&peer, &InputEvent::ReleaseAll).await?;
                                 }
                                 control = false;
-                                let message = configuration.request(enabled)?;
+                                let message = configuration.request(enabled, audio)?;
                                 if input_open {
                                     peer.send_text("deskfleet-input", &message).await?;
                                 } else {
                                     deferred_configuration = Some(message);
                                 }
                             },
-                            Some(Command::Ui { state }) => crate::session_manager::ui(&proxy, state),
+                            Some(Command::Ui { state }) => {
+                                mute.store(state.audio_muted, std::sync::atomic::Ordering::Relaxed);
+                                crate::session_manager::ui(&proxy, state);
+                            },
                             Some(Command::Clipboard { text }) => {
                                 if control && input_open && input_ready && !input_paused && !text.is_empty() && text.len() <= deskfleet_input::MAX_CLIPBOARD_BYTES {
-                                    peer.send_text("deskfleet-input", &serde_json::to_string(&InputEvent::Clipboard { text })?).await?;
+                                    crate::input_wire::send(&peer, &InputEvent::Clipboard { text }).await?;
                                 }
                             },
                             Some(Command::Input { event }) => {
                                 if control && input_open && input_ready && (!input_paused || matches!(event, InputEvent::ReleaseAll)) {
-                                    peer.send_text("deskfleet-input", &serde_json::to_string(&event)?).await?;
+                                    crate::input_wire::send(&peer, &event).await?;
                                 }
                             },
                             Some(Command::Text { text, paste_code, paste_shift }) => {
@@ -175,14 +233,17 @@ pub(crate) async fn run_peer(
                                 {
                                     input.clear()?;
                                     for event in events {
-                                        peer.send_text("deskfleet-input", &serde_json::to_string(&event)?).await?;
+                                        if !crate::input_wire::send(&peer, &event).await? {
+                                            // Never paste stale remote clipboard contents after rejection.
+                                            break;
+                                        }
                                     }
                                 }
                             },
                             Some(Command::PauseInput { paused }) => {
                                 input.clear()?;
                                 if control && input_open && input_ready {
-                                    peer.send_text("deskfleet-input", &serde_json::to_string(&InputEvent::ReleaseAll)?).await?;
+                                    crate::input_wire::send(&peer, &InputEvent::ReleaseAll).await?;
                                 }
                                 input_paused = paused;
                             },
@@ -191,12 +252,12 @@ pub(crate) async fn run_peer(
                         event = input.recv() => {
                             if let Some(event) = event? {
                                 if control && input_open && input_ready && (!input_paused || matches!(event, InputEvent::ReleaseAll)) {
-                                    peer.send_text("deskfleet-input", &serde_json::to_string(&event)?).await?;
+                                    crate::input_wire::send(&peer, &event).await?;
                                 }
                             } else { break; }
                         },
                         _ = tokio::time::sleep_until(configuration.deadline()), if configuration.pending() => {
-                            configuration.timeout()?;
+                            configuration.fail("Desktop settings update timed out")?;
                             deferred_configuration = None;
                             control = false;
                         },
@@ -206,12 +267,14 @@ pub(crate) async fn run_peer(
                             }
                             Some(PeerEvent::StateChanged(PeerState::Connected)) if !connected => {
                                 connected = true;
+                                connected_tx.send_replace(true);
                                 protocol::emit(json!({"type":"connected"}))?;
                                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                                 let _ = proxy.send_event(WindowEvent::Connected(true));
                             }
                             Some(PeerEvent::StateChanged(PeerState::Disconnected)) => {
                                 connected = false;
+                                connected_tx.send_replace(false);
                                 protocol::emit(json!({"type":"disconnected"}))?;
                                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                                 let _ = proxy.send_event(WindowEvent::Connected(false));
@@ -225,11 +288,16 @@ pub(crate) async fn run_peer(
                                     peer.send_text("deskfleet-input", &message).await?;
                                 }
                             },
-                            Some(PeerEvent::DataChannelClosed { label }) if control && label == "deskfleet-input" => {
+                            Some(PeerEvent::DataChannelClosed { label }) if label == "deskfleet-input" => {
                                 input_open = false;
-                                return Err("desktop input channel closed".into());
+                                input_ready = false;
+                                if control {
+                                    return Err("desktop input channel closed".into());
+                                }
+                                deferred_configuration = None;
+                                configuration.fail("Desktop input channel closed")?;
                             },
-                            Some(PeerEvent::Data { label, data, is_string }) if label == "deskfleet-input" => {
+                            Some(PeerEvent::Data { label, data, is_string }) if input_open && label == "deskfleet-input" => {
                                 use crate::input_reply::Reply;
                                 match crate::input_reply::parse(&data, is_string)? {
                                     Reply::Ready => {
@@ -239,6 +307,9 @@ pub(crate) async fn run_peer(
                                         let _ = proxy.send_event(WindowEvent::InputReady);
                                     }
                                     Reply::Error { error } => return Err(error.into()),
+                                    Reply::InputError { error } => {
+                                        protocol::emit(json!({"type":"inputError", "error":error}))?;
+                                    }
                                     Reply::Configured { request_id, control: enabled } => {
                                         if configuration.reply(request_id, enabled, None)? {
                                             input.clear()?;
@@ -290,11 +361,16 @@ pub(crate) async fn run_peer(
             #[cfg(any(target_os = "android", target_os = "ios"))]
             let _ = proxy.send_event(WindowEvent::InputEnabled(false));
             if input_open {
-                let _ = peer.send_text("deskfleet-input", &serde_json::to_string(&InputEvent::ReleaseAll)?).await;
+                let _ = crate::input_wire::send(&peer, &InputEvent::ReleaseAll).await;
             }
             decode_stop.send_replace(true);
+            if let Some(monitor) = lan_monitor {
+                monitor.abort();
+                let _ = monitor.await;
+            }
             let closed = peer.close().await;
             let decoded = decode.await;
+            if let Some(playback) = playback { playback.await?; }
             loop_result?;
             closed?;
             decoded??;
@@ -320,18 +396,126 @@ pub(crate) async fn run_peer(
     target_os = "android",
     target_os = "ios"
 ))]
+enum ActiveDecoder {
+    PyroWave(crate::pyrowave_decoder::PyroWaveRtpDecoder),
+    #[cfg(target_os = "linux")]
+    Platform(deskfleet_gstreamer_media::RtpVideoDecoder),
+    #[cfg(target_os = "windows")]
+    Platform(crate::windows_decoder::RtpVideoDecoder),
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    Platform(crate::macos_decoder::RtpVideoDecoder),
+    #[cfg(target_os = "android")]
+    Platform(crate::android_decoder::RtpVideoDecoder),
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "android",
+    target_os = "ios"
+))]
+impl ActiveDecoder {
+    fn open(payload_type: u8, codec: VideoCodec, width: u32, height: u32) -> Result<Self, Error> {
+        if codec == VideoCodec::PyroWave {
+            return Ok(Self::PyroWave(
+                crate::pyrowave_decoder::PyroWaveRtpDecoder::new(payload_type)?,
+            ));
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "android")))]
+        let _ = (width, height);
+        #[cfg(target_os = "linux")]
+        return Ok(Self::Platform(
+            deskfleet_gstreamer_media::RtpVideoDecoder::with_codec(
+                payload_type,
+                linux_codec(codec),
+            )?,
+        ));
+        #[cfg(target_os = "windows")]
+        return Ok(Self::Platform(
+            crate::windows_decoder::RtpVideoDecoder::with_codec(
+                payload_type,
+                codec,
+                width,
+                height,
+            )?,
+        ));
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        return Ok(Self::Platform(
+            crate::macos_decoder::RtpVideoDecoder::with_codec(payload_type, codec)?,
+        ));
+        #[cfg(target_os = "android")]
+        return Ok(Self::Platform(
+            crate::android_decoder::RtpVideoDecoder::with_codec(
+                payload_type,
+                codec,
+                width,
+                height,
+            )?,
+        ));
+    }
+
+    fn try_push(&mut self, packet: &[u8]) -> Result<bool, Error> {
+        match self {
+            Self::PyroWave(decoder) => decoder.try_push(packet),
+            Self::Platform(decoder) => Ok(decoder.try_push(packet)?),
+        }
+    }
+
+    fn next_frame(&mut self, timeout: Duration) -> Result<Option<Frame>, Error> {
+        match self {
+            Self::PyroWave(decoder) => decoder.next_frame(timeout),
+            Self::Platform(decoder) => {
+                #[cfg(target_os = "linux")]
+                {
+                    Ok(decoder.next_frame(timeout)?.map(|frame| Frame {
+                        width: frame.width,
+                        height: frame.height,
+                        pixels: frame.pixels,
+                        ready_at: Instant::now(),
+                    }))
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    decoder.next_frame(timeout)
+                }
+            }
+        }
+    }
+
+    fn take_keyframe_request(&mut self) -> bool {
+        match self {
+            Self::PyroWave(decoder) => decoder.take_keyframe_request(),
+            Self::Platform(decoder) => decoder.take_keyframe_request(),
+        }
+    }
+
+    fn stop(&mut self) -> Result<(), Error> {
+        match self {
+            Self::PyroWave(decoder) => decoder.stop(),
+            Self::Platform(decoder) => Ok(decoder.stop()?),
+        }
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "windows",
+    target_os = "macos",
+    target_os = "android",
+    target_os = "ios"
+))]
 async fn receive(
     mut receiver: VideoReceiver,
     frames: Frames,
     proxy: WindowNotifier,
     shutdown: &mut watch::Receiver<bool>,
+    video_ready: watch::Sender<bool>,
     width: u32,
     height: u32,
 ) -> Result<(), Error> {
     let codec = receiver.codec();
-    #[cfg(not(any(target_os = "windows", target_os = "android")))]
-    let _ = (width, height);
-    let (packets, mut incoming) = mpsc::channel(32);
+    let (mut packets, incoming) = decode_input::channel(codec);
     let keyframe = Arc::new(AtomicBool::new(false));
     let request = Arc::clone(&keyframe);
     let stopped = Arc::new(AtomicBool::new(false));
@@ -342,58 +526,38 @@ async fn receive(
     let (decoded_count, decoded_extent) = (Arc::clone(&decoded), Arc::clone(&decoded_size));
     let decoded_frames = Arc::clone(&frames);
     let mut worker = tokio::task::spawn_blocking(move || -> Result<(), Error> {
-        let Some(first): Option<deskfleet_native::rtc::ReceivedVideoPacket> =
-            incoming.blocking_recv()
-        else {
+        let Ok(first_batch) = incoming.recv_blocking() else {
             return Ok(());
         };
-        #[cfg(target_os = "linux")]
-        let decoder = deskfleet_gstreamer_media::RtpVideoDecoder::with_codec(
-            first.payload_type,
-            linux_codec(codec),
-        )?;
-        #[cfg(target_os = "windows")]
-        let decoder = crate::windows_decoder::RtpVideoDecoder::with_codec(
-            first.payload_type,
-            codec,
-            width,
-            height,
-        )?;
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        let decoder = crate::macos_decoder::RtpVideoDecoder::with_codec(first.payload_type, codec)?;
-        #[cfg(target_os = "android")]
-        let decoder = crate::android_decoder::RtpVideoDecoder::with_codec(
-            first.payload_type,
-            codec,
-            width,
-            height,
-        )?;
-        let mut pending = Some(first);
+        let mut decoder =
+            ActiveDecoder::open(first_batch.first.payload_type, codec, width, height)?;
+        let mut pending = first_batch.into_packets().peekable();
         let mut announced = false;
         while !stop.load(Ordering::Acquire) {
-            if pending.is_none() {
+            if pending.peek().is_none() {
                 match incoming.try_recv() {
-                    Ok(packet) => pending = Some(packet),
-                    Err(mpsc::error::TryRecvError::Disconnected) => break,
-                    Err(mpsc::error::TryRecvError::Empty) => {}
+                    Ok(batch) => pending = batch.into_packets().peekable(),
+                    Err(async_channel::TryRecvError::Closed) => break,
+                    Err(async_channel::TryRecvError::Empty) => {}
                 }
             }
             let mut backpressured = false;
-            if let Some(packet) = &pending
-                && decoder.try_push(&packet.data)?
-            {
-                pending = None;
-            } else if pending.is_some() {
-                backpressured = true;
+            if let Some(packet) = pending.peek() {
+                if decoder.try_push(&packet.data)? {
+                    pending.next();
+                } else {
+                    backpressured = true;
+                }
             }
             // Only block waiting for decoded output when no input is immediately pending.
-            let timeout = if backpressured || (pending.is_none() && incoming.is_empty()) {
+            let timeout = if backpressured || (pending.peek().is_none() && incoming.is_empty()) {
                 Duration::from_millis(2)
             } else {
                 Duration::ZERO
             };
             if let Some(frame) = decoder.next_frame(timeout)? {
                 if !announced {
+                    video_ready.send_replace(true);
                     protocol::emit(json!({"type":"videoReady"}))?;
                     announced = true;
                 }
@@ -497,6 +661,7 @@ async fn receive(
     _frames: Frames,
     _proxy: WindowNotifier,
     _shutdown: &mut watch::Receiver<bool>,
+    _video_ready: watch::Sender<bool>,
     _width: u32,
     _height: u32,
 ) -> Result<(), Error> {
@@ -505,28 +670,20 @@ async fn receive(
 
 pub(crate) fn supported_codecs() -> Result<Vec<VideoCodec>, Error> {
     #[cfg(target_os = "windows")]
-    {
-        crate::windows_decoder::supported_codecs()
-    }
+    let mut codecs = crate::windows_decoder::supported_codecs()?;
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    {
-        crate::macos_decoder::supported_codecs()
-    }
+    let mut codecs = crate::macos_decoder::supported_codecs()?;
     #[cfg(target_os = "android")]
-    {
-        crate::android_decoder::supported_codecs()
-    }
+    let mut codecs = crate::android_decoder::supported_codecs()?;
     #[cfg(target_os = "linux")]
-    {
-        Ok(deskfleet_gstreamer_media::supported_decoder_codecs()?
-            .into_iter()
-            .map(|codec| match codec {
-                deskfleet_gstreamer_media::Codec::H264 => VideoCodec::H264,
-                deskfleet_gstreamer_media::Codec::H265 => VideoCodec::H265,
-                deskfleet_gstreamer_media::Codec::Av1 => VideoCodec::Av1,
-            })
-            .collect())
-    }
+    let mut codecs: Vec<VideoCodec> = deskfleet_gstreamer_media::supported_decoder_codecs()?
+        .into_iter()
+        .map(|codec| match codec {
+            deskfleet_gstreamer_media::Codec::H264 => VideoCodec::H264,
+            deskfleet_gstreamer_media::Codec::H265 => VideoCodec::H265,
+            deskfleet_gstreamer_media::Codec::Av1 => VideoCodec::Av1,
+        })
+        .collect();
     #[cfg(not(any(
         target_os = "linux",
         target_os = "windows",
@@ -534,9 +691,15 @@ pub(crate) fn supported_codecs() -> Result<Vec<VideoCodec>, Error> {
         target_os = "android",
         target_os = "ios"
     )))]
+    let mut codecs: Vec<VideoCodec> = Vec::new();
+
+    if !codecs.is_empty()
+        && crate::pyrowave_decoder::is_available()
+        && !codecs.contains(&VideoCodec::PyroWave)
     {
-        Ok(Vec::new())
+        codecs.push(VideoCodec::PyroWave);
     }
+    Ok(codecs)
 }
 
 #[cfg(target_os = "linux")]
@@ -545,5 +708,6 @@ fn linux_codec(codec: VideoCodec) -> deskfleet_gstreamer_media::Codec {
         VideoCodec::H264 => deskfleet_gstreamer_media::Codec::H264,
         VideoCodec::H265 => deskfleet_gstreamer_media::Codec::H265,
         VideoCodec::Av1 => deskfleet_gstreamer_media::Codec::Av1,
+        VideoCodec::PyroWave => unreachable!("PyroWave uses its own GPU decoder"),
     }
 }

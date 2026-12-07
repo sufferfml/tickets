@@ -10,6 +10,7 @@ export type { LocalApplication, LocalApplicationKind } from "./bindings.d.ts"
 export type { LocalNetworkAccessRequest } from "./bindings.d.ts"
 export type { NatMapping, NatFiltering, NatTestStatus, NatTestResult } from "./bindings.d.ts"
 export type { NativeSpeech, NativeSpeechEvent, NativeSpeechStatus } from "./bindings.d.ts"
+export type { GitBranchConfig, GitPolicyPreflight, GitRemote, GitWatchState } from "./bindings.d.ts"
 
 type Bindings = typeof import("./bindings.d.ts")
 let bindings: Bindings | undefined
@@ -27,6 +28,22 @@ export function configureNativeBindings(loader: () => Bindings): void {
 
 export function nativeInfo(): NativeInfo {
   return (bindings ??= loadBindings()).nativeInfo()
+}
+
+export function gitInspectPolicy(path: string, gitDirOnly = false) {
+  return (bindings ??= loadBindings()).gitInspectPolicy(path, gitDirOnly)
+}
+
+export function gitWatchState(root: string) {
+  return (bindings ??= loadBindings()).gitWatchState(root)
+}
+
+export function gitIgnoredPaths(root: string, paths: string[]) {
+  return (bindings ??= loadBindings()).gitIgnoredPaths(root, paths)
+}
+
+export function gitExpandUserPath(raw: string) {
+  return (bindings ??= loadBindings()).gitExpandUserPath(raw)
 }
 
 /** Read machine CPU and memory usage on a native worker. */
@@ -91,6 +108,11 @@ export function supportedVideoCodecs(displayId: number): Promise<string[]> {
 
 export function captureDisplays(): Promise<DisplayInfo[]> {
   return (bindings ??= loadBindings()).captureDisplays()
+}
+
+/** Report whether the active `self` desktop backend carries system audio. */
+export function desktopAudioSupported(): Promise<boolean> {
+  return (bindings ??= loadBindings()).desktopAudioSupported()
 }
 
 /** Check the daemon's Full Disk Access without opening macOS settings; null elsewhere. */
@@ -176,4 +198,12 @@ export function desktopSupported(): Promise<boolean> {
 /** Read Windows service and policy support for Ctrl+Alt+Del; false elsewhere. */
 export function secureAttentionSupported(): Promise<boolean> {
   return (bindings ??= loadBindings()).secureAttentionSupported()
+}
+
+export function createCredentialPipe(name: string, first: boolean) {
+  return (bindings ??= loadBindings()).createCredentialPipe(name, first)
+}
+
+export function windowsAskpassLauncher(): Buffer {
+  return (bindings ??= loadBindings()).windowsAskpassLauncher()
 }

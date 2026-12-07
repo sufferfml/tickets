@@ -1,7 +1,10 @@
 //! Authenticated Team gateway to the private Super Agent runtime.
 mod client;
+mod conclusions;
 mod config;
 mod content;
+pub(crate) use content::human_request_hash;
+mod lifecycle;
 mod mcp;
 mod rollout;
 
@@ -39,7 +42,20 @@ pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
                 "/machine-sessions",
                 web::post().to(config::register_machine_session),
             )
+            .route(
+                "/sessions/{sessionId}/archive",
+                web::post().to(lifecycle::archive),
+            )
+            .route(
+                "/sessions/{sessionId}/restore",
+                web::post().to(lifecycle::restore),
+            )
+            .route("/sessions/{sessionId}", web::delete().to(lifecycle::delete))
             .route("/sessions/{sessionId}/messages", web::post().to(message))
+            .route(
+                "/sessions/{sessionId}/conclusions",
+                web::get().to(conclusions::list),
+            )
             .route("/sessions/{sessionId}/cancel", web::post().to(cancel_turn))
             .route("/sessions/{sessionId}/stream", web::get().to(stream))
             .route("/usage", web::get().to(usage)),
@@ -166,7 +182,7 @@ fn runtime(state: &AppState) -> Result<&EveClient> {
     state.eve.as_ref().ok_or_else(client::unavailable)
 }
 
-fn hash(parts: &[&str]) -> String {
+pub(crate) fn hash(parts: &[&str]) -> String {
     let mut digest = Sha256::new();
     for part in parts {
         digest.update((part.len() as u64).to_be_bytes());
@@ -186,8 +202,8 @@ async fn period(state: &AppState, team: &str) -> Result<CloudTokenPeriod> {
     Ok(state.store.cloud_token_period(team).await?)
 }
 
-async fn require_session(state: &AppState, team: &str, session: &str) -> Result<()> {
-    if !client::valid_segment(session) || !state.store.owns_cloud_session(team, session).await? {
+fn validate_session_id(session: &str) -> Result<()> {
+    if !client::valid_segment(session) {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "not_found",
@@ -195,6 +211,22 @@ async fn require_session(state: &AppState, team: &str, session: &str) -> Result<
         ));
     }
     Ok(())
+}
+
+async fn require_session(state: &AppState, team: &str, session: &str) -> Result<()> {
+    validate_session_id(session)?;
+    if !state.store.owns_cloud_session(team, session).await? {
+        return Err(deskfleet_control_store::Error::NotFound.into());
+    }
+    Ok(())
+}
+
+async fn require_active_session(state: &AppState, team: &str, session: &str) -> Result<()> {
+    validate_session_id(session)?;
+    Ok(state
+        .store
+        .require_active_cloud_session(team, session)
+        .await?)
 }
 
 async fn list(
@@ -331,37 +363,139 @@ async fn deliver(
         .await?;
     let delivery = match saved {
         Some(delivery) => delivery,
-        None => {
-            // Schedule usage collection before delivery: eve may accept the
-            // message even when the HTTP acknowledgement is lost.
-            state.store.wake_cloud_meter(team, session).await?;
-            let sender = json!({"id": actor.user.id, "name": actor.user.name});
-            let response = client::send(
-                eve.post(&["eve", "v1", "session", session])?
-                    .header(SENDER_HEADER, URL_SAFE_NO_PAD.encode(sender.to_string()))
-                    .header("x-deskfleet-team-id", team)
-                    .header("x-deskfleet-login-id", &actor.id)
-                    .header("x-deskfleet-session-id", session)
-                    .json(&EveDelivery {
-                        message,
-                        idempotency_key: key,
-                    }),
-            )
-            .await?;
-            let sent: Delivered = response.json().await.map_err(|_| client::unavailable())?;
-            if sent.delivery_id.is_empty() {
-                return Err(client::unavailable());
-            }
-            state
-                .store
-                .finish_cloud_agent_request(key, &sent.delivery_id)
-                .await?
-        }
+        None => dispatch_message(state, eve, team, session, actor, key, message).await?,
     };
     if let Some(title) = message.title() {
         state.store.name_cloud_session(team, session, title).await?;
     }
     Ok(delivery)
+}
+
+pub(crate) struct WorkerPrincipal<'a> {
+    pub user_id: &'a str,
+    pub login_id: &'a str,
+}
+
+pub(crate) async fn authorize_worker_conversation(
+    state: &AppState,
+    team: &str,
+    session: &str,
+    principal: WorkerPrincipal<'_>,
+) -> Result<AuthSession> {
+    let login = state.store.delegated_login(principal.login_id).await?;
+    if login.user.id != principal.user_id {
+        return Err(ApiError::forbidden());
+    }
+    require_rollout(rollout_for_member(&login, state, team, TeamAction::UseSuperAgent).await?)?;
+    require_active_session(state, team, session).await?;
+    Ok(login)
+}
+
+/// A worker continuation retains the original delegated authority. Session access,
+/// membership, rollout, and billing admission are checked again at delivery.
+pub(crate) async fn deliver_worker_message(
+    state: &AppState,
+    team: &str,
+    session: &str,
+    principal: WorkerPrincipal<'_>,
+    exchange_id: &str,
+    key: &str,
+    text: &str,
+) -> Result<Option<String>> {
+    let login = authorize_worker_conversation(state, team, session, principal).await?;
+    let message = Message::Text(text.to_owned());
+    let admitted = period(state, team).await?.admitted;
+    let saved = state
+        .store
+        .cloud_message_request(
+            team,
+            key,
+            &message.fingerprint("worker-message", session),
+            session,
+            admitted,
+        )
+        .await?;
+    if let Some(delivery) = saved {
+        return Ok(Some(delivery));
+    }
+    dispatch_message_with_origin(
+        state,
+        runtime(state)?,
+        team,
+        session,
+        &login,
+        key,
+        &message,
+        Some(exchange_id),
+    )
+    .await
+}
+
+async fn dispatch_message(
+    state: &AppState,
+    eve: &EveClient,
+    team: &str,
+    session: &str,
+    actor: &AuthSession,
+    key: &str,
+    message: &Message,
+) -> Result<String> {
+    dispatch_message_with_origin(state, eve, team, session, actor, key, message, None)
+        .await?
+        .ok_or_else(ApiError::internal)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_message_with_origin(
+    state: &AppState,
+    eve: &EveClient,
+    team: &str,
+    session: &str,
+    actor: &AuthSession,
+    key: &str,
+    message: &Message,
+    exchange: Option<&str>,
+) -> Result<Option<String>> {
+    let guard = state.store.lock_cloud_session(team, session).await?;
+    if let Some(delivery) = guard.message_receipt(key).await? {
+        return Ok(Some(delivery));
+    }
+    if let Some(id) = exchange
+        && guard.exchange_superseded(id).await?
+    {
+        return Ok(None);
+    }
+    guard.require_active()?;
+    let sender = json!({"id": actor.user.id, "name": actor.user.name});
+    let response = client::send(
+        eve.post(&["eve", "v1", "session", session])?
+            .header(
+                "x-deskfleet-message-origin",
+                if exchange.is_some() { "worker" } else { "user" },
+            )
+            .header(
+                "x-deskfleet-user-request-hash",
+                if exchange.is_none() {
+                    message.human_text_hash()
+                } else {
+                    String::new()
+                },
+            )
+            .header(SENDER_HEADER, URL_SAFE_NO_PAD.encode(sender.to_string()))
+            .header("x-deskfleet-team-id", team)
+            .header("x-deskfleet-login-id", &actor.id)
+            .header("x-deskfleet-session-id", session)
+            .json(&EveDelivery {
+                message,
+                idempotency_key: key,
+            }),
+    )
+    .await?;
+    let sent: Delivered = response.json().await.map_err(|_| client::unavailable())?;
+    if sent.delivery_id.is_empty() {
+        return Err(client::unavailable());
+    }
+    Ok(Some(guard.finish_delivery(key, &sent.delivery_id).await?))
 }
 
 async fn cancel_turn(
@@ -372,18 +506,21 @@ async fn cancel_turn(
 ) -> Result<HttpResponse> {
     let (team, session) = path.into_inner();
     authorize(&req, &state, &team, TeamAction::UseSuperAgent).await?;
-    require_session(&state, &team, &session).await?;
+    require_active_session(&state, &team, &session).await?;
     let body: CancelRequest = read_body(&req, body).await?;
     // A delayed cancellation may only affect the turn the caller observed.
     if body.turn_id.trim().is_empty() {
         return Err(ApiError::bad("turnId must be nonempty"));
     }
+    let guard = state.store.lock_cloud_session(&team, &session).await?;
+    guard.require_active()?;
     client::send(
         runtime(&state)?
             .post(&["eve", "v1", "session", &session, "cancel"])?
             .json(&body),
     )
     .await?;
+    guard.finish().await?;
     Ok(HttpResponse::NoContent().finish())
 }
 

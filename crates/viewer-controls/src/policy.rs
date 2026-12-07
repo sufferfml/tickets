@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{Action, Status};
+use crate::{Action, CodecPreference, Status};
 
 pub const MODIFIERS: [&str; 4] = ["ControlLeft", "AltLeft", "ShiftLeft", "MetaLeft"];
 
@@ -42,7 +42,9 @@ pub struct ControlState {
 )]
 pub enum HostEvent {
     SelectDisplay { display_id: u32 },
+    SelectCodec { codec: CodecPreference },
     SetControl { control: bool },
+    SetAudioMuted { muted: bool },
     Reconnect,
     Disconnect,
 }
@@ -176,9 +178,16 @@ impl ControlState {
                 }
             }
             Action::ResetZoom if self.mobile => vec![E::ResetZoom],
+            Action::SetAudioMuted(muted) => {
+                vec![E::Emit(HostEvent::SetAudioMuted { muted: *muted })]
+            }
             Action::SelectDisplay(id) => vec![
                 E::Release(false),
                 E::Emit(HostEvent::SelectDisplay { display_id: *id }),
+            ],
+            Action::SelectCodec(codec) => vec![
+                E::Release(false),
+                E::Emit(HostEvent::SelectCodec { codec: *codec }),
             ],
             Action::SetControl(control) => {
                 let mut effects = vec![E::Release(false)];

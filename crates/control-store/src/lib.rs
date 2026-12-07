@@ -18,6 +18,7 @@ pub mod push;
 mod realtime;
 pub mod schema;
 mod search;
+pub mod session_exchanges;
 pub mod signaling_limits;
 mod site;
 mod site_usage;
@@ -29,18 +30,18 @@ mod turn_settings;
 mod turn_usage;
 
 pub use cloud_agent_requests::CloudPrewarm;
-pub use cloud_sessions::{CloudMeterCursor, CloudSessionSummary};
+pub use cloud_sessions::{CloudMeterCursor, CloudSessionGuard, CloudSessionSummary};
 pub use cloudflare_turn::{
     CloudflareTurnConfig, CloudflareTurnDailyUsage, CloudflareTurnUsageQuery,
 };
 pub use github_app::{GithubAppAccess, GithubAppGrant, GithubAppStatus, GithubAppTokens};
-pub use history::{LegacyHistoryCounts, LegacyHistoryCursor, PurgedHistoryCounts};
-pub use identity::normalize_email;
+pub use history::{HistoryUpload, LegacyHistoryCounts, LegacyHistoryCursor, PurgedHistoryCounts};
+pub use identity::{LOGIN_SESSION_LIFETIME_DAYS, LOGIN_SESSION_LIFETIME_MS, normalize_email};
 pub use machines::MachineRegistration;
 pub use peer_negotiations::{PeerCandidateState, PeerOfferState};
 pub use push::{
-    PushChannel, PushNotificationSettings, PushSubscriptionInput, PushSubscriptionTarget,
-    SessionTaskNotification, TaskNotificationKind,
+    CredentialNotification, PushChannel, PushNotificationSettings, PushSubscriptionInput,
+    PushSubscriptionTarget, SessionTaskNotification, TaskNotificationKind,
 };
 pub use realtime::RealtimeRoute;
 pub use super_agent::{
@@ -90,11 +91,13 @@ pub struct AuthSession {
     pub id: String,
     pub device_id: String,
     pub user: User,
+    pub expires_at: i64,
 }
 
 #[derive(Clone, Debug)]
 pub struct MachineAuth {
     pub machine: MachineRegistration,
+    token_hash: String,
 }
 
 impl ControlStore {
@@ -198,3 +201,5 @@ mod tests {
         }
     }
 }
+
+pub mod team_objective;

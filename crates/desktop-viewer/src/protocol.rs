@@ -15,13 +15,23 @@ pub(crate) enum Command {
         #[serde(rename = "relayOnly")]
         relay_only: bool,
         control: bool,
+        #[serde(default)]
+        audio: bool,
+        #[serde(default, rename = "audioMuted")]
+        audio_muted: bool,
         codec: Codec,
+        #[serde(default, rename = "forceCodec")]
+        force_codec: bool,
         width: u32,
         height: u32,
         /// Bound to this exact in-process Start when the mobile bridge submits it.
         #[cfg(target_os = "ios")]
         #[serde(skip)]
         clipboard: Option<crate::ios_clipboard_delivery::Receiver>,
+        /// Present when both endpoints support PyroWave. Wait out any remaining
+        /// downgrade cooldown before probing on this peer.
+        #[serde(rename = "pyrowaveProbeDelayMs")]
+        pyrowave_probe_delay_ms: Option<u32>,
     },
     Answer {
         sdp: String,
@@ -58,7 +68,7 @@ pub(crate) enum Command {
     Close,
 }
 
-pub(crate) use deskfleet_viewer_controls::Status;
+pub(crate) use deskfleet_viewer_controls::{CodecPreference, Status};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -76,13 +86,22 @@ pub(crate) struct UiState {
     pub(crate) status: Status,
     pub(crate) title: String,
     pub(crate) codec: Option<Codec>,
+    #[serde(default)]
+    pub(crate) codec_preference: CodecPreference,
+    #[serde(default)]
+    pub(crate) available_codecs: Box<[Codec]>,
     pub(crate) displays: Vec<Display>,
     pub(crate) display_id: u32,
     pub(crate) control: bool,
+    #[serde(default)]
+    pub(crate) audio_available: bool,
+    #[serde(default)]
+    pub(crate) audio_muted: bool,
     pub(crate) input_ready: bool,
     pub(crate) secure_attention: bool,
     pub(crate) error: Option<String>,
     pub(crate) settings_error: Option<String>,
+    pub(crate) input_error: Option<String>,
     pub(crate) locale: Option<String>,
     pub(crate) theme: Option<String>,
     pub(crate) platform: Option<String>,
@@ -94,6 +113,17 @@ pub(crate) enum Codec {
     H264,
     H265,
     Av1,
+    PyroWave,
+}
+impl From<Codec> for CodecPreference {
+    fn from(codec: Codec) -> Self {
+        match codec {
+            Codec::Av1 => Self::Av1,
+            Codec::H265 => Self::H265,
+            Codec::H264 => Self::H264,
+            Codec::PyroWave => Self::PyroWave,
+        }
+    }
 }
 impl From<Codec> for VideoCodec {
     fn from(value: Codec) -> Self {
@@ -101,6 +131,7 @@ impl From<Codec> for VideoCodec {
             Codec::H264 => Self::H264,
             Codec::H265 => Self::H265,
             Codec::Av1 => Self::Av1,
+            Codec::PyroWave => Self::PyroWave,
         }
     }
 }
@@ -110,6 +141,7 @@ impl From<VideoCodec> for Codec {
             VideoCodec::H264 => Self::H264,
             VideoCodec::H265 => Self::H265,
             VideoCodec::Av1 => Self::Av1,
+            VideoCodec::PyroWave => Self::PyroWave,
         }
     }
 }

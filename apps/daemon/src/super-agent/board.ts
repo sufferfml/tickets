@@ -65,6 +65,12 @@ export function requireWorkspaceTicket(room: SuperRoom, ticketId: string): Store
   return ticket
 }
 
+export function requireWorkerControlTicket(room: SuperRoom, ticketId: string): StoredSuperTicket {
+  const ticket = requireWorkspaceTicket(room, ticketId)
+  if (ticket.objective || ticket.objectiveId) throw new BoardPolicyError("invalid_state", "Use the Owner Agent to control this objective and its assignments.")
+  return ticket
+}
+
 /** Classify a legacy pre-board ticket using persisted dispatch/stop intents without mutating stored data. */
 export function classifyTicketWithIntents(
   ticket: StoredSuperTicket,

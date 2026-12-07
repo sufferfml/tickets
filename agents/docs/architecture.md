@@ -50,7 +50,7 @@ Swift and Kotlin supply lifecycle and system IME adapters. Kotlin connects
 Android's clipboard to the shared Rust policy. On iOS the mounted Rust video
 view owns the policy and accesses UIKit's pasteboard through `objc2-ui-kit`.
 Decoded pixels stay in Rust. Control gathers input (pointer, keyboards, shortcuts, clipboard, and
-mobile pinch zoom); Config gathers display, control permission, full screen, and
+mobile pinch zoom); Config gathers display, video codec, control permission, full screen, and
 the connection; Monitor shows receiver-side stream health.
 One desktop viewer process keeps
 its window while Electron replaces or stops the receiving peer. Per-window
@@ -178,6 +178,17 @@ charged at first settlement, including when the stream is replayed after a rate
 change. [Super Agent setup](../../apps/super-agent/README.md) describes
 runtime configuration and the API, and [billing](identity-billing.md#monthly-credits)
 defines the allowance.
+
+The Team conversation list includes active and archived Super Agent Sessions.
+For hosted conversations, the Team binding records the archive flag. Archive
+requests cancellation in Eve and preserves read access. Restore reopens the
+same conversation. Delete ends the Eve Session and tombstones its Team binding.
+The tombstone acknowledges repeated deletion by the owning Team and blocks
+transcript access and replay of create and message receipts. The meter can
+still settle previously accepted work. Eve retains its workflow data.
+For BYOA conversations the owning Machine executes archive, restore, and
+delete. The Team list reads archive state from that registration's synchronized
+Session summary and observes deletions from its inventory.
 
 ### Multiple API instances
 
@@ -482,7 +493,7 @@ Administrators cannot remove or demote the owner; the owner must transfer
 ownership to an existing active, verified member before leaving. The former owner
 becomes an administrator. Members can enroll their own machines, configure Providers,
 create or delete Workspaces, and create, archive, restore, or delete Sessions.
-The archived Sessions page exposes deletion after a hold-to-confirm action.
+The archived Sessions page asks for [explicit confirmation before deletion](agent-sessions.md#archive-and-restore-in-the-backend-release).
 Per-Workspace sharing rules are not part of the initial role model. Server and
 daemon authorization still checks the requested action and Team rather than
 treating a connected peer as authority.
@@ -1020,11 +1031,12 @@ daemon consumers use that directory. Standalone headless daemons default to
 ignores that environment variable and does not import data from the headless
 directory.
 
-On Linux and Windows default profiles, the desktop host stores Session
+On macOS, Linux, and Windows default profiles, the desktop host stores Session
 attachments and default Session worktrees under
-`$XDG_DATA_HOME/deskfleet/daemon` (or `~/.local/share/deskfleet/daemon`) and
-`%LOCALAPPDATA%\deskfleet\daemon`. This layout keeps agent files outside
-configuration directories that terminal sandboxes block. Profiles started with
+`$XDG_DATA_HOME/deskfleet/daemon` (or `~/.local/share/deskfleet/daemon`) on
+macOS and Linux, and `%LOCALAPPDATA%\deskfleet\daemon` on Windows. This layout
+keeps agent files outside configuration directories that terminal sandboxes
+block and avoids spaces in default macOS worktree paths. Profiles started with
 `--user-data-dir` keep all files inside `<userData>/daemon`.
 
 Desktop first-run setup uses a welcome page: account sign-in, a choice to allow
@@ -1205,9 +1217,12 @@ from the OS installer package name:
 Web clients use the browser Notifications API for task completion and pending
 input alerts while the page is running. Web and Electron share the account-wide
 task monitor, including its history baseline and event deduplication. The Web
-account shell owns its monitor and live notifications across machine changes;
-leaving the page stops observation, and account changes dismiss existing alerts.
-Returning from the browser's page cache starts a fresh monitor.
+account shell owns its monitor and live notifications across machine changes.
+It observes Sessions only while browser permission is granted, the notification
+switch is on, and at least one alert type is enabled. Losing eligibility or
+leaving the page stops observation and dismisses live alerts. Re-enabling
+alerts or returning from the browser's page cache starts a fresh baseline
+when eligible. Account changes also dismiss existing alerts.
 
 Browser onboarding offers an explicit **Enable notifications** action before
 continuing into the account UI. Only that click, or the corresponding action in
@@ -1488,12 +1503,13 @@ local and remote action checks, actor attribution, revocation, reconciliation,
 and maximum 24-hour grant expiry, including outgoing events. See
 [local authorization](webrtc-security.md#local-channel-authorization).
 
-Messages preserve string/binary form and ordering, with a 64 KiB frame limit,
-1 MiB byte budgets, and bounded pending-message counts. Daemon output waits for a
-preload delivery acknowledgement before the next frame; a five-second delivery
-deadline releases stalled viewers. The existing Agent and terminal service
-queues remain bounded, and terminal consumption acknowledgements still wait for
-xterm separately. One viewer cannot hold up another viewer or the Agent process.
+Messages preserve string/binary form and ordering, with a 64 KiB frame limit.
+The daemon pipelines up to 1 MiB of encoded output and 1,024 frames per control
+socket. Each one-way preload delivery acknowledgement releases the matching
+frame's credit. When the window fills, the writer waits for credit or socket
+drain. Closing the socket or revoking the grant releases pending writes.
+Agent and terminal service queues remain bounded. Terminal consumption credit
+advances separately when xterm consumes the bytes.
 
 Closing a channel, losing a renderer, or changing accounts releases
 its viewers while Agents and shells continue. Reconnection uses existing
@@ -1519,23 +1535,27 @@ Team, and Machine. Four reliable, ordered DataChannels are negotiated once:
 | Bulk | File frames and terminal history replay |
 
 The [Mux engine](../../packages/client/src/mux/connection.ts) supplies independent
-logical streams with bounded queues, receive credits, and fair scheduling within
+logical streams with bounded queues, receive credits (128 KiB for Agent and
+terminal streams; 8 MiB with coalesced credit updates for `files` streams), and fair scheduling within
 each lane. Frames are at most 16 KiB, including their header. Per-stream message
 sequences preserve order across lanes. A terminal attachment retains its existing
 `replayEnd` acknowledgement barrier before switching from bulk replay to live
 output; ready and subsequent output use the terminal lane. Multiple embedded
 views retain separate replay and consumption state without extra physical peers.
 The lanes share SCTP congestion control and network bandwidth.
-Remote send-buffer backpressure allows up to 30 seconds for the current frame
-to drain while retaining the existing byte and message limits. A recovered
-sender continues in order; a permanently stalled transport still releases its
-resources. Transient peer disconnection has a separate 30-second recovery grace.
+When a Mux stream exhausts its receive credit, streams with credit can still
+use the same lane. Native writers await SCTP capacity and browser writers resume
+on the DataChannel's low-water event (16 KiB / 32 KiB on interactive lanes;
+4 MiB / 8 MiB on the bulk lane). Closing the peer releases waiting writers.
+Transient peer disconnection has a separate 30-second recovery grace.
 
 The [client registry](../../packages/client/src/mux-client.ts) shares pending
 negotiations and retains working peers independently of their individual views.
 The browser owns its registry with the authenticated central client. Electron
 owns its registry and native peers in the main process; renderer Agent/Terminal
 streams use a bounded, document-owned IPC bridge, and files use that same registry.
+Renderer delivery ACKs release IPC capacity. When that window fills, the bridge
+withholds further Mux credit for the affected stream until the renderer catches up.
 Closing a logical stream releases its handler without stopping a shell or Agent
 process, or closing sibling streams. Peer failure, grant expiry, revocation, and
 account changes release all streams. Business requests are never automatically
@@ -1623,7 +1643,13 @@ shell. The UI supports local machine-scoped terminals. See
 [terminal integration](terminals.md) for dial/hangup, durable history, and flow
 control.
 
-Git inspection uses the Git CLI's machine-readable output on the owning daemon.
+Git inspection uses system Git's machine-readable output (`status --porcelain=v2 --branch -z`,
+`diff`, `for-each-ref`) on the owning daemon while offloading repository discovery,
+untrusted-repository config policy preflight, index reads, and `.gitignore`
+matching to pure-Rust `gix-*` sub-crates inside `@deskfleet/native`. Keeping
+status, diffs, refs, network access, and worktree mutations on system Git avoids
+maintaining a second diff engine and preserves full `reftable`, SHA-256, and
+combined conflict diff support under the [Git automation policy](agent-sessions.md#git-automation-policy).
 Session-scoped queries resolve the captured directories to their checkouts and
 retrieve branch, HEAD, staged/unstaged/untracked status, and file diffs. Several
 bindings in one checkout share its result; non-Git directories remain usable and
@@ -1739,8 +1765,11 @@ Agent reads and operations; both default off. The target daemon reads this
 consent on every request. These tools use the authenticated backend management
 RPC route with the source Machine, Team, user, and Session bound by the issuing
 daemon. Settings configures additional MCP servers separately; the built-in
-server is always injected. Cross-machine Agent messaging remains subsequent
-work. The [Scheduled Tasks and MCP guide](scheduled-tasks.md)
+server is always injected. Addressed Session questions and delegated results return
+through the Team control plane. The control store binds each exchange to its
+originating conversation and recipient. Target registrations own their execution
+journals. The [Super Agent delegation contract](super-agent-delegation.md)
+describes continuations, review dependencies and recovery. The [Scheduled Tasks and MCP guide](scheduled-tasks.md)
 owns timing, persistence, authorization, and provider injection details.
 
 ## History and authorization
@@ -1759,6 +1788,11 @@ flush the window first. Preview offsets never advance durable history cursors.
 An abnormal daemon exit can lose the uncommitted tail. Reconnecting viewers
 discard their old preview and obtain the current tail after their authorized
 snapshot, while central synchronization reads only committed history.
+The daemon captures the first history page, command receipts, and snapshot for
+up to 16 Sessions in one SQLite read transaction. It groups uploads by size.
+The central server commits and acknowledges each Session independently, so a
+failed Session can retry while others advance. The daemon advances the receipt
+cursor only after the server acknowledges the last page for that capture.
 The owning daemon remains
 the single writer even when multiple clients operate concurrently.
 Central event pages and their completeness watermark are read in one SQL
@@ -1923,7 +1957,7 @@ The Rust workspace contains:
 | `deskfleet-server` | Actix Web application in `apps/server` |
 | `deskfleet-desktop-service` | Thin Windows service executable in `apps/desktop-service`, hosting native desktop workers |
 | `deskfleet-viewer-controls` | Rust nshm defining viewer actions, input gates, and ordered host effects |
-| `deskfleet-desktop-viewer` | Native H.264/HEVC/AV1 receive/decode, bounded decoded-frame queue, NSH/GPUI desktop presentation, and remote input; thin viewer executable |
+| `deskfleet-desktop-viewer` | Native H.264/HEVC/AV1 receive/decode, Opus audio playback, bounded decoded-frame queue, NSH/GPUI desktop presentation, and remote input; thin viewer executable |
 
 Dependencies flow `server -> protocol -> model`, `server -> control-store -> protocol`,
 `node -> store -> model/migration` for local catalog persistence,
@@ -1983,9 +2017,9 @@ and open a terminal. Work continues after closing the client, reconnecting
 restores the Session view, and synchronized history remains available while the
 machine is offline. Validate direct and TURN-relayed connections.
 
-Cross-machine MCP coordination follows that workflow. Bundling provider binaries,
-additional terminal backends, and Linux system audio remain separate follow-up
-work. Linux Wayland and X11 capture share the existing GStreamer encoding path.
+Cross-machine MCP coordination follows that workflow. Bundling provider binaries and additional terminal backends remain separate follow-up
+work. Linux Wayland and X11 share GStreamer video encoding and optional
+PulseAudio-compatible output monitor capture.
 
 ## References
 

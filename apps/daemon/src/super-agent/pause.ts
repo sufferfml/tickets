@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import type { AgentActor, AgentSnapshot } from "@deskfleet/protocol/agent"
 import type { SuperPauseTicketParams, SuperTicketExecutionState } from "@deskfleet/protocol/super-agent"
-import { assertHumanBoardActor, assertTicketVersion, BoardPolicyError, bumpTicketVersion, classifyTicketWithIntents, requireWorkspaceTicket } from "./board.ts"
+import { assertHumanBoardActor, assertTicketVersion, BoardPolicyError, bumpTicketVersion, classifyTicketWithIntents, requireWorkerControlTicket } from "./board.ts"
 import { observeWorkerInputs, withdrawDispatch } from "./stop.ts"
 import type { DispatchIntent, StoredSuperTicket, SuperRoom, SuperUserState } from "./state.ts"
 import { activeTurn, type SuperWorkers } from "./worker.ts"
@@ -33,7 +33,7 @@ export function requestTicketPause(
   assertHumanBoardActor(actor)
   const room = state.rooms.find(item => item.workspaceId === params.workspaceId)
   if (!room) throw new BoardPolicyError("cross_workspace", "Unknown workspace")
-  const ticket = requireWorkspaceTicket(room, params.ticketId)
+  const ticket = requireWorkerControlTicket(room, params.ticketId)
   if (ticket.archiveState) {
     throw new BoardPolicyError("invalid_state", "Archived tickets cannot be paused.")
   }

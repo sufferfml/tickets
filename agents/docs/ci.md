@@ -61,6 +61,10 @@ DEB/RPM validation also runs after packaging builds in `ci.yml`.
   script, and desktop main/shared/client checks, without repeating the happy-dom renderer
   project. Windows tests have a 45-minute job deadline to accommodate cold Rust
   builds and cache upload. Linux and macOS tests have a 30-minute deadline.
+  The Windows job exercises the release key generator and signer with a
+  temporary ML-DSA-65 key. Rust verifies the resulting desktop service manifest
+  and checks that tampering is rejected. Run it locally with
+  `mise exec -- cargo test --locked -p deskfleet-windows-desktop --test ml_dsa_interop -- --ignored`.
   Each platform also runs `mise run desktop:smoke-dsh` against Electron's Node
   host, plus `mise run desktop:smoke-proxy` to verify backend sign-in, bearer HTTP,
   and WebSocket events through an isolated session proxy with direct access refused
@@ -159,14 +163,15 @@ DEB/RPM validation also runs after packaging builds in `ci.yml`.
   the CI mise environment and retries the install once after a transient
   failure: hosted macOS runners have SIGKILL'd rustup during the first attempt.
 - `.github/actions/setup-build/action.yml` calls setup-mise with each job's
-  required tool subset (`tools`), skips Linux desktop viewer dev packages and
-  Windows LLVM lookup when `install-native-deps` is `false`, installs the
-  workspace, and configures shared Cargo caches for the Test and Build workflows.
+  required tool subset (`tools`), installs the workspace, and configures shared
+  Cargo caches for the Test and Build workflows. Native desktop jobs also set up
+  the macOS Metal compiler, Linux viewer libraries, or Windows LLVM libclang.
   It writes a cache restore summary for each job.
 
 The build matrix covers Linux x64/arm64, macOS arm64/x64, and Windows x64. The
-Intel macOS job uses the native `macos-26-intel` runner and the same build and
-packaging steps as Apple Silicon. Each server/daemon archive, such as
+Apple Silicon builds and platform tests use the Xcode 27 SDKs on the
+`xcode-27` runner. Intel packages build natively on `macos-26-intel` with Xcode 26.6
+because Xcode 27 requires an Apple Silicon host. Each server/daemon archive, such as
 `deskfleet-macos-x64.tar.gz`, contains `deskfleet-server` and `deskfleet-daemon`
 (`.exe` on Windows).
 Separate desktop artifacts contain macOS arm64/x64 DMG/ZIP, Windows x64 NSIS, and
@@ -252,7 +257,7 @@ Configure these environment variables:
 | `SENTRY_URL` | Optional self-hosted Sentry URL; defaults to `https://sentry.io/`. |
 | `IOS_APP_PROFILE_NAME` | Exact name of the existing App Store Connect provisioning profile for `ai.yetanother.deskfleet`. |
 | `IOS_BROADCAST_PROFILE_NAME` | Exact name of the existing App Store Connect provisioning profile for `ai.yetanother.deskfleet.BroadcastUpload`. |
-| `DESKFLEET_WINDOWS_SERVICE_PUBLIC_KEYS` | Optional comma-separated `<keyId>:<base64>` Ed25519 public keys compiled into `deskfleet-maintenance-service.exe` for verifying silent Windows desktop service updates. Generate with `node scripts/windows-service-signing.ts keygen`. |
+| `DESKFLEET_WINDOWS_SERVICE_PUBLIC_KEYS` | Comma-separated `<keyId>:<base64 DER SPKI>` ML-DSA-65 public keys compiled into the maintenance service. Required when signing Windows desktop service updates. |
 | `WINDOWS_SERVICE_SIGNING_KEY_ID` | Optional key ID matching `WINDOWS_SERVICE_SIGNING_KEY` (defaults to `v1`). |
 
 The reusable Build workflow binds its packaging job to `production` only when
@@ -294,7 +299,7 @@ Configure these secrets in the same environment:
 | `ANDROID_GOOGLE_SERVICES_JSON` | Optional `google-services.json` (plain JSON or base64) staged into `apps/web/android/app/google-services.json` during production Android builds and removed afterward. |
 | `IOS_GOOGLE_SERVICE_INFO_PLIST` | Optional `GoogleService-Info.plist` (plain XML or base64) staged into `apps/web/ios/App/App/GoogleService-Info.plist` during signed iOS builds and removed afterward. |
 | `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON` | Google Play Developer API service account JSON credentials for publishing to the `internal` track. |
-| `WINDOWS_SERVICE_SIGNING_KEY` | Optional base64-encoded PKCS#8 Ed25519 private key used during Windows packaging to sign `deskfleet-desktop-service.manifest.json` for silent `DeskFleetMaintenance` updates. |
+| `WINDOWS_SERVICE_SIGNING_KEY` | Optional base64-encoded PKCS#8 ML-DSA-65 private key used during Windows packaging to sign `deskfleet-desktop-service.manifest.json`. |
 
 The release overlay requires signing and notarization; missing credentials or a
 failure prevents publication. PR, main, and ordinary manual Build runs package
@@ -359,6 +364,41 @@ version as its own. Headless downloads remain separate server/daemon archives
 (`deskfleet-macos-{arm64,x64}.tar.gz` on macOS). English, Chinese, and Japanese
 pages share the same selection logic and localized instructions.
 
+### Windows service signing key
+
+To enable signed updates for the Windows desktop service, run the following
+from the repository root with the locked Node toolchain. This creates a private
+key file outside the checkout. Keep a protected backup for future releases.
+
+```sh
+(
+  umask 077
+  set -C
+  mise exec -- node scripts/windows-service-signing.ts keygen v1 > "$HOME/deskfleet-windows-signing.env"
+)
+```
+
+Set the public key as a GitHub Actions variable and the private key as a secret
+in the `production` environment. The following commands configure the first key
+with the default ID `v1`. When choosing another ID, also set the environment
+variable `WINDOWS_SERVICE_SIGNING_KEY_ID` to that ID.
+
+```sh
+(
+  set -eu
+  . "$HOME/deskfleet-windows-signing.env"
+  printf '%s' "$DESKFLEET_WINDOWS_SERVICE_PUBLIC_KEYS" |
+    gh variable set DESKFLEET_WINDOWS_SERVICE_PUBLIC_KEYS --env production --repo yet-another-ai/deskfleet
+  printf '%s' "$WINDOWS_SERVICE_SIGNING_KEY" |
+    gh secret set WINDOWS_SERVICE_SIGNING_KEY --env production --repo yet-another-ai/deskfleet
+)
+```
+
+The release compiles the public key into the maintenance service and signs the
+desktop service manifest during Windows packaging. Installed maintenance
+services gain the new trust key through the administrator-approved **Update**
+action in Settings.
+
 ### iOS distribution signing and TestFlight
 
 Tagged iOS releases and signed rehearsals reuse one Apple Distribution identity
@@ -397,8 +437,9 @@ they expire, are revoked, or the required entitlements change.
 both archive and export. Profiles apply only to their owning application targets,
 not SwiftPM libraries. Xcode receives no API credentials or permission to create
 signing assets. Local Debug signing remains automatic, while ordinary CI builds
-without signing. iOS packaging and TestFlight upload select Xcode 26.6 explicitly
-on `macos-26`; changing the pinned toolchain requires a reviewed workflow change.
+without signing. iOS simulator tests, device archives, and TestFlight uploads all
+select Xcode 27.2 on the `xcode-27` runner. The app and its broadcast extension
+build with the iOS 27.2 SDK and target iOS 16 or later.
 Credentials and the installed profiles are removed even when a step fails.
 Failed builds retain the archive result bundle and build/export logs in the
 `deskfleet-ios-diagnostics` artifact for seven days; private keys, keychains,

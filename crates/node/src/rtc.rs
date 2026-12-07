@@ -26,6 +26,7 @@ pub enum VideoCodec {
     H264,
     H265,
     Av1,
+    PyroWave,
 }
 
 #[napi(object)]
@@ -76,7 +77,7 @@ pub struct PeerEvent {
     pub data: Option<Buffer>,
     pub is_string: Option<bool>,
     pub error: Option<String>,
-    /// `"encoder"` when the viewer may negotiate the next codec. Absent for every other failure.
+    /// A codec fallback reason when the viewer should replace the peer.
     pub reason: Option<String>,
 }
 
@@ -184,6 +185,7 @@ pub async fn create_peer(config: PeerConfig) -> Result<NativePeer> {
             VideoCodec::H264 => rtc::VideoCodec::H264,
             VideoCodec::H265 => rtc::VideoCodec::H265,
             VideoCodec::Av1 => rtc::VideoCodec::Av1,
+            VideoCodec::PyroWave => rtc::VideoCodec::PyroWave,
         }),
         audio: config.audio.unwrap_or(false),
     };
@@ -265,21 +267,26 @@ impl NativePeer {
             .map_err(native_error)
     }
 
+    /// Ordered writers can wait for send capacity. Other callers receive backpressure immediately.
     #[napi(ts_return_type = "Promise<void>")]
     pub fn send_data<'env>(
         &self,
         env: &'env Env,
         label: String,
         data: BufferSlice<'env>,
+        wait_for_capacity: Option<bool>,
     ) -> Result<PromiseRaw<'env, ()>> {
         // Snapshot on the JS thread before returning: callers may immediately reuse
         // their mutable Buffer. Only owned storage crosses into the async transport.
         let data = data.as_ref().to_vec();
         let peer = Arc::clone(&self.peer);
         env.spawn_future(async move {
-            peer.send_data(&label, data.into())
-                .await
-                .map_err(native_error)
+            if wait_for_capacity.unwrap_or(false) {
+                peer.send_data_when_writable(&label, data.into()).await
+            } else {
+                peer.send_data(&label, data.into()).await
+            }
+            .map_err(native_error)
         })
     }
 

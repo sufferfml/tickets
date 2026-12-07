@@ -1,6 +1,6 @@
 {
   "name": "@deskfleet/daemon",
-  "version": "0.24.0",
+  "version": "0.29.0",
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
@@ -8,6 +8,7 @@
     ".": "./src/index.ts",
     "./adapters": "./src/acp/adapters.ts",
     "./terminal-images": "./src/terminals/images.ts",
+    "./terminal-askpass": "./src/terminals/askpass.ts",
     "./control-client": "./src/control/client.ts",
     "./control-discovery": "./src/control/discovery.ts",
     "./control-request": "./src/control/request.ts",
@@ -16,7 +17,7 @@
     "./files-paths": "./src/files/paths.ts"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "2.8.0",
+    "@agentclientprotocol/sdk": "2.12.0",
     "@deskfleet/agent-antigravity": "workspace:*",
     "@deskfleet/agent-claude-code": "workspace:*",
     "@deskfleet/agent-codebuddy": "workspace:*",

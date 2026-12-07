@@ -12,6 +12,20 @@ import {
   resolveTicketBoardState,
 } from "./super-agent-board.ts"
 
+test("objective parents follow the owner decision and cannot start single-worker operations", () => {
+  const child = resolveTicketBoardState({ id: "child", objectiveId: "parent", stage: "in_progress", executionState: "paused" })
+  assert.equal(child.canHumanResume, false)
+  for (const [state, column, isPaused] of [
+    ["working", "in_progress", false], ["blocked", "in_progress", false],
+    ["stopped", "in_progress", true], ["accepted", "completed", false],
+  ] as const) {
+    const board = resolveTicketBoardState({ id: "parent", objective: { state }, stage: "backlog" })
+    assert.equal(board.column, column)
+    assert.equal(board.isPausedZone, isPaused)
+    assert.deepEqual([board.canHumanPause, board.canHumanResume, board.canHumanRetryDispatch], [false, false, false])
+  }
+})
+
 test("resolves all four fixed columns and pause zone eligibility consistently", () => {
   const backlog = resolveTicketBoardState({ id: "t-1", stage: "backlog", executionState: "idle" })
   assert.equal(backlog.column, "backlog")

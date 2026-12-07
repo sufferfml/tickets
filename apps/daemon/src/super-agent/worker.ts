@@ -55,7 +55,11 @@ export async function deliverSuperIntent(ctx: DispatchContext): Promise<void> {
     const actor = await ctx.authorize(operation.actor)
     const workspace = await ctx.workspace()
     if (ctx.suspended?.() || ctx.current()?.stop || ctx.current()?.phase === "withdrawn") return
-    await ctx.checkpoint({ phase: "working", workspaceId: workspace.id, context: operation.context || workspace.context })
+    const effectiveContext = operation.context || workspace.context
+    if (operation.baseBranch && effectiveContext !== "worktree") {
+      throw new Error("baseBranch requires a Git worktree workspace")
+    }
+    await ctx.checkpoint({ phase: "working", workspaceId: workspace.id, context: effectiveContext })
     let sessionId = operation.sessionId
     if (!sessionId) {
       if (operation.operation !== "submit") throw new Error("No worker session to interrupt")
@@ -67,17 +71,17 @@ export async function deliverSuperIntent(ctx: DispatchContext): Promise<void> {
         snapshot = await workers.journal.read(saved.sessionId)
       } else {
         if (ctx.suspended?.() || ctx.current()?.stop) return
-        const readOnly = operation.readOnly === true
         const explicitYolo = ctx.autoApproveNewWorker()
-        let selection = readOnly
-          ? (operation.workerSelection
-              ? {
-                  ...(operation.workerSelection.model !== undefined ? { model: operation.workerSelection.model } : {}),
-                  ...(operation.workerSelection.reasoningEffort !== undefined ? { reasoningEffort: operation.workerSelection.reasoningEffort } : {}),
-                }
-              : undefined)
-          : (operation.workerSelection ? { ...operation.workerSelection } : undefined)
-        if (!readOnly && operation.explicitWorkerModeReset && selection?.mode === undefined) {
+        const readOnly = operation.readOnly === true
+        let selection = operation.workerSelection ? { ...operation.workerSelection } : undefined
+        if (readOnly) {
+          selection = selection
+            ? {
+                ...(selection.model !== undefined ? { model: selection.model } : {}),
+                ...(selection.reasoningEffort !== undefined ? { reasoningEffort: selection.reasoningEffort } : {}),
+              }
+            : undefined
+        } else if (operation.explicitWorkerModeReset && selection?.mode === undefined) {
           const config = await workers.handle("_deskfleet/agent/configuration", {
             provider: operation.provider,
             workspaceId: workspace.id,
@@ -90,10 +94,14 @@ export async function deliverSuperIntent(ctx: DispatchContext): Promise<void> {
             selection = { ...selection, mode: config.modes.currentValue }
           }
         }
+        const effectiveContext = operation.context || workspace.context
         snapshot = await workers.handle("_deskfleet/session/create", {
           operationId: operation.createId, workspaceId: workspace.id, provider: operation.provider,
-          ...selection, ...(readOnly && { readOnly: true }), ...(explicitYolo !== undefined ? { yolo: explicitYolo } : {}),
-          title: operation.prompt.split("\n")[0]!.slice(0, 100), context: operation.context || workspace.context,
+          ...selection,
+          ...(readOnly && { readOnly: true }),
+          ...(explicitYolo !== undefined ? { yolo: explicitYolo } : {}),
+          ...(effectiveContext === "worktree" && operation.baseBranch ? { baseBranch: operation.baseBranch } : {}),
+          title: operation.prompt.split("\n")[0]!.slice(0, 100), context: effectiveContext,
         }, actor) as AgentSnapshot
       }
       if (snapshot.session.workspaceId !== workspace.id) throw new Error("Worker is outside the ticket workspace")
@@ -134,7 +142,12 @@ export async function deliverSuperIntent(ctx: DispatchContext): Promise<void> {
       if (boundInvocation) await requireWorkerCommand(workers, actor, operation.provider, operation.commandName, operation.skills ?? [], { sessionId })
       const references = operation.references?.length
         ? await workers.handle("_deskfleet/composer/resolve", { sessionId, references: operation.references }, actor) as AgentInput["content"] : []
-      const attachments = operation.attachmentKeys?.length ? await ctx.loadAttachments(operation.attachmentKeys) : []
+      const storedAttachments = operation.attachmentKeys?.length ? await ctx.loadAttachments(operation.attachmentKeys) : []
+      const attachments = operation.attachmentIndices?.map(index => {
+        const attachment = storedAttachments[index]
+        if (!attachment) throw new Error("Assigned attachment is unavailable")
+        return attachment
+      }) ?? storedAttachments
       if (ctx.suspended?.() || ctx.current()?.stop || ctx.current()?.phase === "withdrawn") return
       const meta: Record<string, unknown> = {
         ...(operation.adhdEnabled && { [adhdReplyMarker]: true }),
@@ -357,9 +370,10 @@ export async function resolveWorkingIntentInputs(
 ): Promise<Map<string, string>> {
   const resolved = new Map<string, string>()
   for (const intent of intents) {
-    if (intent.sessionId !== sessionId || intent.phase !== "working" || intent.inputId || intent.operation === "stop") continue
+    if (intent.sessionId !== sessionId || (intent.phase !== "working" && !intent.objectiveVersion) || intent.inputId || intent.operation === "stop") continue
     const cmd = await journal.command(intent.submitId)
-    const matched = cmd ? snapshot.inputs.find(inp => inp.submissionCommandId === cmd.id)?.id ?? (cmd.result as AgentReceipt | undefined)?.inputId : undefined
+    if (!cmd || cmd.method !== "_deskfleet/input/submit" || cmd.sessionId && cmd.sessionId !== sessionId) continue
+    const matched = snapshot.inputs.find(inp => inp.submissionCommandId === cmd.id)?.id ?? (cmd.result as AgentReceipt | undefined)?.inputId
     if (matched) resolved.set(intent.id, matched)
   }
   return resolved

@@ -16,6 +16,8 @@ members = [
     "crates/native",
     "crates/nvenc",
     "crates/nvenc-sys",
+    "crates/pyrowave",
+    "crates/pyrowave-sys",
     "crates/node",
     "crates/protocol",
     "crates/store",
@@ -23,19 +25,21 @@ members = [
     "crates/windows-desktop",
     "crates/x11",
 ]
-exclude = [".agents/skills/rust-skills/checks", "vendor/portable-pty"]
+exclude = [".agents/skills/rust-skills/checks", "vendor/portable-pty", "vendor/webrtc"]
 resolver = "3"
 
 [patch.crates-io]
 # Keep PTY child FD cleanup compatible with Chromium's close() ownership checks.
 # Remove after adopting an upstream release with this fix; see the vendored README.
 portable-pty = { path = "vendor/portable-pty" }
+# TURN/TCP and handshake driver fixes for 0.21.2 are documented in vendor/webrtc/README.deskfleet.md.
+webrtc = { path = "vendor/webrtc" }
 # Keep aarch64-apple-ios builds working with libc >= 0.2.190 until nix publishes
 # a release containing https://github.com/nix-rust/nix/pull/2821 (issue #2830).
 nix = { git = "https://github.com/nix-rust/nix", rev = "f9ba3ed0698255d93240b07ecbf39ecb05a8a5cd" }
 
 [workspace.package]
-version = "0.24.0"
+version = "0.29.0"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
@@ -54,6 +58,8 @@ deskfleet-windows-desktop = { path = "crates/windows-desktop" }
 deskfleet-x11 = { path = "crates/x11" }
 deskfleet-nvenc = { path = "crates/nvenc" }
 deskfleet-nvenc-sys = { path = "crates/nvenc-sys" }
+pyrowave = { path = "crates/pyrowave" }
+pyrowave-sys = { path = "crates/pyrowave-sys" }
 deskfleet-model = { path = "crates/model" }
 deskfleet-migration = { path = "crates/migration" }
 deskfleet-store = { path = "crates/store" }
@@ -65,7 +71,11 @@ actix-web = { version = "4.17", default-features = false, features = ["macros"] 
 async-trait = "0.1"
 base64 = "0.23"
 bytes = "1"
-ed25519-dalek = { version = "3.0", default-features = false }
+dunce = "1.0.5"
+gix-config = { version = "0.63.0", features = ["sha256"] }
+gix-discover = { version = "0.58.0", features = ["sha256"] }
+gix-path = "0.14.2"
+gix-worktree = { version = "0.60.0", default-features = false, features = ["sha1", "sha256"] }
 sha2 = "0.11"
 napi = { version = "3.15", default-features = false, features = ["napi8", "dyn-symbols", "tokio_rt"] }
 napi-build = "2.6"
@@ -101,6 +111,7 @@ objc2-core-video = "0.3"
 objc2-core-foundation = "0.3"
 objc2-core-graphics = "0.3"
 objc2-foundation = "0.3"
+objc2-io-kit = "0.3"
 objc2-io-surface = "0.3"
 objc2-screen-capture-kit = "0.3"
 objc2-video-toolbox = "0.3"

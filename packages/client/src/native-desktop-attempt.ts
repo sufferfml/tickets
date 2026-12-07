@@ -1,20 +1,27 @@
 import type { CentralApi } from "./central.ts"
 import { DESKTOP_START_TIMEOUT_MS, type DesktopCapabilities, type IceCandidate, type VideoCodec } from "./desktop-media.ts"
 import type { NativeDesktopRequest } from "./native-desktop.ts"
-import type { ViewerEvent, ViewerProcess, ViewerUiState } from "./native-desktop-session.ts"
-import { createPeerDisconnectGuard, PEER_SETUP_TIMEOUT_MS } from "./peer-lifecycle.ts"
+import type { CodecPreference, ViewerEvent, ViewerProcess, ViewerUiState } from "./native-desktop-session.ts"
+import { createIceCandidateQueue, createPeerDisconnectGuard, PEER_SETUP_TIMEOUT_MS } from "./peer-lifecycle.ts"
 import { observePeerGrant, type PeerConnectionTelemetry } from "./peer-telemetry.ts"
+
+export interface AttemptCodecPolicy {
+  codecPreference: CodecPreference
+  autoPyroWave: boolean
+  pyrowaveCooldownUntil?: number
+}
 
 /** One peer lifetime; the outer session owns the window and ordered replacement. */
 export function openNativeDesktopAttempt(
   central: CentralApi,
-  request: NativeDesktopRequest,
+  request: NativeDesktopRequest & { audioMuted: boolean },
   viewer: ViewerProcess,
   viewerCodecs: VideoCodec[],
   excluded: Set<VideoCodec>,
   update: (state: Partial<ViewerUiState>) => void,
   failed: (error: Error & { codec?: VideoCodec; reason?: string }) => void,
-): { ready: Promise<void>; receive(event: ViewerEvent): void; setControl(control: boolean): void; canSelectDisplay(displayId: number): boolean; cancel(): void; release(): Promise<void> } {
+  policy: AttemptCodecPolicy,
+): { ready: Promise<void>; receive(event: ViewerEvent): void; setControl(control: boolean): void; canSelectDisplay(displayId: number, preference: CodecPreference): boolean; cancel(): void; release(): Promise<void> } {
   let peerId: string | undefined
   let telemetry: PeerConnectionTelemetry | undefined
   let closed = false, offered = false, connected = false, answered = false, answerApplied = false, starting = false, started = false
@@ -27,18 +34,30 @@ export function openNativeDesktopAttempt(
   let configuring: boolean | undefined
   let configurationFailed = false
   let displays: DesktopCapabilities["displays"] = []
+  let audio = false
   let videoReady = false
   let readyResolved = false
   let startPending = false
   let startFailure: Error | undefined
   let selectedCodec: VideoCodec | undefined
   let pendingGrant: Promise<void> | undefined
-  let localSending = Promise.resolve()
   let expires: ReturnType<typeof setTimeout> | undefined
   let inputTimeout: ReturnType<typeof setTimeout> | undefined
   const localDisconnects = createPeerDisconnectGuard(() => transportFailed(new Error("Native desktop connection lost")))
   const remoteDisconnects = createPeerDisconnectGuard(() => transportFailed(new Error("Remote desktop connection lost")))
-  const localCandidates: IceCandidate[] = [], remoteCandidates: IceCandidate[] = []
+  const remoteCandidates: IceCandidate[] = []
+  const localCandidates = createIceCandidateQueue<IceCandidate>({
+    send: async candidate => {
+      try { await central.candidatePeer(peerId!, candidate) }
+      catch (error) {
+        if (!connected) throw error
+        // A working ICE path does not depend on further trickle signaling.
+        // Revocation, expiry and peer failures still close the session.
+        if (!closed) console.warn("Native desktop ICE candidate send failed after connection", error)
+      }
+    },
+    onError: fail,
+  })
   let resolveReady!: () => void, rejectReady!: (error: Error) => void
   const ready = new Promise<void>((resolve, reject) => { resolveReady = resolve; rejectReady = reject })
   void ready.catch(() => {})
@@ -56,6 +75,7 @@ export function openNativeDesktopAttempt(
   function cancel(): void {
     if (closed) return
     closed = true
+    localCandidates.stop()
     clearTimeout(startup); clearTimeout(expires); clearTimeout(inputTimeout); unsubscribe()
     localDisconnects.clear(); remoteDisconnects.clear()
     rejectReady(new Error("Native desktop window closed"))
@@ -69,7 +89,7 @@ export function openNativeDesktopAttempt(
   function fail(value: unknown): void {
     if (closed) return
     const error = value instanceof Error ? value : new Error(String(value))
-    if (selectedCodec && "reason" in error && ["encoder", "decoder"].includes(String(error.reason))) Object.assign(error, { codec: selectedCodec })
+    if (selectedCodec && "reason" in error && ["encoder", "decoder", "lowBandwidth"].includes(String(error.reason))) Object.assign(error, { codec: selectedCodec })
     telemetry?.failed()
     rejectReady(error)
     cancel()
@@ -81,22 +101,6 @@ export function openNativeDesktopAttempt(
     if (startPending) startFailure ??= error
     else fail(error)
   }
-  function flushLocal(): void {
-    if (!answered || closed) return
-    const candidates = localCandidates.splice(0)
-    localSending = localSending.then(async () => {
-      for (const candidate of candidates) {
-        if (closed) return
-        try { await central.candidatePeer(peerId!, candidate) }
-        catch (error) {
-          if (!connected) throw error
-          // A working ICE path does not depend on further trickle signaling.
-          // Revocation, expiry and peer failures still close the session.
-          if (!closed) console.warn("Native desktop ICE candidate send failed after connection", error)
-        }
-      }
-    }).catch(fail)
-  }
   async function startCapture(): Promise<void> {
     if (!answerApplied || !connected || starting || closed) return
     starting = true
@@ -107,7 +111,10 @@ export function openNativeDesktopAttempt(
     clearTimeout(startup)
     startup = setTimeout(() => fail(new Error("Native desktop media startup timed out")), DESKTOP_START_TIMEOUT_MS)
     try {
-      await central.startPeer(peerId!, { displayId: request.displayId, ...(request.control ? { control: true } : {}) })
+      await central.startPeer(peerId!, {
+        displayId: request.displayId, ...(request.control ? { control: true } : {}),
+        ...(policy.codecPreference === "pyrowave" ? { forceCodec: true } : {}),
+      })
     } finally { startPending = false }
     if (closed) return
     if (startFailure) throw startFailure
@@ -144,18 +151,19 @@ export function openNativeDesktopAttempt(
     update({ settingsError: undefined })
     viewer.send({ type: "setControl", control })
   }
-  function canSelectDisplay(displayId: number): boolean {
-    return displays.some(display => display.id === displayId && display.codecs.some(codec => viewerCodecs.includes(codec)))
+  function canSelectDisplay(displayId: number, preference: CodecPreference): boolean {
+    return displays.some(display => display.id === displayId
+      && display.codecs.some(codec => viewerCodecs.includes(codec) && (preference === "auto" || codec === preference)))
   }
   async function offer(sdp: string): Promise<void> {
     if (offered) throw new Error("Native desktop sent a second offer")
     offered = true
     if (!selectedCodec) throw new Error("Native desktop offered before codec selection")
-    const answer = await central.offerPeer(peerId!, sdp, { codec: selectedCodec, audio: false })
+    const answer = await central.offerPeer(peerId!, sdp, { codec: selectedCodec, audio })
     if (closed) return
     answered = true
     viewer.send({ type: "answer", sdp: answer.sdp })
-    flushLocal()
+    localCandidates.start()
     for (const candidate of remoteCandidates.splice(0)) viewer.send({ type: "candidate", candidate })
     await startCapture()
   }
@@ -164,7 +172,7 @@ export function openNativeDesktopAttempt(
     try {
       switch (event.type) {
         case "offer": void offer(event.sdp).catch(fail); break
-        case "candidate": localCandidates.push(event.candidate); flushLocal(); break
+        case "candidate": localCandidates.enqueue(event.candidate); break
         case "answerApplied":
           if (!answered) throw new Error("Native desktop applied an unexpected answer")
           answerApplied = true; void startCapture().catch(fail); break
@@ -184,6 +192,7 @@ export function openNativeDesktopAttempt(
           if (control !== requested) sendSettings()
           break
         }
+        case "inputError": update({ inputError: event.error }); break
         case "videoReady": videoReady = true; finishStartup(); break
         case "connected":
           connected = true; localDisconnects.update("connected")
@@ -195,7 +204,7 @@ export function openNativeDesktopAttempt(
           else transportFailed(error)
           break
         }
-        case "stats": case "clipboard": break
+        case "stats": case "clipboard": case "codecUpgrade": case "codecDowngrade": break
       }
     } catch (error) { fail(error) }
   }
@@ -220,22 +229,38 @@ export function openNativeDesktopAttempt(
     } catch (error) { fail(error) }
   })
   async function negotiate(): Promise<void> {
-    const machines = await central.machines(request.target.teamId)
-    if (closed) return
-    const machine = machines.find(machine => machine.id === request.target.machineId)
-    if (!machine) throw new Error("Machine is no longer available in this team")
-    const capabilities = await central.rpc<DesktopCapabilities>(request.target.teamId, machine.id, "capabilities", {})
+    const [machine, capabilities] = await Promise.all([
+      central.machines(request.target.teamId).then(machines => {
+        const target = machines.find(machine => machine.id === request.target.machineId)
+        if (!target) throw new Error("Machine is no longer available in this team")
+        return target
+      }),
+      central.rpc<DesktopCapabilities>(request.target.teamId, request.target.machineId, "capabilities", {}),
+    ])
     if (closed) return
     displays = capabilities.displays
-    const display = capabilities.displays.find(display => display.id === request.displayId)
+    audio = capabilities.audio === true
+    const display = displays.find(display => display.id === request.displayId)
+    const availableCodecs = viewerCodecs.filter(codec => display?.codecs.includes(codec))
     update({
       title: machine.name,
+      audioAvailable: audio,
       platform: typeof machine.capabilities?.platform === "string" ? machine.capabilities.platform : undefined,
       displays: capabilities.displays.map(({ id, name, displayNumber, width, height }) => ({ id, name, displayNumber, width, height })),
+      availableCodecs,
       secureAttention: machine.capabilities?.platform === "win32" && capabilities.secureAttention === true,
     })
-    selectedCodec = (["av1", "h265", "h264"] as const).find(codec => !excluded.has(codec) && display?.codecs.includes(codec) && viewerCodecs.includes(codec))
+    const mutualPyroWave = availableCodecs.includes("pyrowave") && !excluded.has("pyrowave")
+    if (policy.codecPreference !== "auto") {
+      if (!availableCodecs.includes(policy.codecPreference)) throw new Error("The selected video codec is unavailable for this display. Choose Auto or another codec.")
+      selectedCodec = policy.codecPreference
+    } else if (policy.autoPyroWave && mutualPyroWave) {
+      selectedCodec = "pyrowave"
+    } else {
+      selectedCodec = (["av1", "h265", "h264"] as const).find(codec => !excluded.has(codec) && availableCodecs.includes(codec))
+    }
     if (!selectedCodec || !display) throw new Error("No common native desktop video codec is available")
+    const pyrowaveEligible = policy.codecPreference === "auto" && selectedCodec !== "pyrowave" && mutualPyroWave
     update({ codec: selectedCodec })
     if (closed) return
     const creating = central.createPeer(request.target.teamId, machine.id, "desktop")
@@ -248,7 +273,10 @@ export function openNativeDesktopAttempt(
     expires = setTimeout(() => fail(new Error("Desktop authorization has expired. Reconnect to continue.")), expiry - Date.now())
     viewer.send({
       type: "start", title: machine.name, codec: selectedCodec, control: request.control, relayOnly: false,
+      audio, audioMuted: request.audioMuted,
       width: display.width, height: display.height,
+      ...(policy.codecPreference !== "auto" ? { forceCodec: true } : {}),
+      ...(pyrowaveEligible ? { pyrowaveProbeDelayMs: Math.max(0, (policy.pyrowaveCooldownUntil ?? 0) - Date.now()) } : {}),
       iceServers: grant.iceServers.map(server => ({
         urls: typeof server.urls === "string" ? [server.urls] : server.urls,
         ...(server.username ? { username: server.username } : {}),

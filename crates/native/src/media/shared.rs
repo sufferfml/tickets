@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use deskfleet_encoder::Codec;
@@ -56,8 +56,22 @@ impl DesktopStreamPool {
             Some(VideoCodec::H264) => Codec::H264,
             Some(VideoCodec::H265) => Codec::H265,
             Some(VideoCodec::Av1) => Codec::AV1,
+            Some(VideoCodec::PyroWave) => Codec::PyroWave,
             None => return Err(MediaError::InvalidConfig("peer has no video track")),
         };
+        let mut config = config;
+        if codec == Codec::PyroWave
+            && config.max_width.is_none()
+            && config.max_height.is_none()
+            && config.bitrate_bps <= crate::rtc::INITIAL_BITRATE_BPS
+        {
+            // Default PyroWave LAN streams to a high-bandwidth ceiling when
+            // callers omit an explicit high bitrate.
+            config.bitrate_bps = crate::rtc::PYROWAVE_DEFAULT_CEILING_BPS;
+            if config.max_bitrate_bps != 0 && config.max_bitrate_bps < config.bitrate_bps {
+                config.max_bitrate_bps = config.bitrate_bps;
+            }
+        }
         let audio = peer.has_audio();
         let source_config = config.clone();
         self.start_with(peer, config, codec, audio, move || {
@@ -109,8 +123,13 @@ impl DesktopStreamPool {
         let (shutdown, shutdown_rx) = watch::channel(());
         let (ready, started) = oneshot::channel();
         let source = Arc::clone(&membership.source);
+        let auto_pyrowave = codec == Codec::PyroWave && !config.force_codec;
         let delivery = tokio::spawn(async move {
-            let mut media = deliver(&source, &viewer, packets, shutdown_rx, ready, audio).await;
+            let mut media = tokio::select! {
+                biased;
+                result = deliver(&source, &viewer, packets, shutdown_rx, ready, audio) => result,
+                Some(error) = sustained_low_bandwidth(&source, viewer.as_ref()), if auto_pyrowave => Err(error),
+            };
             let last = membership.detach();
             let completion = if last {
                 source.finished().await.map(Some)
@@ -249,7 +268,10 @@ impl Viewer for Peer {
             Packet::Video(data, duration, timestamp_ns, _) => {
                 self.write_video_at(data, duration, timestamp_ns).await
             }
-            Packet::Audio(data, duration) => self.write_audio(data, duration).await,
+            Packet::Audio(data, duration, timestamp_ns) => {
+                self.write_audio_at(data, duration, Some(timestamp_ns))
+                    .await
+            }
         }
         .map_err(|error| MediaError::Transport(error.to_string()))
     }
@@ -405,7 +427,7 @@ impl Source {
                     .store(batch.encoder_started, Ordering::Relaxed);
                 for packet in batch.packets {
                     let empty = match &packet {
-                        Packet::Video(data, ..) | Packet::Audio(data, _) => data.is_empty(),
+                        Packet::Video(data, ..) | Packet::Audio(data, ..) => data.is_empty(),
                     };
                     if empty {
                         continue;
@@ -486,6 +508,36 @@ impl Drop for Membership {
     fn drop(&mut self) {
         self.remove();
     }
+}
+
+// Congestion belongs to a single RTC peer. Its codec choice must not stop
+// other viewers sharing the same capture and encoder.
+async fn sustained_low_bandwidth(source: &Source, viewer: &dyn Viewer) -> Option<MediaError> {
+    let mut bitrate = viewer.target_bitrate()?;
+    source
+        .video_ready
+        .subscribe()
+        .wait_for(|ready| *ready)
+        .await
+        .ok()?;
+    let threshold = crate::rtc::pyrowave_downgrade_bandwidth_bps() as f64;
+    let below = |bps: &f64| bps.is_finite() && *bps > 0.0 && *bps < threshold;
+    loop {
+        bitrate.wait_for(below).await.ok()?;
+        match tokio::time::timeout(Duration::from_secs(3), bitrate.wait_for(|bps| !below(bps)))
+            .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => return None,
+            Err(_) => break,
+        }
+    }
+    tracing::info!(
+        estimate_mbps = *bitrate.borrow() / 1e6,
+        threshold_mbps = threshold / 1e6,
+        "PyroWave send-side bandwidth stayed below the automatic downgrade threshold"
+    );
+    Some(MediaError::LowBandwidth)
 }
 
 async fn deliver(

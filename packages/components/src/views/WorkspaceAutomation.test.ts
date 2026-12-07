@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { mount } from "@vue/test-utils"
+import { flushPromises, mount } from "@vue/test-utils"
 import { createPinia } from "pinia"
 import { expect, test, vi } from "vitest"
 import { nextTick } from "vue"
@@ -129,6 +129,7 @@ test("WorkspaceAgentView offers built-in /automation and $automation and renders
   await wrapper.get("[data-tickets-menu]").trigger("click")
   await flush()
 
+  await flushPromises()
   const panel = document.body.querySelector("[data-ticket-automation]")
   expect(panel).not.toBeNull()
   expect(panel?.querySelector("[data-ticket-automation-phase]")?.textContent).toContain("completed")

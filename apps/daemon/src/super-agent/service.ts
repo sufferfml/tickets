@@ -1,3 +1,6 @@
+import { createObjective, continueObjectiveAssignment, reviseObjective, advanceObjective, observeObjectiveResult, objectiveDispatchFailed, recoverObjectiveDispatch, reviewOwnerEvidence, applyOwnerDecision, parseOwnerDecision, type OwnerDecision, type ObjectiveOwner } from "./objective.ts"
+import { resolveReportReference, visibleReports, type ReportSelection } from "./report-reference.ts"
+import { objectiveReportTail, readReportPage, selectJournalReport } from "./report-journal.ts"
 import { organizeHistory, projectWorkers } from "./history.ts"
 import type { CatalogSnapshot } from "@deskfleet/native"
 import type { SuperHistory } from "@deskfleet/protocol/super-agent"
@@ -11,13 +14,13 @@ import { randomUUID } from "node:crypto"
 import { executeGit, GitPolicyError } from "../git/execution.ts"
 import { parseWorkerReference } from "@deskfleet/client/worker-reference"
 import { HistoricalSessionUnavailable, inspectHistoricalWorker, resolveWorkerTarget, type WorkerRegistration } from "./target.ts"
-import type { AgentActor, AgentSessionRecord, AgentSnapshot } from "@deskfleet/protocol/agent"
+import type { AgentActor, AgentSessionRecord, AgentSnapshot, AgentTurn } from "@deskfleet/protocol/agent"
 import type { AgentConfiguration } from "@deskfleet/protocol/agent-configuration"
 import { createSuperEvidence, superHistoryExcerpt } from "./evidence.ts"
 import { allowsStoppedResume, attachedKeys, frontendContext, hasExplicitResumeIntent, PolicyRejectionError, quotedAttachmentSource, StoppedResumeBlockedError, stoppedTicketContinuationError, ticketOfQuote, routeSuperMessage, type SuperDecisionModel, type SuperRouteResult } from "./router.ts"
 import { computeSaWorkspaceSummary, inferLegacyArchiveSource, isConfirmedStoppedTurn, isValidAccentSlot, mergeSaMarkerRef, parseSuperCreateBacklogTicket, parseSuperCreateTicket, parseSuperLinkMessage, parseSuperMarkRead, parseSuperPauseTicket, parseSuperResumeTicket, parseSuperRetryTicketDispatch, parseSuperReusedAttachments, parseSuperUpdateBacklogTicket, resolveTicketBoardState, superRequestObject as object, superResourceId as identifier, parseSuperCommandTarget as commandTarget, superMessageText as text, superWorkerCommandName, superWorkerCommandTarget, type SuperCoordinatorOptions, type SuperCoordinatorPhase, type SuperHistorySource, type SuperMachineSummary, type SuperSend, type SuperSessionArchiveState, type SuperSnapshot, type SuperWorkerRequest, type SuperWorkspaceId, type SuperWorkspaceSummary } from "@deskfleet/protocol/super-agent"
 import { bumpVisibleSeq, dispatchRecovery, effectiveWorkerSelection, emptyState, errorText, latestRetryableDispatchIntent, missingCoordinatorProvider, missingWorkerDispatch, missingWorkerProvider, note, publicRoom, roomFor, STOP_UNCONFIRMED_MS, superTaskText, userFocus, visibleStopState, type DispatchIntent, type StoredSuperTicket, type SuperRoom, type SuperStateStore, type SuperUserState } from "./state.ts"
-import { applyRestoredTicketState, assertCanArchiveTicket, assertCanRestoreTicket, assertHumanBoardActor, assertHumanNativeSessionActor, assertTicketVersion, BoardPolicyError, bumpTicketVersion, classifyTicketWithIntents, createBacklogTicketInRoom, hasBlockingPause, hasOtherLiveRoundIntents, prepareTicketClaimForRound, recordTicketDeliveryAndComplete, requireWorkspaceTicket, updateBacklogTicketInRoom } from "./board.ts"
+import { applyRestoredTicketState, assertCanArchiveTicket, assertCanRestoreTicket, assertHumanBoardActor, assertHumanNativeSessionActor, assertTicketVersion, BoardPolicyError, bumpTicketVersion, classifyTicketWithIntents, createBacklogTicketInRoom, hasBlockingPause, hasOtherLiveRoundIntents, prepareTicketClaimForRound, recordTicketDeliveryAndComplete, requireWorkerControlTicket, requireWorkspaceTicket, updateBacklogTicketInRoom } from "./board.ts"
 import { executeTicketPause, requestTicketPause, settleTicketPauseOutcome } from "./pause.ts"
 import { buildBoardEvidenceBacklog, buildBoardEvidenceTicket, buildReplacementSessionPrompt, buildStoppedResumeClarifyReply, inspectTicketSessionResumability, pendingDecisionQuestionForResume } from "./board-actions.ts"
 import type { RoundDeliveryEvaluator } from "./delivery.ts"
@@ -30,6 +33,7 @@ import type { AutomationDrainStatus } from "@deskfleet/protocol/super-agent-auto
 import { activeTurn, deliverSuperIntent, inspectDispatchRetryOutcome, ownedPendingRequests, projectSuperEvents, resolveWorkingIntentInputs, syncTicketSnapshotStatus, type DispatchRetryInspection, type SuperEventProjectionFeedback, type SuperWorkers } from "./worker.ts"
 import { HANDOFF_EVIDENCE_MAX_TOTAL_CHARS, READ_ONLY_INVESTIGATION_BOUNDARY } from "./evidence-handoff.ts"
 import { routeWorkerCommand, sameCommandTarget } from "./command.ts"
+import { answerFromAssignment, questionAssignment, submitWorkerAnswer, workerQuestion, workerQuestionOwner, type WorkerQuestion } from "./worker-question.ts"
 import { observeWorkerInputs, requestWorkspaceStop, stopWorkspaceDispatch, withdrawDispatch } from "./stop.ts"
 import { leaveArchivedTicket, roomWithArchives, ticketLifecycle } from "./archive.ts"
 import { allocateTicketAccent, backfillRoomTicketAccents, recordRoomRecentTicketAccent, releaseTicketAccentOccupancy, restoreTicketAccentOccupancy, roomNeedsTicketAccentBackfill, syncRoomAccentOccupancy } from "./accent.ts"
@@ -58,6 +62,7 @@ export type { SuperUserState } from "./state.ts"
 import type { SuperWorkspace } from "@deskfleet/protocol/super-agent"
 interface Dependencies {
   historyCatalog?: () => Promise<CatalogSnapshot>
+  historyOwners?: (ids: string[]) => Promise<Record<string, AgentActor>>
   historyChanged?: () => void
   agents: SuperWorkers
   followUp?: SuperFollowUpHost
@@ -127,6 +132,10 @@ function bindWorker(
     ticket.lastEventSeq = resetEventSeq ? (ticket.lastDeliveredSeq ?? "0") : (ticket.lastEventSeq ?? session.lastEventSeq)
   }
   ticket.sessionId = session.id
+  if (ticket.objectiveId) {
+    const assignment = room.tickets.find(t => t.id === ticket.objectiveId)?.objective?.assignments.find(a => a.ticketId === ticket.id)
+    if (assignment) assignment.sessionId = session.id
+  }
   for (const message of room.messages) if (message.ticketId === ticket.id && !message.sessionId) message.sessionId = session.id
 }
 function rewindTicketSeqForRecoveredDelivery(
@@ -166,7 +175,10 @@ export class SuperAgentService {
   readonly #watchers = new Map<string, Set<string>>()
   readonly #workerSessions = new Map<string, AgentSessionRecord>()
   readonly #replays = new Map<string, { dirty: boolean }>()
-  readonly #pendingRequests = new Map<string, { ticketId: string; requests: SuperWorkerRequest[] }>()
+  readonly #pendingRequests = new Map<string, { ticketId: string; requests: SuperWorkerRequest[]; questions: WorkerQuestion[] }>()
+  /** Forms that already received a settled automatic attempt (answered or left with the user). Failures stay out so a later replay can retry. */
+  readonly #settledWorkerAnswers = new Set<string>()
+  readonly #inflightWorkerAnswers = new Set<string>()
   readonly #failedReplays = new Set<string>()
   readonly #rpcSessionArchives = new Set<string>()
   readonly #stop = new AbortController()
@@ -727,6 +739,7 @@ export class SuperAgentService {
             this.#scheduleTicketPause(uid, room.workspaceId, ticket.id, opId, pauseActor)
           }
         }
+        for (const ticket of room.tickets) if (ticket.objective && !ticket.archiveState) this.#advanceObjective(uid, room.workspaceId, ticket.id)
         for (const message of room.messages) if (message.role === "user" && message.state === "routing") this.#scheduleRoute(uid, room.workspaceId, message.id)
       }
       for (const intent of state.intents) {
@@ -1109,24 +1122,30 @@ export class SuperAgentService {
           }
         })
       } else {
-        const mutated = await this.#transaction(uid, state => {
+        const stopped = await this.#transaction(uid, state => {
           const room = roomFor(state, workspaceId)
           const ticket = verifyTarget(room)
           const now = new Date().toISOString()
           if (archived) {
+            const stops = ticket.objective && ticket.objective.state !== "accepted" && !ticket.archiveState
+              ? requestWorkspaceStop(state, { workspaceId, messageId: ticket.objective.sourceMessageId,
+                revision: room.messages.find(m => m.id === ticket.objective!.sourceMessageId)?.revision ?? 0, ticketId }, authority).intents : []
             if (this.progressBoardEnabled) {
               const check = assertCanArchiveTicket({
                 actor, room, ticket, intents: state.intents, expectedVersion, operationId,
               })
-              if (check.alreadyArchived) return false
+              if (check.alreadyArchived) return undefined
               ticket.archivedFrom = check.archivedFrom
             } else {
               if (ticket.archiveState === "archived") {
                 if (ticket.lastArchiveOperationId !== operationId) assertTicketVersion(ticket, expectedVersion)
-                return false
+                return undefined
               }
               assertTicketVersion(ticket, expectedVersion)
               ticket.archivedFrom = ticket.archivedFrom ?? inferLegacyArchiveSource(ticket)
+            }
+            if (state.intents.some(intent => intent.ticketId === ticketId && ["planned", "working", "uncertain"].includes(intent.phase))) {
+              throw new Error("Worker assignment is still pending. Stop the request or wait for its outcome before archiving.")
             }
             ticket.lastArchiveOperationId = operationId
             ticket.archiveState = "archived"
@@ -1134,12 +1153,12 @@ export class SuperAgentService {
             bumpTicketVersion(ticket, ticket.archivedAt)
             leaveArchivedTicket(state, room, ticketId)
             releaseTicketAccentOccupancy(room, ticket)
-            return true
+            return stops
           } else {
             const check = assertCanRestoreTicket({
               actor, ticket, expectedVersion, operationId, currentlyArchived: Boolean(ticket.archiveState),
             })
-            if (check.alreadyActive) return false
+            if (check.alreadyActive) return undefined
             ticket.lastArchiveOperationId = operationId
             if (this.progressBoardEnabled) {
               applyRestoredTicketState(ticket, check.restoreTo, now)
@@ -1149,10 +1168,11 @@ export class SuperAgentService {
               bumpTicketVersion(ticket, now)
             }
             restoreTicketAccentOccupancy(room, ticket)
-            return true
+            return []
           }
         })
-        if (!mutated) return this.#snapshot(uid, workspaceId)
+        if (!stopped) return this.#snapshot(uid, workspaceId)
+        for (const intent of stopped) this.#scheduleStop(uid, intent)
       }
       this.#feedback.notifySnapshotDirty(uid, workspaceId)
     } else if (method === "_deskfleet/super-agent/archiveFollowUpRun") {
@@ -1316,6 +1336,7 @@ export class SuperAgentService {
                   if (intent.resumingFromPaused) delete ticket.pauseState
                   bumpTicketVersion(ticket)
                   if (intent.sessionId) deliveredRetrySessions.push(intent.sessionId)
+                  recoverObjectiveDispatch(room, ticket, intent)
                   continue
                 }
                 if (inspection?.outcome === "unconfirmed") {
@@ -1355,6 +1376,7 @@ export class SuperAgentService {
                 if (inspection?.rotateSubmitId) intent.submitId = randomUUID()
                 intent.provider = provider
                 intent.actor = actor
+                recoverObjectiveDispatch(room, ticket, intent)
                 intent.phase = "planned"
                 intent.error = undefined
                 toSchedule.push(intent)
@@ -1571,6 +1593,7 @@ export class SuperAgentService {
       const parsed = parseSuperResumeTicket(value)
       if (parsed.workspaceId !== workspaceId) throw new Error("Workspace mismatch")
       const authorized = await this.#deps.authorize(actor)
+      requireWorkerControlTicket(this.#room(uid, workspaceId), parsed.ticketId)
       const workers = await projectWorkers(this.#deps, uid)
       const existingState = this.#deps.store.get(uid)
       const duplicateIntent = existingState?.intents.find(intent =>
@@ -1628,7 +1651,7 @@ export class SuperAgentService {
         })
       }
       const preRoom = this.#room(uid, workspaceId)
-      const preTicket = requireWorkspaceTicket(preRoom, parsed.ticketId)
+      const preTicket = requireWorkerControlTicket(preRoom, parsed.ticketId)
       if (preTicket.archiveState) throw new BoardPolicyError("invalid_state", "Archived tickets must be restored before continuing.")
       const projected = classifyTicketWithIntents(preTicket, this.#deps.store.get(uid)?.intents ?? [])
       const resolved = resolveTicketBoardState(projected)
@@ -1643,7 +1666,7 @@ export class SuperAgentService {
       if (missingDecision) {
         await this.#transaction(uid, state => {
           const room = roomFor(state, workspaceId)
-          const ticket = requireWorkspaceTicket(room, parsed.ticketId)
+          const ticket = requireWorkerControlTicket(room, parsed.ticketId)
           if (ticket.lastResumeDecisionOpId === parsed.operationId) return
           ticket.lastResumeDecisionOpId = parsed.operationId
           const reply = note(room, missingDecision, { ticketId: ticket.id, sessionId: ticket.sessionId })
@@ -1657,7 +1680,7 @@ export class SuperAgentService {
       const resumability = await inspectTicketSessionResumability(workers, preTicket)
       const intentToSchedule = await this.#transaction(uid, state => {
         const room = roomFor(state, workspaceId, this.#defaultExecutorProvider(uid))
-        const ticket = requireWorkspaceTicket(room, parsed.ticketId)
+        const ticket = requireWorkerControlTicket(room, parsed.ticketId)
         if (state.intents.some(i => i.roomId === workspaceId && i.ticketId === ticket.id && i.dispatchRequestId === parsed.operationId && i.phase !== "withdrawn")) {
           return undefined
         }
@@ -1747,7 +1770,7 @@ export class SuperAgentService {
       const authorized = await this.#deps.authorize(actor)
       const stateNow = this.#deps.store.get(uid)
       const roomNow = this.#room(uid, workspaceId)
-      const ticketNow = requireWorkspaceTicket(roomNow, parsed.ticketId)
+      const ticketNow = requireWorkerControlTicket(roomNow, parsed.ticketId)
       if (ticketNow.lastRetryOperationId === parsed.operationId) {
         return this.#snapshot(uid, workspaceId)
       }
@@ -1777,7 +1800,7 @@ export class SuperAgentService {
       }
       const retryOutcome = await this.#transaction(uid, state => {
         const room = roomFor(state, workspaceId, this.#defaultExecutorProvider(uid))
-        const ticket = requireWorkspaceTicket(room, parsed.ticketId)
+        const ticket = requireWorkerControlTicket(room, parsed.ticketId)
         if (ticket.lastRetryOperationId === parsed.operationId) return { kind: "noop" as const }
         if (ticketLifecycle(ticket, this.#workerSessions).archiveState) {
           throw new BoardPolicyError("invalid_state", "Archived tickets cannot retry dispatch.")
@@ -1858,7 +1881,7 @@ export class SuperAgentService {
 
   #checkTicketTarget(room: SuperRoom, id: string | undefined) {
     const ticket = id && room.tickets.find(item => item.id === id)
-    if (ticket && ticketLifecycle(ticket, this.#workerSessions).archiveState) throw new Error(archivedTicketError)
+    if (ticket && (ticketLifecycle(ticket, this.#workerSessions).archiveState || ticket.objectiveId && room.tickets.find(t => t.id === ticket.objectiveId)?.archiveState)) throw new Error(archivedTicketError)
   }
 
   #checkMessageTicketTargets(room: SuperRoom, ref: { correctedTicketId?: string; quotedTicketId?: string; replyTo?: string }) {
@@ -1999,9 +2022,16 @@ export class SuperAgentService {
               }
             })()
           : undefined
+        const reportSelection = message.correctedTicketId || message.quotedTicketId ? undefined : await selectJournalReport(workers.journal, uid, room, message)
         const context = frontendContext(room, message, workspaces, providers, history, routeSchedules, followUpCtx, {
           progressBoardEnabled: this.progressBoardEnabled,
           intents: this.#deps.store.get(uid)?.intents ?? [],
+          reportSelection,
+        })
+        context.workerQuestions = room.tickets.flatMap(ticket => {
+          if (!ticket.sessionId || ticket.archiveState || ticket.status === "stopped" || hasBlockingPause(ticket) || ticket.executionState === "paused" || context.quote?.ticketId && context.quote.ticketId !== ticket.id) return []
+          const pending = this.#pendingRequests.get(JSON.stringify([uid, ticket.sessionId]))
+          return pending?.ticketId === ticket.id ? pending.questions : []
         })
         const keys = attachedKeys(room, message)
         const references = selectedReferences(message.mentions)
@@ -2022,6 +2052,28 @@ export class SuperAgentService {
           await this.#deps.coordinatorOptions(front.id, overrides.model))
         const evidence = createSuperEvidence({
           listRoots: async id => knownWorkspace(await this.#deps.workspaces(uid), id).roots,
+          listSessionRoots: async sessionId => {
+            const catalog = await this.#deps.historyCatalog?.()
+            if (!catalog) throw new Error("Catalog unavailable")
+            const tree = catalog.workspaces.flatMap(w => w.worktrees).find(wt => wt.sessionId === sessionId)
+              ?? catalog.sessions.find(wt => wt.sessionId === sessionId)
+            if (!tree?.directories.length) throw new Error("Session worktree unavailable")
+            return tree.directories.map(d => d.path)
+          },
+          readGitBranches: async id => {
+            knownWorkspace(await this.#deps.workspaces(uid), id)
+            return JSON.stringify(await workers.handle("_deskfleet/git/branches", { workspaceId: id }, actor))
+          },
+          readGitStatus: async (id, mode) => {
+            const snapshot = await workers.journal.read(id)
+            const expected = workspaceId ?? room.tickets.find(t => t.sessionId === id)?.executionWorkspaceId
+            if (!expected || snapshot.session.workspaceId !== expected) throw new Error("Session is outside this workspace")
+            return JSON.stringify(await workers.handle("_deskfleet/git/status", { sessionId: id, ...(mode ? { mode } : {}) }, actor))
+          },
+          readReport: async (id, offset) => {
+            await this.#deps.authorize(actor)
+            return readReportPage(workers.journal, uid, this.#room(uid, workspaceId), messageId, id, offset)
+          },
           readTicket: async id => {
             const latestRoom = this.#room(uid, workspaceId)
             const t = latestRoom.tickets.find(t => t.id === id)
@@ -2109,6 +2161,10 @@ export class SuperAgentService {
         const scheduleResults = new Map<number, ScheduleExecutionResult>()
         const resumeChecks = new Map<string, { resumable: boolean; reason?: string }>()
         for (const [index, action] of decision.actions.entries()) {
+          if (action.kind === "answer_worker_question") {
+            const authorized = await this.#deps.authorize(actor)
+            await submitWorkerAnswer(workers, () => questionAssignment(this.#deps.store.get(uid), workspaceId, action.ticketId), action, authorized, messageId, signal)
+          }
           if (action.kind === "schedule") {
             if (!scheduleHost) throw new Error("Scheduled tasks are unavailable on this machine")
             const outcome = await executeSuperScheduleAction({
@@ -2141,6 +2197,7 @@ export class SuperAgentService {
           }
           if ((action.kind === "stop" && !this.progressBoardEnabled) || (action.kind === "continue" && action.delivery === "steer")) {
             const ticket = room.tickets.find(item => item.id === action.ticketId)
+            if (ticket?.objective || ticket?.objectiveId) continue
             if (ticket?.sessionId) {
               const snapshot = await workers.journal.read(ticket.sessionId).catch(() => undefined)
               if (snapshot && snapshot.session.workspaceId !== ticket.executionWorkspaceId) throw new Error("Worker workspace changed")
@@ -2160,7 +2217,7 @@ export class SuperAgentService {
             }
           }
         }
-        await this.#apply(uid, room.workspaceId, messageId, revision, decision, actor, workspaces, providers, legacy, turnIds, historySources, measurement, undefined, scheduleResults, resumeChecks)
+        await this.#apply(uid, room.workspaceId, messageId, revision, decision, actor, workspaces, providers, legacy, turnIds, historySources, measurement, undefined, scheduleResults, resumeChecks, reportSelection)
       } catch (error) {
         if (signal.aborted) return
         routeFailed = await this.#transaction(uid, state => {
@@ -2212,26 +2269,65 @@ export class SuperAgentService {
 
   async #apply(uid: string, workspaceId: SuperWorkspaceId, messageId: string, revision: number | undefined, decision: SuperRouteResult,
     actor: AgentActor, catalog: SuperWorkspace[], providers: ReturnType<Dependencies["providers"]>,
-    historical: Map<string, AgentSessionRecord>, turns: Map<string, string>, historySources: SuperHistorySource[], measurement?: SuperRoom["coordinatorMeasurement"], direct?: { sessionId: string; prompt: string }, scheduleResults?: Map<number, ScheduleExecutionResult>, resumeChecks?: Map<string, { resumable: boolean; reason?: string }>) {
+    historical: Map<string, AgentSessionRecord>, turns: Map<string, string>, historySources: SuperHistorySource[], measurement?: SuperRoom["coordinatorMeasurement"], direct?: { sessionId: string; prompt: string }, scheduleResults?: Map<number, ScheduleExecutionResult>, resumeChecks?: Map<string, { resumable: boolean; reason?: string }>, preparedSelection?: ReportSelection) {
     const next = await this.#transaction(uid, state => {
       const room = roomFor(state, workspaceId)
       const source = room.messages.find(message => message.id === messageId)
       const schedule: {
+        objectives: string[]
+        stops: DispatchIntent[]
         intents: DispatchIntent[]
         pauses: { ticketId: string; operationId: string }[]
         handoff?: { workspaceId: string; messageId: string }
         feedbackItems: SuperFeedbackItem[]
-      } = { intents: [], pauses: [], feedbackItems: [] }
+      } = { objectives: [], stops: [], intents: [], pauses: [], feedbackItems: [] }
       if (source?.state !== "routing" || source.revision !== revision) return schedule
       this.#checkMessageTicketTargets(room, source)
       if (measurement) room.coordinatorMeasurement = measurement
       if (!decision.actions.length) throw new Error("The front desk could not determine a response")
+      const cited = !source.correctedTicketId && !source.quotedTicketId ? preparedSelection ?? resolveReportReference(room, source) : undefined
+      if (cited?.report && !visibleReports(room, source.id).some(m => m.id === cited.report!.messageId)) throw new Error("Report unavailable")
+      const readReports = decision.collectedEvidence?.flatMap(item => item.request.kind === "report" && !item.result.startsWith("Evidence unavailable") ? [item.request.messageId] : []) ?? []
+      source.sourceReportId = cited?.report?.messageId ?? readReports.at(-1)
       source.historySources = historySources.length ? historySources : undefined
       const chosen = new Set<string>()
       const split = decision.actions.filter(action => ["create", "claim", "continue", "stop"].includes(action.kind)).length > 1
       let question: SuperRoom["pendingQuestion"]
       let nextResumeConfirmation: SuperRoom["pendingResumeConfirmation"]
       for (const [actionIndex, action] of decision.actions.entries()) {
+        if (action.kind === "objective" || action.kind === "revise_objective") {
+          if (decision.actions.length !== 1) throw new Error("Manage one objective at a time")
+          const parent = action.kind === "objective" ? createObjective(room, source, action, this.#defaultProvider(uid, room)) : reviseObjective(room, action, source)
+          allocateTicketAccent(room, parent, this.#workerSessions)
+          chosen.add(parent.id)
+          schedule.objectives.push(parent.id)
+          continue
+        }
+        if (action.kind === "continue") {
+          const target = room.tickets.find(t => t.id === action.ticketId)
+          if (target?.objective) throw new Error("Select an assignment to continue, or revise the objective's criteria")
+          if (target?.objectiveId) {
+            if (target.archiveState || hasBlockingPause(target) || (target.executionState === "paused" && !action.resumeStopped)) {
+              throw new BoardPolicyError("invalid_state", "Wait for an active or explicitly resumed assignment before continuing.")
+            }
+            const prompt = cited?.report && cited.excerpt ? `${action.prompt}\n\nQuoted report ${cited.report.messageId}:\n${cited.excerpt}` : action.prompt
+            const parent = continueObjectiveAssignment(room, target, prompt, action.resumeStopped)
+            schedule.objectives.push(parent.id)
+            chosen.add(parent.id)
+            continue
+          }
+        }
+        if (action.kind === "stop") {
+          const target = room.tickets.find(t => t.id === action.ticketId)
+          const parent = target?.objectiveId ? room.tickets.find(t => t.id === target.objectiveId) : target
+          if (parent?.objective) {
+            const request = room.messages.find(m => m.id === parent.objective!.sourceMessageId)!
+            const stopped = requestWorkspaceStop(state, { workspaceId, messageId: request.id, revision: request.revision ?? 0, ticketId: action.ticketId }, actor)
+            schedule.stops.push(...stopped.intents)
+            chosen.add(parent.id)
+            continue
+          }
+        }
         if (action.kind === "schedule") {
           const outcome = scheduleResults?.get(actionIndex)
           if (!outcome) throw new Error("Missing schedule execution outcome")
@@ -2274,8 +2370,12 @@ export class SuperAgentService {
         let ticket = "ticketId" in action && action.ticketId ? room.tickets.find(item => item.id === action.ticketId) : undefined
         if ("ticketId" in action && action.ticketId && !ticket) throw new Error("Coordinator selected an unknown Ticket")
         if (ticket) this.#checkTicketTarget(room, ticket.id)
+        if (action.kind === "answer_worker_question") {
+          chosen.add(action.ticketId)
+          continue
+        }
         if (action.kind === "answer" || action.kind === "clarify") {
-          const reply = note(room, text(action.text), { ticketId: ticket?.id, sessionId: ticket?.sessionId, sourceMessageId: source.id, historySources: source.historySources, options: action.options })
+          const reply = note(room, text(action.text), { ticketId: ticket?.id, sessionId: ticket?.sessionId, sourceMessageId: source.id, sourceReportId: source.sourceReportId, ...(action.kind === "clarify" && cited?.choices && { reportChoices: cited.choices }), historySources: source.historySources, options: action.options })
           bumpVisibleSeq(room, reply)
           if (ticket) chosen.add(ticket.id)
           if (ticket && action.options?.length) question = { ticketId: ticket.id, options: [...action.options], optionDisposition: action.optionDisposition }
@@ -2415,7 +2515,7 @@ export class SuperAgentService {
         if (direct && ticket.sessionId !== direct.sessionId) throw new Error("The selected ticket no longer points to that worker.")
         if (source.correctedTicketId && ticket.id !== source.correctedTicketId) throw new Error("Routing disagreed with the user's correction. No work was sent.")
         if (chosen.has(ticket.id) && schedule.intents.some(intent => intent.ticketId === ticket!.id)) throw new Error("Duplicate worker action for a ticket")
-        const originalText = direct?.prompt ?? superTaskText(source)
+        const originalText = direct?.prompt ?? cited?.instruction ?? superTaskText(source)
         const quoted = source.replyTo ? room.messages.find(m => m.id === source.replyTo) : undefined
         const projectedTicket = classifyTicketWithIntents(ticket, state.intents)
         const resolvedTicket = resolveTicketBoardState(projectedTicket)
@@ -2504,7 +2604,8 @@ export class SuperAgentService {
         // quoted result (or cited ticket summary) alongside their assigned instruction.
         const reference = action.kind === "create" && ticket.referenceTicketId ? room.tickets.find(t => t.id === ticket!.referenceTicketId) : undefined
         const relevantQuote = !split || quoted?.ticketId === ticket.id || (reference && quoted?.ticketId === reference.id)
-        const background = ((relevantQuote && quoted?.text) || reference?.summary || "").slice(0, 5000)
+        const citedText = cited?.report && (!split || cited.report.ticketId === ticket.id || cited.report.ticketId === reference?.id) ? cited.excerpt : undefined
+        const background = citedText || ((relevantQuote && quoted?.text) || reference?.summary || "").slice(0, 5000)
         const parts = source.automationDispatchBrief && action.kind !== "stop"
           ? [source.automationDispatchBrief, prompt]
           : [prompt]
@@ -2540,7 +2641,8 @@ export class SuperAgentService {
           dispatchRequestId,
           ...(resumingFromPaused ? { resumingFromPaused: true } : {}),
           ...(replaceSession ? { replaceSession: true } : {}),
-          turnId: turns.get(ticket.id), context: action.kind === "create" ? action.context : undefined, phase: "planned",
+          turnId: turns.get(ticket.id), context: action.kind === "create" ? action.context : undefined,
+          ...(action.kind === "create" && action.baseBranch ? { baseBranch: action.baseBranch } : {}), phase: "planned",
         }
         state.intents.push(intent); schedule.intents.push(intent)
         ticket.updatedAt = new Date().toISOString()
@@ -2551,10 +2653,12 @@ export class SuperAgentService {
       userFocus(room, focus); room.pendingQuestion = question
       room.pendingResumeConfirmation = nextResumeConfirmation
       source.ticketId = focus; source.sessionId = room.tickets.find(item => item.id === focus)?.sessionId
-      source.state = schedule.intents.length ? "assigned" : "answered"; source.reason = decision.reason
+      source.state = schedule.intents.length || schedule.objectives.length ? "assigned" : "answered"; source.reason = decision.reason
       schedule.feedbackItems.push(...recordAppliedRouteFeedback({ room, source, focus, intents: schedule.intents, publicFeedback: decision.publicFeedback }))
       return schedule
     })
+    for (const id of next.objectives) this.#advanceObjective(uid, workspaceId, id)
+    for (const intent of next.stops) this.#scheduleStop(uid, intent)
     for (const item of next.feedbackItems) this.#feedback.upsertItem(uid, workspaceId, item)
     this.#feedback.notifySnapshotDirty(uid, workspaceId, messageId)
     for (const pause of next.pauses) {
@@ -2610,6 +2714,8 @@ export class SuperAgentService {
       live.phase = rejected ? "failed" : "sent"
       live.error = rejected ? inspection.error || "The original worker operation was rejected." : undefined
       if (confirmed) live.inputId = inspection.inputId
+      if (ticket && rejected) objectiveDispatchFailed(room, ticket, live)
+      if (ticket && confirmed) recoverObjectiveDispatch(room, ticket, live)
       if (original) {
         original.state = rejected ? "failed" : "assigned"
         original.reason = live.error || "The worker journal confirmed receipt."
@@ -2660,6 +2766,8 @@ export class SuperAgentService {
       return { sessionId: live.sessionId, confirmed }
     })
     if (reconciled) {
+      const objectiveId = this.#room(uid, intent.roomId).tickets.find(t => t.id === intent.ticketId)?.objectiveId
+      if (objectiveId) this.#advanceObjective(uid, intent.roomId, objectiveId)
       const watchSessionId = reconciled.sessionId ?? inspection.session?.id
       if (watchSessionId) {
         this.#watch(uid, watchSessionId)
@@ -2764,7 +2872,9 @@ export class SuperAgentService {
         const room = roomFor(state, intent.roomId)
         const ticket = room.tickets.find(item => item.id === intent.ticketId)
         if (!live || !ticket || live.phase !== "planned") return false
-        if (ticketLifecycle(ticket, this.#workerSessions).archiveState || hasBlockingPause(ticket)) {
+        const parent = ticket.objectiveId ? room.tickets.find(t => t.id === ticket.objectiveId) : undefined
+        const assignment = parent?.objective?.assignments.find(a => a.ticketId === ticket.id)
+        if (ticketLifecycle(ticket, this.#workerSessions).archiveState || hasBlockingPause(ticket) || parent?.archiveState || assignment && assignment.intentId !== live.id) {
           withdrawDispatch(state, room, live)
           return true
         }
@@ -2867,6 +2977,7 @@ export class SuperAgentService {
                 if (original && report.turnId) original.turnId = report.turnId
               }
             }
+            if (saved.phase === "failed" && ticket.objectiveId) objectiveDispatchFailed(room, ticket, saved)
             if (saved.phase === "failed" || saved.phase === "uncertain") {
               const original = room.messages.find(msg => msg.id === saved.messageId)
               if (original) {
@@ -2906,8 +3017,83 @@ export class SuperAgentService {
         },
       })
       const saved = current()
+      const parentId = this.#room(uid, intent.roomId).tickets.find(t => t.id === intent.ticketId)?.objectiveId
+      if (parentId && saved?.phase === "failed") this.#advanceObjective(uid, intent.roomId, parentId)
       if (saved?.sessionId) this.#replay(uid, saved.sessionId)
     })
+  }
+
+  #advanceObjective(uid: string, workspaceId: SuperWorkspaceId, parentId: string) {
+    this.#queue(JSON.stringify(["objective", uid, workspaceId, parentId]), async () => {
+      const plan = await this.#transaction(uid, state => {
+        const room = roomFor(state, workspaceId)
+        const parent = room.tickets.find(t => t.id === parentId) as ObjectiveOwner | undefined
+        if (!parent?.objective || parent.archiveState) return undefined
+        const actor = room.messages.find(m => m.id === parent.objective.sourceMessageId)?.actor
+        if (!actor) return undefined
+        const intents = advanceObjective(state, room, parent, actor)
+        return { intents, parent, actor }
+      })
+      if (!plan || this.#stop.signal.aborted) return
+      this.#feedback.notifySnapshotDirty(uid, workspaceId)
+      for (const intent of plan.intents) this.#scheduleDispatch(uid, intent)
+      const { parent } = plan
+      const decisionId = parent.objective.decisionId
+      if (parent.objective.state !== "awaiting_owner" || !decisionId) return
+      let decision: OwnerDecision
+      try {
+        await this.#deps.authorize(plan.actor)
+        const state = this.#deps.store.get(uid)
+        const coordinator = this.#coordinator(uid, state)
+        if (!coordinator) throw new Error(missingCoordinatorProvider)
+        const overrides = this.#coordinatorOverrides(uid, state, coordinator.id)
+        const opts = await this.#deps.coordinatorOptions(coordinator.id, overrides.model)
+        const selection = effectiveCoordinatorProfile(coordinator.template ?? coordinator.id, overrides, opts)
+        const raw = await this.#deps.coordinatorModel(coordinator.id)(reviewOwnerEvidence(parent), this.#stop.signal, [], { selection })
+        decision = parseOwnerDecision(raw)
+        if (decision.disposition === "revise" && !parent.objective.assignments.some(a => a.key === decision.assignmentKey && a.role !== "verify")) throw new Error("The owner did not specify which assignment needs revision")
+      } catch (error) {
+        if (this.#stop.signal.aborted) return
+        decision = { disposition: "blocked" as const, text: errorText(error) }
+      }
+      if (this.#stop.signal.aborted) return
+      const revised = await this.#transaction(uid, state => {
+        const room = roomFor(state, workspaceId)
+        const live = room.tickets.find(t => t.id === parentId) as ObjectiveOwner | undefined
+        if (!live?.objective) return false
+        applyOwnerDecision(room, live, decisionId, decision)
+        return live.objective.state === "working"
+      })
+      this.#feedback.notifySnapshotDirty(uid, workspaceId)
+      if (revised) this.#advanceObjective(uid, workspaceId, parentId)
+    })
+  }
+
+  /**
+   * `answered` / `skipped` settle the form. `unavailable` keeps it unsettled so a
+   * later replay can try again once the coordinator or source actor is ready.
+   * A later user message that already owns this ticket is a deliberate skip:
+   * chat routing answers the form, and retrying here would loop forever.
+   */
+  async #answerFromAssignment(uid: string, room: SuperRoom, question: WorkerQuestion, parent: DispatchIntent): Promise<"answered" | "skipped" | "unavailable"> {
+    const source = room.messages.find(m => m.id === parent.messageId && m.role === "user" && m.state !== "stopped")
+    if (!source?.actor) return "unavailable"
+    const state = this.#deps.store.get(uid)
+    const coordinator = this.#coordinator(uid, state)
+    if (!coordinator) return "unavailable"
+    const live = () => questionAssignment(this.#deps.store.get(uid), room.workspaceId, question.ticketId, source.id)
+    if (!live().ticket) return "skipped"
+    const actor = await this.#deps.authorize(source.actor)
+    const overrides = this.#coordinatorOverrides(uid, state, coordinator.id, this.#deps.providers())
+    const selection = effectiveCoordinatorProfile(coordinator.template ?? coordinator.id, overrides,
+      await this.#deps.coordinatorOptions(coordinator.id, overrides.model))
+    const answer = await answerFromAssignment(this.#deps.coordinatorModel(coordinator.id), selection, question, parent.prompt, this.#stop.signal)
+    if (!answer) return "skipped"
+    if (!live().ticket) return "skipped"
+    const workers = await projectWorkers(this.#deps, uid)
+    const authorized = await this.#deps.authorize(actor)
+    await submitWorkerAnswer(workers, live, answer, authorized, source.id, this.#stop.signal)
+    return "answered"
   }
 
   #replay(uid: string, sessionId: string) {
@@ -2932,15 +3118,39 @@ export class SuperAgentService {
           const resolvedInputs = await resolveWorkingIntentInputs(state?.intents ?? [], sessionId, snapshot, this.#deps.agents.journal)
           const prevPending = this.#pendingRequests.get(key)
           const requests = ownedPendingRequests(bound, snapshot, state?.intents ?? [])
+          const assignedQuestions = requests.flatMap(req => {
+            const question = workerQuestion(bound.id, req)
+            const parent = question && workerQuestionOwner(bound, snapshot, state?.intents ?? [], question.elicitationId)
+            return question && parent ? [{ question, parent }] : []
+          })
           const nextPending = requests.length && snapshot.session.archiveState === "active" && snapshot.session.lifecycle === "ready"
-            ? { ticketId: bound.id, requests }
+            ? { ticketId: bound.id, requests, questions: assignedQuestions.map(item => item.question) }
             : undefined
           const pendingChanged = !isDeepStrictEqual(prevPending, nextPending)
           if (nextPending) this.#pendingRequests.set(key, nextPending)
           else this.#pendingRequests.delete(key)
+          const liveForms = new Set(assignedQuestions.map(item => JSON.stringify([uid, sessionId, item.question.elicitationId])))
+          for (const settled of this.#settledWorkerAnswers) {
+            const [settledUid, settledSession] = JSON.parse(settled) as [string, string, string]
+            if (settledUid === uid && settledSession === sessionId && !liveForms.has(settled)) this.#settledWorkerAnswers.delete(settled)
+          }
+          for (const { question, parent } of assignedQuestions) {
+            const formKey = JSON.stringify([uid, sessionId, question.elicitationId])
+            if (this.#settledWorkerAnswers.has(formKey) || this.#inflightWorkerAnswers.has(formKey)) continue
+            this.#inflightWorkerAnswers.add(formKey)
+            this.#track((async () => {
+              try {
+                const outcome = await this.#answerFromAssignment(uid, room, question, parent)
+                if (outcome !== "unavailable") this.#settledWorkerAnswers.add(formKey)
+              } finally {
+                this.#inflightWorkerAnswers.delete(formKey)
+              }
+            })())
+          }
           let from = bound.lastEventSeq || "0"
           const through = BigInt(snapshot.session.lastEventSeq)
           let notifiedInLoop = false
+          let pageHadTerminal = false
           while (!this.#stop.signal.aborted && BigInt(from) < through) {
             // Events can arrive between reading the snapshot and fetching its history.
             // Apply later events with their own snapshot so an older running turn cannot mask completion.
@@ -2948,6 +3158,7 @@ export class SuperAgentService {
             const page = events.filter(event => BigInt(event.seq) <= through)
             if (page.length < events.length) slot.dirty = true
             if (!page.length || BigInt(page.at(-1)!.seq) <= BigInt(from)) break
+            if (bound.objectiveId && page.some(e => e.kind === "turn" && !activeTurn(e.payload as AgentTurn))) pageHadTerminal = true
             let projectedFeedback: SuperEventProjectionFeedback | undefined
             let completedTurnHandback: { turnId: string; eventSeq: string; turnState: string; finalText: string; actor: AgentActor } | undefined
             await this.#transaction(uid, state => {
@@ -3006,11 +3217,13 @@ export class SuperAgentService {
           const pending = snapshot.inputs.some(i => i.state === "pending" || i.state === "dispatching")
           const observed = this.#room(uid, room.workspaceId).tickets.find(t => t.id === bound.id)
           let tailDirty = false
-          if (!this.progressBoardEnabled && last && !activeTurn(last) && !pending && observed?.status === "queued" && from === snapshot.session.lastEventSeq) {
+          if (last && !activeTurn(last) && !pending && observed?.status === "queued" && from === snapshot.session.lastEventSeq
+            && (!this.progressBoardEnabled || last.state === "cancelled" && observed.executionState === "paused")) {
             const settled = await this.#transaction(uid, current => {
               const r = roomFor(current, room.workspaceId)
               const t = r.tickets.find(t => t.id === bound.id)
               if (!t || t.status !== "queued" || hasBlockingPause(t) || t.lastEventSeq !== from || current.intents.some(i => i.ticketId === t.id && (i.phase === "planned" || i.phase === "working"))) return false
+              if (this.progressBoardEnabled && (last.state !== "cancelled" || t.executionState !== "paused")) return false
               if (r.messages.some(m => m.workerEvent === "result" && m.sessionId === sessionId && m.turnId === last.id)) {
                 t.status = last.state === "completed" ? undefined : last.state === "cancelled" ? "stopped" : "blocked"
                 if (t.status === "stopped" && r.pendingQuestion?.ticketId === t.id) r.pendingQuestion = undefined
@@ -3019,6 +3232,21 @@ export class SuperAgentService {
               return false
             })
             if (settled) tailDirty = true
+          }
+          if (bound.objectiveId && (pageHadTerminal || room.messages.some(m => m.sessionId === sessionId && m.workerEvent === "result" && !m.objectiveAttempt))) {
+            const original = await objectiveReportTail(this.#deps.agents.journal, uid, this.#room(uid, room.workspaceId), bound,
+              snapshot, state?.intents ?? [], resolvedInputs, actor => this.#deps.authorize(actor))
+            const changed = await this.#transaction(uid, state => {
+              const liveRoom = roomFor(state, room.workspaceId)
+              const ticket = liveRoom.tickets.find(t => t.id === bound.id)
+              if (!ticket) return
+              for (const [intentId, inputId] of resolvedInputs) {
+                const intent = state.intents.find(i => i.id === intentId)
+                if (intent && !intent.inputId) intent.inputId = inputId
+              }
+              return observeObjectiveResult(state, liveRoom, ticket, snapshot, original)
+            })
+            if (changed) this.#advanceObjective(uid, room.workspaceId, bound.objectiveId)
           }
           const intents = this.#deps.store.get(uid)?.intents ?? []
           // A fast steer can be delivered before the front desk checkpoints its input receipt.

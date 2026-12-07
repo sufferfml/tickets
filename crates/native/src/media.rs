@@ -30,6 +30,8 @@ pub enum MediaError {
     /// The negotiated video encoder failed. Audio encoder failures stay on [`Self::Encoder`].
     #[error(transparent)]
     VideoEncoder(EncoderError),
+    #[error("PyroWave LAN bandwidth fell below threshold")]
+    LowBandwidth,
     #[error("media worker failed: {0}")]
     Worker(#[from] tokio::task::JoinError),
     #[error("cannot open Screen Recording settings: {0}")]
@@ -52,16 +54,47 @@ pub enum MediaError {
 }
 
 impl MediaError {
-    /// `"encoder"` asks the viewer to open a new peer with the next common codec.
-    /// Permission, display, transport, and audio failures stay unclassified.
+    /// Encoder failures skip a codec. A low-bandwidth downgrade can retry PyroWave.
     pub(crate) fn fallback_reason(&self) -> Option<&'static str> {
         match self {
             Self::VideoEncoder(_) | Self::EncoderStall | Self::Service { encoder: true, .. } => {
                 Some("encoder")
             }
+            Self::LowBandwidth => Some("lowBandwidth"),
             Self::Shared(error) => error.fallback_reason(),
             _ => None,
         }
+    }
+}
+
+/// Report whether the active `self` desktop backend carries system audio.
+pub async fn audio_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    if crate::android_scrcpy::is_configured() {
+        return false;
+    }
+    if matches!(crate::screen_bridge::supported().await, Ok(Some(_))) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        tokio::task::spawn_blocking(deskfleet_capture::linux_audio_supported)
+            .await
+            .unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        tokio::task::spawn_blocking(|| match crate::windows_desktop::Client::connect() {
+            Ok(Some(mut client)) => client.audio_supported().unwrap_or(false),
+            Ok(None) => deskfleet_capture::windows_audio_supported(),
+            Err(_) => false,
+        })
+        .await
+        .unwrap_or(false)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        cfg!(target_os = "macos")
     }
 }
 
@@ -71,6 +104,9 @@ pub async fn supported_video_codecs(display_id: u32) -> Result<Vec<String>, Medi
         #[cfg(target_os = "linux")]
         if crate::android_scrcpy::is_configured() {
             return crate::android_scrcpy::supported_video_codecs_sync(display_id);
+        }
+        if let Some(codecs) = crate::screen_bridge::supported_video_codecs_sync(display_id)? {
+            return Ok(codecs);
         }
         #[cfg(windows)]
         if let Some(mut client) = crate::windows_desktop::Client::connect()? {
@@ -94,6 +130,7 @@ pub async fn supported_video_codecs(display_id: u32) -> Result<Vec<String>, Medi
 pub async fn displays() -> Result<Vec<Display>, MediaError> {
     #[cfg(target_os = "linux")]
     if !crate::android_scrcpy::is_configured()
+        && !crate::screen_bridge::has_self_bridge_candidate()
         && deskfleet_linux_desktop::backend() == deskfleet_linux_desktop::Backend::Wayland
     {
         deskfleet_wayland::restore_access()
@@ -104,6 +141,9 @@ pub async fn displays() -> Result<Vec<Display>, MediaError> {
         #[cfg(target_os = "linux")]
         if crate::android_scrcpy::is_configured() {
             return Ok(crate::android_scrcpy::displays_sync()?);
+        }
+        if let Some(displays) = crate::screen_bridge::displays_sync()? {
+            return Ok(displays);
         }
         #[cfg(windows)]
         if let Some(mut client) = crate::windows_desktop::Client::connect()? {
@@ -121,6 +161,12 @@ pub async fn displays() -> Result<Vec<Display>, MediaError> {
 /// # Errors
 /// Returns an error if the permission worker fails.
 pub async fn check_screen_capture_access() -> Result<Option<bool>, MediaError> {
+    if let Some(access) = crate::screen_bridge::check_access()
+        .await
+        .map_err(CaptureError::Platform)?
+    {
+        return Ok(Some(access.screen_capture));
+    }
     Ok(tokio::task::spawn_blocking(deskfleet_capture::check_screen_capture_access).await?)
 }
 
@@ -133,6 +179,12 @@ pub async fn check_screen_capture_access() -> Result<Option<bool>, MediaError> {
 ///
 /// Returns an error if the permission worker or System Settings fails.
 pub async fn request_screen_capture_access() -> Result<Option<bool>, MediaError> {
+    if let Some(access) = crate::screen_bridge::check_access()
+        .await
+        .map_err(CaptureError::Platform)?
+    {
+        return Ok(Some(access.screen_capture));
+    }
     tokio::task::spawn_blocking(|| {
         let granted = deskfleet_capture::request_screen_capture_access();
         #[cfg(target_os = "macos")]
@@ -149,6 +201,9 @@ pub async fn request_screen_capture_access() -> Result<Option<bool>, MediaError>
 #[cfg_attr(any(windows, test), derive(serde::Serialize, serde::Deserialize))]
 pub struct DesktopConfig {
     pub display_id: u32,
+    /// Per-viewer policy. The capture worker and shared encoder always adapt bitrate.
+    #[cfg_attr(any(windows, test), serde(skip))]
+    pub force_codec: bool,
     pub fps: f64,
     /// Adaptive bitrate ceiling in bits/sec (default 8 Mbps). GCC/TWCC targets
     /// are clamped to this value before live encoder updates.
@@ -211,13 +266,15 @@ impl DesktopConfig {
 pub(crate) enum Packet {
     /// Encoded access unit, duration, capture timestamp, and decoder entry-point flag.
     Video(bytes::Bytes, Duration, u64, bool),
-    Audio(bytes::Bytes, Duration),
+    /// Opus payload, PCM duration, and timestamp on the source's audio clock.
+    Audio(bytes::Bytes, Duration, u64),
 }
 
 enum CaptureSource {
     Local(Box<CapturePipeline>),
     #[cfg(target_os = "linux")]
     Android(crate::android_scrcpy::ScrcpyCapture),
+    Bridge(crate::screen_bridge::ScreenBridgeCapture),
     #[cfg(windows)]
     Service(crate::windows_desktop::Client),
 }
@@ -230,14 +287,14 @@ impl CaptureSource {
                 config, codec, audio,
             )?));
         }
+        if let Some(bridge) =
+            crate::screen_bridge::ScreenBridgeCapture::open_self(&config, codec, audio)?
+        {
+            return Ok(Self::Bridge(bridge));
+        }
         #[cfg(windows)]
         if let Some(mut client) = crate::windows_desktop::Client::connect()? {
-            if audio {
-                return Err(MediaError::InvalidConfig(
-                    "Windows system audio is unavailable",
-                ));
-            }
-            client.start(config, codec)?;
+            client.start(config, codec, audio)?;
             return Ok(Self::Service(client));
         }
         Ok(Self::Local(Box::new(CapturePipeline::new(
@@ -260,6 +317,7 @@ impl CaptureSource {
             }
             #[cfg(target_os = "linux")]
             Self::Android(client) => client.poll(keyframe, video_paused),
+            Self::Bridge(client) => client.poll(keyframe, estimate_bps, video_paused),
             #[cfg(windows)]
             Self::Service(client) => {
                 let target = estimate_bps.map(|estimate| estimate as u32);
@@ -273,6 +331,7 @@ impl CaptureSource {
             Self::Local(pipeline) => (*pipeline).stop(),
             #[cfg(target_os = "linux")]
             Self::Android(client) => client.stop(),
+            Self::Bridge(client) => client.stop(),
             #[cfg(windows)]
             Self::Service(mut client) => client.stop(),
         }
@@ -287,6 +346,7 @@ mod tests {
     fn invalid_settings_fail_before_capture() {
         let mut config = DesktopConfig {
             display_id: 0,
+            force_codec: false,
             fps: 60.0,
             bitrate_bps: 8_000_000,
             max_bitrate_bps: 0,
@@ -314,6 +374,7 @@ mod tests {
     fn preview_dimensions_fit_landscape_portrait_and_small_displays() {
         let config = DesktopConfig {
             display_id: 0,
+            force_codec: false,
             fps: 1.0,
             bitrate_bps: 150_000,
             max_bitrate_bps: 0,
@@ -337,6 +398,10 @@ mod tests {
             Some("encoder")
         );
         assert_eq!(MediaError::EncoderStall.fallback_reason(), Some("encoder"));
+        assert_eq!(
+            MediaError::Shared(Arc::new(MediaError::LowBandwidth)).fallback_reason(),
+            Some("lowBandwidth")
+        );
         assert_eq!(
             MediaError::Encoder(EncoderError::Unsupported("opus")).fallback_reason(),
             None

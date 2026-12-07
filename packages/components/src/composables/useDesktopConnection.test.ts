@@ -3,7 +3,11 @@ import { effectScope } from "vue"
 import { afterEach, beforeEach, expect, test, vi } from "vitest"
 import { HttpError } from "@deskfleet/client/http-central"
 import { DESKTOP_START_TIMEOUT_MS } from "@deskfleet/client/desktop-media"
-import { PEER_DISCONNECT_GRACE_MS, PEER_SETUP_TIMEOUT_MS } from "@deskfleet/client/peer-lifecycle"
+import {
+  ICE_CANDIDATE_UPLOAD_CONCURRENCY,
+  PEER_DISCONNECT_GRACE_MS,
+  PEER_SETUP_TIMEOUT_MS,
+} from "@deskfleet/client/peer-lifecycle"
 import { browserCodecs, deferred, mockDesktopApi, stubWebRtc, TestPeer } from "../test/desktop-media.ts"
 import { browserCodecPreferences, commonDesktopCodecs, commonPreviewCodecs, useDesktopConnection } from "./useDesktopConnection.ts"
 
@@ -24,7 +28,7 @@ afterEach(() => {
 })
 
 test("matches native profiles in AV1, HEVC, H264 preference order", () => {
-  expect(commonDesktopCodecs(["h264", "h265", "av1"], browserCodecs)).toEqual(["av1", "h265", "h264"])
+  expect(commonDesktopCodecs(["h264", "h265", "av1", "pyrowave"], browserCodecs)).toEqual(["av1", "h265", "h264"])
   expect(commonDesktopCodecs(["h264", "h265"], browserCodecs)).toEqual(["h265", "h264"])
   expect(commonDesktopCodecs(["h264", "h265", "av1"], browserCodecs.filter(codec => codec.mimeType === "video/H264"))).toEqual(["h264"])
   expect(browserCodecPreferences("h264", browserCodecs)).toEqual([browserCodecs[0]])
@@ -78,6 +82,80 @@ test("queues early trickle candidates in both directions and translates m-line s
   })
   expect(peer.addIceCandidate).toHaveBeenCalledWith({ candidate: "native-ice", sdpMLineIndex: 0 })
   expect(peer.setRemoteDescription.mock.invocationCallOrder[0]).toBeLessThan(peer.addIceCandidate.mock.invocationCallOrder[0]!)
+})
+
+test("a stalled candidate upload leaves the viewer free to apply a late relay candidate", async () => {
+  const { connection, api, emit } = setup()
+  const answer = deferred<{ sdp: string }>()
+  const description = deferred<void>()
+  const upload = deferred<void>()
+  api.offer.mockReturnValueOnce(answer.promise)
+  api.candidate.mockReturnValueOnce(upload.promise)
+  const connecting = connection.connect(options)
+  await flushPromises()
+  const peer = TestPeer.instances[0]!
+  const sessionId = api.offer.mock.calls[0]![0].sessionId
+  peer.setRemoteDescription.mockReturnValueOnce(description.promise)
+  const localHost = { candidate: "candidate:1 1 udp 2130706431 10.0.0.2 5000 typ host", sdpMid: "0" }
+  const localRelay = { candidate: "candidate:2 1 udp 16777215 192.0.2.1 6000 typ relay raddr 10.0.0.2 rport 5000", sdpMid: "0" }
+  const remoteHost = { candidate: "candidate:3 1 udp 2130706431 10.1.0.2 5001 typ host", sdpMid: "0" }
+  const remoteRelay = { candidate: "candidate:4 1 udp 16777215 192.0.2.2 6001 typ relay raddr 10.1.0.2 rport 5001", sdpMid: "0" }
+
+  peer.emitCandidate(localHost)
+  emit({ sessionId, kind: "iceCandidate", candidate: remoteHost })
+  answer.resolve({ sdp: "answer" })
+  await flushPromises()
+  expect(api.candidate).toHaveBeenCalledExactlyOnceWith(sessionId, localHost)
+  peer.emitCandidate(localRelay)
+  emit({ sessionId, kind: "iceCandidate", candidate: remoteRelay })
+  expect(peer.addIceCandidate).not.toHaveBeenCalled()
+
+  description.resolve()
+  await connecting
+  await flushPromises()
+  expect(peer.addIceCandidate.mock.calls).toEqual([[remoteHost], [remoteRelay]])
+  // A stalled host upload must not block trickling the relay candidate concurrently.
+  expect(api.candidate.mock.calls).toEqual([[sessionId, localHost], [sessionId, localRelay]])
+  expect(api.start).not.toHaveBeenCalled()
+
+  upload.resolve()
+  await flushPromises()
+  peer.changeState("connected")
+  await flushPromises()
+  expect(api.start).toHaveBeenCalledExactlyOnceWith({ sessionId, displayId: 2 })
+  expect(connection.state.value).toBe("connected")
+})
+
+test("reconnecting during candidate upload discards the old queue and its late failure", async () => {
+  const { connection, api } = setup()
+  const uploads = Array.from({ length: ICE_CANDIDATE_UPLOAD_CONCURRENCY }, () => deferred<void>())
+  for (const upload of uploads) api.candidate.mockReturnValueOnce(upload.promise)
+  await connection.connect(options)
+  const old = TestPeer.instances[0]!
+  const oldId = api.offer.mock.calls[0]![0].sessionId
+  for (let i = 0; i < ICE_CANDIDATE_UPLOAD_CONCURRENCY; i++) {
+    old.emitCandidate({ candidate: `in-flight-${i}`, sdpMid: "0" })
+  }
+  old.emitCandidate({ candidate: "queued", sdpMid: "0" })
+  await flushPromises()
+  expect(api.candidate).toHaveBeenCalledTimes(ICE_CANDIDATE_UPLOAD_CONCURRENCY)
+  expect(api.candidate).not.toHaveBeenCalledWith(oldId, { candidate: "queued", sdpMid: "0" })
+
+  await connection.disconnect()
+  await connection.connect(options)
+  const current = TestPeer.instances[1]!
+  const currentId = api.offer.mock.calls[1]![0].sessionId
+  current.emitCandidate({ candidate: "replacement", sdpMid: "0" })
+  current.changeState("connected")
+  uploads[0]!.reject(new Error("network changed during upload"))
+  for (const upload of uploads.slice(1)) upload.resolve()
+  await flushPromises()
+  expect(api.candidate).not.toHaveBeenCalledWith(oldId, { candidate: "queued", sdpMid: "0" })
+  expect(api.candidate).toHaveBeenLastCalledWith(currentId, { candidate: "replacement", sdpMid: "0" })
+  expect(api.start).toHaveBeenCalledExactlyOnceWith({ sessionId: currentId, displayId: 2 })
+  expect(api.close).toHaveBeenCalledExactlyOnceWith(oldId)
+  expect(connection.state.value).toBe("connected")
+  expect(connection.failure.value).toBeNull()
 })
 
 test("preview capture limits survive encoder fallback without creating audio or input channels", async () => {
@@ -545,7 +623,7 @@ test("a startup channel error does not mask the remote Accessibility failure", a
   expect(connection.failure.value?.detail).not.toContain("input channel")
 })
 
-test("input errors and send backpressure close the peer so held input cannot remain active", async () => {
+test("fatal input replies and send backpressure close the peer so held input cannot remain active", async () => {
   const { connection } = setup()
   await connection.connect({ ...options, control: true })
   let peer = TestPeer.instances.at(-1)!
@@ -561,6 +639,37 @@ test("input errors and send backpressure close the peer so held input cannot rem
   peer.input.onmessage?.({ data: JSON.stringify({ type: "error", error: "Accessibility permission is required" }) })
   expect(peer.close).toHaveBeenCalled()
   expect(connection.failure.value?.detail).toBe("Accessibility permission is required")
+})
+
+test("a rejected input preserves media and accepts the next mouse action", async () => {
+  const { connection, api } = setup()
+  await connection.connect({ ...options, control: true })
+  const peer = TestPeer.instances[0]!
+  const track = { stop: vi.fn() } as unknown as MediaStreamTrack
+  peer.ontrack?.({ track })
+  peer.changeState("connected")
+  peer.input.ready()
+  await flushPromises()
+  const stream = connection.stream.value
+
+  expect(connection.sendInput({ type: "secureAttention" })).toBe(true)
+  peer.input.onmessage?.({ data: JSON.stringify({ type: "inputError", error: "Secure attention is unsupported" }) })
+
+  expect(connection.inputFailure.value).toEqual({ kind: "operation", detail: "Secure attention is unsupported" })
+  expect(connection.failure.value).toBeNull()
+  expect(connection.settingsFailure.value).toBeNull()
+  expect(connection.state.value).toBe("connected")
+  expect(connection.inputReady.value).toBe(true)
+  expect(connection.stream.value).toBe(stream)
+  expect(track.stop).not.toHaveBeenCalled()
+  expect(peer.close).not.toHaveBeenCalled()
+  expect(api.close).not.toHaveBeenCalled()
+  const button = { type: "pointerButton", button: 2, pressed: true, x: 0.5, y: 0.5 } as const
+  expect(connection.sendInput(button)).toBe(true)
+  expect(peer.input.send).toHaveBeenLastCalledWith(JSON.stringify(button))
+
+  await connection.disconnect()
+  expect(connection.inputFailure.value).toBeNull()
 })
 
 test("control startup times out when the native side never acknowledges input readiness", async () => {

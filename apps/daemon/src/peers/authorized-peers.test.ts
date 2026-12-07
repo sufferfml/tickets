@@ -11,7 +11,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { encodeFileFrame, FileFrameDecoder } from "@deskfleet/protocol/files-wire"
-import { encoderFailure, isEncoderFailure } from "@deskfleet/protocol/control"
+import { desktopErrorReason, encoderFailure } from "@deskfleet/protocol/control"
 
 const sdp = "v=0\r\na=fingerprint:sha-256 AA:BB:CC\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:0\r\na=ice-ufrag:test\r\n"
 const identity = { originId: "origin", machineId: "1" }
@@ -190,6 +190,40 @@ test("desktop streaming grant alone cannot enable or send control", async contex
   assert.deepEqual(f.input, [])
 })
 
+test("desktop capture and control survive a transient disconnect while a relay candidate trickles in", { timeout: 5_000 }, async context => {
+  const f = fixture()
+  context.after(() => f.peers.closeAll())
+  const desktopSdp = sdp + "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:video\r\na=ice-ufrag:test\r\n"
+  f.native.answerOffer = async () => desktopSdp
+  await f.peers.offer({
+    peerId: "peer", sdp: desktopSdp, iceServers: [],
+    authorization: { ...grant(), purpose: "desktop", actions: ["desktop:stream", "desktop:control"] },
+  })
+  await f.peers.start("peer", { displayId: 7, control: true })
+  f.push({ kind: "stateChanged", state: "connected" })
+  f.push({ kind: "dataChannelOpen", label: "deskfleet-input" })
+  const key = (code: string) => JSON.stringify({ type: "key", code, pressed: true, repeat: false })
+  const press = (code: string) => f.push({ kind: "data", label: "deskfleet-input", isString: true, data: Buffer.from(key(code)) })
+  press("KeyA")
+  f.push({ kind: "stateChanged", state: "disconnected" })
+  const relay = { candidate: "candidate:2 1 udp 1677734911 192.0.2.20 50000 typ relay raddr 0.0.0.0 rport 0", sdpMlineIndex: 1 }
+  f.push({ kind: "iceCandidate", candidate: relay })
+  f.push({ kind: "stateChanged", state: "connected" })
+  press("KeyB")
+  f.push({ kind: "stateChanged", state: "failed" })
+  await f.closeStarted
+  assert.deepEqual(f.signals, [
+    { kind: "stateChanged", state: "connected" },
+    { kind: "stateChanged", state: "disconnected" },
+    { kind: "iceCandidate", candidate: { ...relay, sdpMid: "video" } },
+    { kind: "stateChanged", state: "connected" },
+    { kind: "stateChanged", state: "failed" },
+  ])
+  assert.deepEqual(f.input, [key("KeyA"), '{"type":"releaseAll"}', key("KeyB")])
+  assert.deepEqual(f.starts, [{ displayId: 7, control: true }])
+  assert.equal(f.closeCalls(), 1)
+})
+
 for (const audio of [false, true]) {
   test(`desktop startup sets initial audio delivery to ${audio} before capture`, async context => {
     const f = fixture(); context.after(() => f.peers.closeAll())
@@ -252,6 +286,35 @@ test("desktop control binds the capture display and expires before further input
   assert.equal(f.input.length, 1)
 })
 
+test("a rejected desktop input reports its error and accepts the next click on the same peer", async context => {
+  const f = fixture(); context.after(() => f.peers.closeAll())
+  await f.peers.offer({ peerId: "peer", sdp, authorization: { ...grant(), purpose: "desktop", actions: ["desktop:stream", "desktop:control"] }, iceServers: [] })
+  f.push({ kind: "dataChannelOpen", label: "deskfleet-input" })
+  await f.peers.start("peer", { displayId: 7, control: true })
+  const inject = f.native.sendDesktopInput.bind(f.native)
+  f.native.sendDesktopInput = async text => {
+    if (JSON.parse(text).type === "secureAttention") throw new Error("desktop input is unsupported: secure attention requires the Windows desktop service")
+    await inject(text)
+  }
+  const click = JSON.stringify({ type: "pointerButton", button: 2, pressed: true, x: 0.5, y: 0.5 })
+  for (const text of ['{"type":"secureAttention"}', click]) {
+    f.push({ kind: "data", label: "deskfleet-input", isString: true, data: Buffer.from(text) })
+  }
+  for (let tries = 0; tries < 100 && !f.input.length; tries++) await delay(1)
+  assert.deepEqual(f.input, [click])
+  assert.deepEqual(f.sent.map(text => JSON.parse(text)), [
+    { type: "ready" },
+    { type: "inputError", error: "desktop input is unsupported: secure attention requires the Windows desktop service" },
+  ])
+  assert.equal(f.closeCalls(), 0)
+  assert.deepEqual(f.signals, [])
+  // Recovery does not weaken the grant checks for subsequent input.
+  f.expired()
+  f.push({ kind: "data", label: "deskfleet-input", isString: true, data: Buffer.from(click) })
+  await f.closeStarted
+  assert.deepEqual(f.input, [click])
+})
+
 for (const phase of ["before native startup", "during input readiness"] as const) {
   test(`desktop starts reject duplicates ${phase} and after startup without closing the peer`, { timeout: 5_000 }, async context => {
     const f = fixture()
@@ -290,19 +353,19 @@ for (const phase of ["before native startup", "during input readiness"] as const
   })
 }
 
-for (const primaryEncoder of [true, false]) {
-  test(`desktop startup keeps ${primaryEncoder ? "encoder" : "generic"} classification when cleanup also fails`, async context => {
+for (const reason of ["encoder", "lowBandwidth", undefined] as const) {
+  test(`desktop startup keeps ${reason ?? "generic"} classification when cleanup also fails`, async context => {
     const cleanup = encoderFailure("encoder worker terminated during cleanup")
     const f = fixture(undefined, cleanup)
     context.mock.method(console, "error", () => {})
     context.after(() => f.peers.closeAll())
-    const startup = new Error(primaryEncoder ? "video encoder failed during startup" : "screen capture permission denied")
+    const startup = new Error(reason ? "native stream failed during startup" : "screen capture permission denied")
     f.native.startDesktop = async () => { throw startup }
-    f.native.takeMediaFailure = () => primaryEncoder ? { message: startup.message, reason: "encoder" } : null
+    f.native.takeMediaFailure = () => reason ? { message: startup.message, reason } : null
     await f.peers.offer({ peerId: "peer", sdp, authorization: { ...grant(), purpose: "desktop", actions: ["desktop:stream", "desktop:control"] }, iceServers: [] })
     await assert.rejects(f.peers.start("peer", { displayId: 7, control: true }), error => {
       assert.ok(error instanceof AggregateError)
-      assert.equal(isEncoderFailure(error), primaryEncoder)
+      assert.equal(desktopErrorReason(error), reason)
       assert.ok(error.cause instanceof Error)
       assert.equal(error.cause.message, startup.message)
       assert.equal(error.errors[0], error.cause)

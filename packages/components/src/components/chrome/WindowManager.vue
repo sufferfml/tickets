@@ -1,8 +1,7 @@
 <script setup lang="ts">
-import SpringSurface from "../common/SpringSurface.ts"
 import "dockview-vue/dist/styles/dockview.css"
 import { Globe, MonitorPlay, Plus, SquareTerminal } from "@lucide/vue"
-import { StorageSerializers, useLocalStorage, useTimeoutFn } from "@vueuse/core"
+import { useTimeoutFn } from "@vueuse/core"
 import { computed, defineAsyncComponent, onScopeDispose, provide, shallowRef, toRaw, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import {
@@ -15,23 +14,21 @@ import {
   type SerializedDockview,
   themeLight,
 } from "dockview-vue"
-import {
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuPortal,
-  DropdownMenuRoot,
-  DropdownMenuTrigger,
-} from "reka-ui"
+import UiDropdownMenu from "../common/UiDropdownMenu.vue"
+import { UiMenuItem } from "../common/ui-menu.ts"
 import { truncateGeneratedTitle } from "@deskfleet/protocol/titles"
 import { usePlatformClient } from "../../composables/usePlatformClient.ts"
 import { useSessionLabel } from "../../composables/useSessionLabel.ts"
 import { useFleetStore } from "../../stores/fleet.ts"
 import { useLayoutStore, type SessionWindowRequest } from "../../stores/layout.ts"
 import { useTerminalsStore } from "../../stores/terminals.ts"
+import { previewDefaultTitle } from "../../services/preview.ts"
 import {
+  findReusableWebPreview,
   formatWebPreviewTabTitle,
   isWebPreviewSupported,
   normalizeWebPreviewUrl,
+  parseWebPreviewInput,
 } from "../../services/web-preview.ts"
 import ErrorNotice from "../common/ErrorNotice.vue"
 import UiButton from "../common/UiButton.vue"
@@ -39,16 +36,15 @@ import GithubIcon from "../common/GithubIcon.vue"
 import ChangesPanel from "../details/ChangesPanel.vue"
 import GithubPanel from "../details/GithubPanel.vue"
 import SessionPreviewWindow from "../session/SessionPreviewWindow.vue"
-import AppMainWindow from "./AppMainWindow.vue"
 import SessionDesktopWindow from "./SessionDesktopWindow.vue"
 import SessionWebPreviewWindow from "./SessionWebPreviewWindow.vue"
 import WindowTab from "./WindowTab.vue"
 import WindowToolbar from "./WindowToolbar.vue"
-import { newTerminalWindowKey, windowHeaderActionsId, windowHeaderActionsTarget } from "./windowHeaderActions.ts"
+import { newTerminalWindowKey, windowHeaderActionsId, windowHeaderActionsTarget, windowHeaderActionsTargetKey } from "./windowHeaderActions.ts"
 
 type WorkspaceWindowId = "changes" | "desktops" | "terminal" | "github" | "webPreview"
 
-const props = defineProps<{ sessionId: string }>()
+const props = defineProps<{ sessionId?: string }>()
 const { t } = useI18n()
 const platformClient = usePlatformClient()
 const platform = platformClient.platform
@@ -57,9 +53,11 @@ const fleet = useFleetStore()
 const layout = useLayoutStore()
 const terminals = useTerminalsStore()
 const sessionLabel = useSessionLabel()
-const stored = useLocalStorage<SerializedDockview | null>(() => `deskfleet.window-layout-v4:${props.sessionId}`, null, {
-  serializer: StorageSerializers.object,
-})
+function readStoredLayout(id: string): SerializedDockview | null {
+  const raw = window.localStorage.getItem(`deskfleet.window-layout-v4:${id}`)
+  if (!raw) return null
+  try { return JSON.parse(raw) as SerializedDockview } catch { return null }
+}
 const api = shallowRef<DockviewApi>()
 const topLeftGroupId = shallowRef<string>()
 const topRightGroupId = shallowRef<string>()
@@ -70,13 +68,15 @@ const terminalError = shallowRef<unknown>(null)
 const closingTerminals = new Set<string>()
 let syncing = false
 const disposables: { dispose(): void }[] = []
+const SessionView = defineAsyncComponent(() => import("../../views/SessionView.vue"))
 const TerminalShellWindow = defineAsyncComponent(() => import("../terminal/TerminalShellWindow.vue"))
 const headerActionsTarget = computed(() => topLeftGroupId.value ? windowHeaderActionsTarget(topLeftGroupId.value) : undefined)
+provide(windowHeaderActionsTargetKey, headerActionsTarget)
 const toolbarNeedsTrafficLightInset = computed(() => platform === "darwin" && !layout.sidebarOpen)
-const sessionLocation = computed(() => fleet.findSession(props.sessionId))
+const sessionLocation = computed(() => props.sessionId ? fleet.findSession(props.sessionId) : null)
 const chatTitle = computed(() => sessionLocation.value ? sessionLabel(sessionLocation.value.session) : t("panel.chat"))
 const chatTooltip = computed(() => {
-  const location = sessionLocation.value
+  const location = sessionLocation.value ?? fleet.newSessionTarget
   return location ? [location.machine.name, location.workspace?.name].filter(Boolean).join(" / ") : undefined
 })
 const sessionWorktreeId = computed(() => sessionLocation.value?.worktree?.id)
@@ -165,7 +165,7 @@ function addDesktopsPanel(group?: DockviewGroupPanel): void {
 }
 
 function isPreviewPanel(panelId: string): boolean {
-  return panelId.startsWith("preview:") || panelId.startsWith("mermaid-preview:")
+  return panelId.startsWith("preview:")
 }
 
 function isWebPreviewPanel(panelId: string): boolean {
@@ -188,20 +188,22 @@ function resourceWindowTitle(request: Extract<SessionWindowRequest, { kind: "res
 }
 
 function openSessionWindow(request: SessionWindowRequest): void {
+  if (request.kind === "webPreview") {
+    openWebPreviewForUrl(request.item.url, request.id)
+    return
+  }
   const current = api.value
   if (!current) return
   const contentRequest = structuredClone(toRaw(request))
-  const windowId = `${contentRequest.kind === "mermaid" ? "mermaid-preview" : "preview"}:${crypto.randomUUID()}`
+  const windowId = `preview:${crypto.randomUUID()}`
   const group = rightWindowGroup(current)
 
   current.addPanel({
     id: windowId,
     component: "sessionPreview",
     title: contentRequest.kind === "preview"
-      ? contentRequest.item.title || (contentRequest.item.kind === "image" ? t("agent.image") : t("agent.contentType", { type: contentRequest.item.kind }))
-      : contentRequest.kind === "resource"
-        ? resourceWindowTitle(contentRequest)
-        : t("mermaid.title"),
+      ? contentRequest.item.title || previewDefaultTitle(contentRequest.item.kind, t)
+      : resourceWindowTitle(contentRequest),
     params: { request: contentRequest },
     position: group
       ? { referenceGroup: group, direction: "within" }
@@ -237,12 +239,13 @@ function setToolVisible(id: "changes" | "desktops", visible: boolean): void {
 
 function saveLayout(): void {
   const current = api.value
-  if (syncing || !current) return
+  if (syncing || !current || !props.sessionId) return
   const serialized = current.toJSON()
   for (const [panelId, panel] of Object.entries(serialized.panels)) {
     if (isPreviewPanel(panelId)) delete panel.params
+    else if (isWebPreviewPanel(panelId) && panel.params) delete panel.params.navigationId
   }
-  stored.value = serialized
+  window.localStorage.setItem(`deskfleet.window-layout-v4:${props.sessionId}`, JSON.stringify(serialized))
 }
 
 function updateTitlebarGroups(): void {
@@ -263,10 +266,14 @@ function addChatPanel(current: DockviewApi): void {
 }
 
 function seed(current: DockviewApi): void {
-  current.clear()
+  for (const panel of [...current.panels]) {
+    if (panel.id !== "chat" && panel.id !== "changes" && panel.id !== "desktops") current.removePanel(panel)
+  }
   addChatPanel(current)
-  addChangesPanel()
-  addDesktopsPanel(current.getPanel("changes")?.api.group)
+  if (current.getPanel("changes")) setToolVisible("changes", true)
+  else addChangesPanel()
+  if (!current.getPanel("desktops")) addDesktopsPanel(current.getPanel("changes")?.api.group)
+  else current.getPanel("changes")?.api.setActive()
 }
 
 function reconcileTerminalPanels(): void {
@@ -293,49 +300,57 @@ function scheduleTerminalReconcile(): void {
 
 const { isPending: terminalReconcilePending, start: startTerminalReconcile } = useTimeoutFn(reconcileTerminalPanels, 0, { immediate: false })
 
-function onReady(event: DockviewReadyEvent): void {
-  api.value = event.api
-  try {
-    if (stored.value) event.api.fromJSON(stored.value)
-  } catch {
-    stored.value = null
-  }
-
-  // Preview contents are intentionally transient; their data is removed before layout
-  // persistence, so restored preview entries have no content and are discarded.
+function applySessionLayout(current: DockviewApi, id: string | undefined): void {
+  syncing = true
+  terminalError.value = null
   let updatedStoredPanels = false
-  for (const panel of [...event.api.panels]) {
-    if (isPreviewPanel(panel.id)) {
-      event.api.removePanel(panel)
-      updatedStoredPanels = true
-    } else if (isWebPreviewPanel(panel.id)) {
-      if (!webPreviewAvailable) {
-        event.api.removePanel(panel)
-        updatedStoredPanels = true
-      } else {
-        const url = normalizeWebPreviewUrl(panel.params?.url)
-        if (panel.params?.url !== url) {
-          panel.api.updateParameters({ url })
-          updatedStoredPanels = true
+  if (!id) {
+    for (const panel of [...current.panels]) if (panel.id !== "chat") current.removePanel(panel)
+    addChatPanel(current)
+  } else {
+    const saved = readStoredLayout(id)
+    let restored = false
+    if (saved) {
+      try { current.fromJSON(saved); restored = true }
+      catch { window.localStorage.removeItem(`deskfleet.window-layout-v4:${id}`) }
+    }
+    // Preview contents are intentionally transient; their data is removed before layout
+    // persistence, so restored preview entries have no content and are discarded.
+    if (restored) {
+      for (const panel of [...current.panels]) {
+        if (isPreviewPanel(panel.id)) { current.removePanel(panel); updatedStoredPanels = true }
+        else if (isWebPreviewPanel(panel.id)) {
+          if (!webPreviewAvailable) { current.removePanel(panel); updatedStoredPanels = true }
+          else {
+            const url = normalizeWebPreviewUrl(panel.params?.url)
+            if (panel.params?.url !== url || panel.params?.navigationId !== undefined) {
+              panel.api.updateParameters({ url, navigationId: undefined })
+              updatedStoredPanels = true
+            }
+            panel.api.setTitle(formatWebPreviewTabTitle(url, t("webPreview.title")))
+            panel.api.setRenderer("always")
+          }
         }
-        panel.api.setTitle(formatWebPreviewTabTitle(url, t("webPreview.title")))
-        panel.api.setRenderer("always")
       }
     }
+    if (!restored || !current.getPanel("chat")) seed(current)
+    // Existing Session layouts gain the tab without activating capture. A closed
+    // desktop tab persists as a hidden panel, so it stays closed on later visits.
+    if (!current.getPanel("desktops")) addDesktopsPanel()
   }
-  if (updatedStoredPanels) saveLayout()
-
-  const chat = event.api.getPanel("chat")
-  if (chat) chat.api.setTitle(chatTitle.value)
-  else seed(event.api)
-  // Existing Session layouts gain the tab without activating capture. A closed
-  // desktop tab persists as a hidden panel, so it stays closed on later visits.
-  if (!event.api.getPanel("desktops")) addDesktopsPanel()
-  const changes = event.api.getPanel("changes")
-  changesOpen.value = !!changes?.api.group.api.isVisible
-  desktopsOpen.value = !!event.api.getPanel("desktops")?.api.group.api.isVisible
-  githubOpen.value = !!event.api.getPanel("github")
+  current.getPanel("chat")?.api.setTitle(chatTitle.value)
+  changesOpen.value = !!current.getPanel("changes")?.api.group.api.isVisible
+  desktopsOpen.value = !!current.getPanel("desktops")?.api.group.api.isVisible
+  githubOpen.value = !!current.getPanel("github")
   updateTitlebarGroups()
+  syncing = false
+  if (updatedStoredPanels) saveLayout()
+  if (id) scheduleTerminalReconcile()
+}
+
+function onReady(event: DockviewReadyEvent): void {
+  api.value = event.api
+  applySessionLayout(event.api, props.sessionId)
   disposables.push(
     // Only individual tabs move between groups; header space moves the app window.
     event.api.onWillDragGroup(event => event.nativeEvent.preventDefault()),
@@ -353,7 +368,6 @@ function onReady(event: DockviewReadyEvent): void {
       if (panel.id === "github") githubOpen.value = false
     }),
   )
-  scheduleTerminalReconcile()
   if (!terminals.loaded) void terminals.refresh().then(scheduleTerminalReconcile)
 }
 
@@ -419,16 +433,34 @@ async function openTerminalTab(group: DockviewGroupPanel, direction: "within" | 
   }
 }
 
-function openWebPreviewTab(group?: DockviewGroupPanel): void {
+function openWebPreviewForUrl(rawUrl: string, navigationId: number): void {
+  const current = api.value
+  const normalized = normalizeWebPreviewUrl(rawUrl)
+  const target = normalized ? parseWebPreviewInput(normalized) : null
+  if (!current || !webPreviewAvailable || !normalized || !target) return
+  const reusable = findReusableWebPreview(current.panels.filter(p => isWebPreviewPanel(p.id)), p => p.params?.url, target)?.api
+  if (reusable) {
+    reusable.updateParameters({ url: normalized, navigationId })
+    reusable.setTitle(formatWebPreviewTabTitle(target, t("webPreview.title")))
+    reusable.group.api.setVisible(true)
+    reusable.setActive()
+    saveLayout()
+    return
+  }
+  openWebPreviewTab(undefined, normalized, navigationId)
+}
+
+function openWebPreviewTab(group?: DockviewGroupPanel, initialUrl: string | null = null, navigationId?: number): void {
   const current = api.value
   if (!current || !webPreviewAvailable) return
+  const url = normalizeWebPreviewUrl(initialUrl)
   const targetGroup = group ?? rightWindowGroup(current)
   const windowId = `web-preview:${crypto.randomUUID()}`
   current.addPanel({
     id: windowId,
     component: "webPreview",
-    title: t("webPreview.title"),
-    params: { url: null },
+    title: formatWebPreviewTabTitle(url, t("webPreview.title")),
+    params: { url, ...(navigationId !== undefined ? { navigationId } : {}) },
     renderer: "always",
     position: targetGroup
       ? { referenceGroup: targetGroup, direction: "within" }
@@ -497,11 +529,19 @@ function openToolPanel(id: "changes" | "desktops", group?: DockviewGroupPanel): 
   queueMicrotask(() => { syncing = false; saveLayout() })
 }
 
+watch(() => props.sessionId, id => {
+  if (api.value) applySessionLayout(api.value, id)
+}, { flush: "sync" })
+watch(chatTitle, title => {
+  syncing = true
+  api.value?.getPanel("chat")?.api.setTitle(title)
+  syncing = false
+})
 watch([sessionShellIds, () => terminals.loaded, sessionWorktreeId], scheduleTerminalReconcile)
-watch(() => layout.detailsOpenRequest, () => openToolPanel("changes"))
+watch(() => layout.detailsOpenRequest, () => { if (props.sessionId) openToolPanel("changes") })
 watch(() => layout.sessionWindowRequest?.id, () => {
   const request = layout.sessionWindowRequest
-  if (request) openSessionWindow(request)
+  if (props.sessionId && request) openSessionWindow(request)
 })
 
 onScopeDispose(() => {
@@ -519,16 +559,18 @@ onScopeDispose(() => {
       @ready="onReady"
     >
       <template #panel-chat>
-        <AppMainWindow windowed :window-header-actions-target="headerActionsTarget" />
+        <main class="relative flex h-full min-h-0 min-w-0 flex-1 flex-col bg-ui-canvas">
+          <SessionView :session-id="sessionId" />
+        </main>
       </template>
       <template #panel-changes>
         <ChangesPanel windowed class="h-full" />
       </template>
       <template #panel-github>
-        <GithubPanel :session-id="sessionId" @insert="api?.getPanel('chat')?.api.setActive()" />
+        <GithubPanel v-if="sessionId" :session-id="sessionId" @insert="api?.getPanel('chat')?.api.setActive()" />
       </template>
       <template #panel-desktops="{ api: panelApi }">
-        <SessionDesktopWindow :session-id="sessionId" :panel-api="panelApi" />
+        <SessionDesktopWindow v-if="sessionId" :session-id="sessionId" :panel-api="panelApi" />
       </template>
       <template #panel-terminal="{ api: panelApi, params }">
         <TerminalShellWindow
@@ -541,9 +583,11 @@ onScopeDispose(() => {
       </template>
       <template #panel-webPreview="{ api: panelApi, params }">
         <SessionWebPreviewWindow
+          v-if="sessionId"
           :session-id="sessionId"
           :panel-api="panelApi"
           :initial-url="typeof params?.url === 'string' ? params.url : null"
+          :navigation-id="typeof params?.navigationId === 'number' ? params.navigationId : undefined"
           @change="updateWebPreviewParams(panelApi, $event)"
         />
       </template>
@@ -566,28 +610,14 @@ onScopeDispose(() => {
         </div>
       </template>
       <template #leftHeaderActions="{ group }">
-        <DropdownMenuRoot :modal="false">
-          <DropdownMenuTrigger :as="UiButton" variant="ghost" size="icon" :label="t('toolbar.addWindow')" class="app-no-drag mx-[3px]"><Plus :size="16" :stroke-width="1.75" aria-hidden="true" /></DropdownMenuTrigger>
-          <DropdownMenuPortal>
-            <DropdownMenuContent :as="SpringSurface" align="start" :side-offset="4" :collision-padding="8" :aria-label="t('toolbar.addWindow')" class="app-no-drag ui-menu z-50 flex w-44 flex-col" loop>
-              <DropdownMenuItem as="button" type="button" data-window-type="changes" class="ui-menu-item" :disabled="changesOpen" @select="openWindowTab('changes', group)">
-                <span class="text-xs font-semibold" aria-hidden="true">±</span>{{ t("panel.changes") }}
-              </DropdownMenuItem>
-              <DropdownMenuItem v-if="sessionLocation?.workspace?.githubRepositories?.length" as="button" type="button" data-window-type="github" class="ui-menu-item" :disabled="githubOpen" @select="openWindowTab('github', group)">
-                <GithubIcon :size="14" />{{ t("githubSettings.title") }}
-              </DropdownMenuItem>
-              <DropdownMenuItem as="button" type="button" data-window-type="desktops" class="ui-menu-item" :disabled="desktopsOpen" @select="openWindowTab('desktops', group)">
-                <MonitorPlay :size="14" aria-hidden="true" />{{ t("desktopOverview.title") }}
-              </DropdownMenuItem>
-              <DropdownMenuItem as="button" type="button" data-window-type="terminal" class="ui-menu-item" :disabled="!sessionWorktreeId" @select="openWindowTab('terminal', group)">
-                <SquareTerminal :size="14" aria-hidden="true" />{{ t("terminal.new") }}
-              </DropdownMenuItem>
-              <DropdownMenuItem v-if="webPreviewAvailable" as="button" type="button" data-window-type="web-preview" class="ui-menu-item" @select="openWindowTab('webPreview', group)">
-                <Globe :size="14" aria-hidden="true" />{{ t("webPreview.new") }}
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenuPortal>
-        </DropdownMenuRoot>
+        <UiDropdownMenu v-if="sessionId" :label="t('toolbar.addWindow')" trigger-variant="icon" trigger-class="app-no-drag mx-[3px]" menu-class="app-no-drag w-44">
+          <template #trigger><Plus :size="16" :stroke-width="1.75" aria-hidden="true" /></template>
+          <UiMenuItem :disabled="changesOpen" data-window-type="changes" @select="openWindowTab('changes', group)"><template #icon><span class="text-xs font-semibold" aria-hidden="true">±</span></template>{{ t("panel.changes") }}</UiMenuItem>
+          <UiMenuItem v-if="sessionLocation?.workspace?.githubRepositories?.length" :icon="GithubIcon" :disabled="githubOpen" data-window-type="github" @select="openWindowTab('github', group)">{{ t("githubSettings.title") }}</UiMenuItem>
+          <UiMenuItem :icon="MonitorPlay" :disabled="desktopsOpen" data-window-type="desktops" @select="openWindowTab('desktops', group)">{{ t("desktopOverview.title") }}</UiMenuItem>
+          <UiMenuItem :icon="SquareTerminal" :disabled="!sessionWorktreeId" data-window-type="terminal" @select="openWindowTab('terminal', group)">{{ t("terminal.new") }}</UiMenuItem>
+          <UiMenuItem v-if="webPreviewAvailable" :icon="Globe" data-window-type="web-preview" @select="openWindowTab('webPreview', group)">{{ t("webPreview.new") }}</UiMenuItem>
+        </UiDropdownMenu>
       </template>
       <template #rightHeaderActions="{ group }">
         <div
@@ -645,7 +675,9 @@ onScopeDispose(() => {
   height: 36px;
   cursor: pointer;
   padding: 0;
-  transition: background-color var(--ui-duration-fast) var(--ui-ease-out), color var(--ui-duration-fast) var(--ui-ease-out);
+  transition-property: var(--ui-tab-color-transition, background-color, color);
+  transition-duration: var(--ui-duration-fast);
+  transition-timing-function: var(--ui-ease-out);
 }
 /* The window that comes forward settles into its highlight, like a selected nav item. */
 .deskfleet-windows :deep(.dv-tabs-container .dv-active-tab) { animation: ui-nav-select var(--ui-duration-base) var(--ui-ease-out); }

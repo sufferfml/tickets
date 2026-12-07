@@ -3,7 +3,7 @@ import { defineComponent, h, type PropType } from "vue"
 import { afterEach, expect, test, vi } from "vitest"
 import { i18n } from "../../i18n/index.ts"
 import type { ConversationResponse, ConversationStep, ConversationTool } from "../../services/agent-conversation.ts"
-import { pendingMermaidLocate } from "../../stores/layout.ts"
+import { pendingPreviewLocate } from "../../stores/previews.ts"
 import { agentElicitation, agentInput, agentPermission } from "../../test/agent.ts"
 import AgentResponse from "./AgentResponse.vue"
 import AgentConversation from "./AgentConversation.vue"
@@ -11,7 +11,7 @@ import AgentConversation from "./AgentConversation.vue"
 const wrappers: VueWrapper[] = []
 afterEach(() => {
   for (const wrapper of wrappers.splice(0)) wrapper.unmount()
-  pendingMermaidLocate.value = null
+  pendingPreviewLocate.value = null
   vi.unstubAllGlobals()
 })
 
@@ -251,11 +251,11 @@ test.each([true, false])("locating a thought diagram opens its response and grou
   })
   wrappers.push(view)
   expect(view.findComponent(AgentResponse).exists()).toBe(false)
-  pendingMermaidLocate.value = { id: 1, sessionId: "another-session", code }
+  pendingPreviewLocate.value = { id: 1, sessionId: "another-session", content: code }
   await flushPromises()
   expect(view.findComponent(AgentResponse).exists()).toBe(false)
 
-  pendingMermaidLocate.value = { id: 2, sessionId: "30", code, ...(withEntryId ? { entryId: "diagram" } : {}) }
+  pendingPreviewLocate.value = { id: 2, sessionId: "30", content: code, ...(withEntryId ? { entryId: "diagram" } : {}) }
   await flushPromises()
 
   expect(view.get("[data-turn-work]").attributes("aria-expanded")).toBe("true")
@@ -315,4 +315,33 @@ test.each([false, true])("remote operations remain visible between folded activi
   expect(view.get("[data-turn-work]").attributes("aria-expanded")).toBe("false")
   expect(view.find("[data-remote-mcp-card]").exists()).toBe(false)
   expect(view.get('[data-conversation-entry="answer"]').text()).toBe("The remote operation finished.")
+})
+
+test("collapsing a stuck disclosure aligns scroll and skips the close animation", async () => {
+  const viewport = Object.assign(document.createElement("div"), { scrollTop: 900 })
+  viewport.dataset.sessionScrollViewport = ""
+  const view = render(response([tool("read-1"), message("thought-1", "thought")]))
+  viewport.append(view.element)
+  document.body.append(viewport)
+  try {
+    const trigger = view.get("[data-activity-trigger]")
+    const group = view.get<HTMLElement>("[data-activity-group]").element
+    const header = trigger.element.parentElement!
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this === viewport) return new DOMRect(0, 100, 600, 500)
+      if (this === group) return new DOMRect(0, 400 - viewport.scrollTop, 600, 32)
+      if (this === header) return new DOMRect(0, 100, 600, 32)
+      return new DOMRect(0, 0, 600, 200)
+    })
+    await trigger.trigger("click")
+    await flushPromises()
+
+    await trigger.trigger("click")
+    await flushPromises()
+    expect(viewport.scrollTop).toBe(300)
+    expect(view.find('[data-conversation-entry="thought-1"]').exists()).toBe(false)
+  } finally {
+    viewport.remove()
+    vi.restoreAllMocks()
+  }
 })

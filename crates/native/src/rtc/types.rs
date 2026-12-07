@@ -18,6 +18,17 @@ pub enum VideoCodec {
     H264,
     H265,
     Av1,
+    PyroWave,
+}
+
+/// Classification of the active WebRTC ICE transport path for LAN eligibility.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LanPathStatus {
+    /// The selected pair connects verified host endpoints over a qualifying LAN path.
+    pub is_direct_lan: bool,
+    pub local_address: Option<String>,
+    pub remote_address: Option<String>,
+    pub rtt_ms: Option<f64>,
 }
 
 /// Transport configuration. Media tracks are created only when requested.
@@ -73,8 +84,7 @@ pub enum PeerEvent {
         is_string: bool,
     },
     KeyframeRequested,
-    /// `reason` is `Some("encoder")` when the viewer may open a new peer for the next codec.
-    /// Older consumers ignore `reason` and treat the failure as terminal.
+    /// A media fallback reason lets the viewer renegotiate the video codec.
     Error {
         message: String,
         reason: Option<String>,
@@ -118,6 +128,8 @@ pub enum PeerError {
     InvalidSample,
     #[error("remote SDP does not accept the configured video codec profile")]
     IncompatibleVideoCodec,
+    #[error("remote media track failed")]
+    TrackFailed,
     #[error("video reception: {0}")]
     VideoReceive(&'static str),
 }

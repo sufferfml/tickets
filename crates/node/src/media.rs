@@ -29,6 +29,12 @@ pub struct DisplayInfo {
     pub refresh_rate_hz: f64,
 }
 
+/// Probe whether the active `self` desktop backend carries system audio.
+#[napi]
+pub async fn desktop_audio_supported() -> bool {
+    media::audio_supported().await
+}
+
 /// Probe the selected display's encoders on a worker thread.
 #[napi]
 pub async fn supported_video_codecs(display_id: u32) -> Result<Vec<String>> {
@@ -60,6 +66,7 @@ pub struct DesktopConfig {
     pub display_id: u32,
     /// Enable mouse and keyboard input for this display after authorization.
     pub control: Option<bool>,
+    pub force_codec: Option<bool>,
     pub fps: Option<f64>,
     /// Adaptive bitrate ceiling in bits/sec (default 8_000_000).
     pub bitrate_bps: Option<u32>,
@@ -73,6 +80,7 @@ impl From<DesktopConfig> for media::DesktopConfig {
     fn from(config: DesktopConfig) -> Self {
         Self {
             display_id: config.display_id,
+            force_codec: config.force_codec.unwrap_or(false),
             fps: config.fps.unwrap_or(60.0),
             bitrate_bps: config.bitrate_bps.unwrap_or(8_000_000),
             max_bitrate_bps: config.max_bitrate_bps.unwrap_or(0),

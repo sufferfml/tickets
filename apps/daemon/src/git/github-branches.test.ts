@@ -74,6 +74,21 @@ test("a plain Workspace directory gains and loses its GitHub repository after gi
   await eventually(async () => (await repositories()).length === 0)
 })
 
+test("catalog snapshots refresh remotes immediately without waiting for a watch event", async context => {
+  const f = await fixture(context)
+  const directory = join(f.directory, "plain")
+  await mkdir(directory)
+  f.catalog.workspaces[0]!.worktrees = [{ id: "2", workspaceId: "1", directories: [{ path: directory }] }]
+  assert.deepEqual((await f.observer.snapshot(f.catalog)).workspaceGithubRepositories, [])
+  await git(directory, "init", "--initial-branch=main")
+  await git(directory, "remote", "add", "origin", "git@github.com:acme/snap.git")
+  assert.deepEqual((await f.observer.snapshot(f.catalog)).workspaceGithubRepositories, [
+    { workspaceId: "1", repositories: ["acme/snap"] },
+  ])
+  await rm(join(directory, ".git"), { recursive: true, force: true })
+  assert.deepEqual((await f.observer.snapshot(f.catalog)).workspaceGithubRepositories, [])
+})
+
 test("catalog projection shares checkout metadata and follows branch and remote changes", async context => {
   const f = await fixture(context)
   await git(f.root, "remote", "add", "origin", "git@github.com:owner/repo.git")
@@ -154,4 +169,17 @@ test("detached managed worktrees gain a locator only after creating a branch and
   await git(worktree, "switch", "--detach")
   await delay(200)
   assert.equal(f.notifications(), released)
+})
+
+test("reftable repositories project GitHub branches and remotes", async context => {
+  const f = await fixture(context)
+  const reftable = join(f.directory, "reftable")
+  await mkdir(reftable)
+  await git(reftable, "init", "--ref-format=reftable", "--initial-branch=main")
+  await git(reftable, "remote", "add", "origin", "git@github.com:acme/reftable.git")
+  await git(reftable, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "initial")
+  f.catalog.workspaces[0]!.worktrees[0]!.directories = [{ path: reftable }]
+  assert.deepEqual(await f.sessionBranches(), [
+    { sessionId: "3", repositories: [{ repository: "acme/reftable", headRepository: "acme/reftable", branch: "main" }] },
+  ])
 })

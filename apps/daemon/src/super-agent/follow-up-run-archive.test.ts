@@ -8,6 +8,8 @@ import type { ScheduleRun, ScheduledTask } from "@deskfleet/protocol/schedule"
 import type { SuperSnapshot } from "@deskfleet/protocol/super-agent"
 import { eventually, makeAcpToolBackend, openHarness, type ScriptedPlan } from "../fixtures/follow-up-harness.ts"
 
+import { MemoryFollowUpStore } from "./follow-up-store.ts"
+
 const userA: AgentActor = { kind: "user", userId: "user-run-archive-a", deviceId: "mac-run-archive-a" }
 const userB: AgentActor = { kind: "user", userId: "user-run-archive-b", deviceId: "mac-run-archive-b" }
 
@@ -174,6 +176,11 @@ test("archiving individual schedule runs isolates sibling runs, preserves schedu
   assert.equal(afterRun4.followUpRuns?.find(r => r.id === recOldest.id)?.archiveState, "archived")
   assert.equal(afterRun4.followUpRuns?.find(r => r.id === recNewest.id)?.archiveState, "archived")
 
+  const lookup = [userA.userId!, wsId, "schedule", task.id, `run:${recOldest.runId}`] as const
+  const stale = await h2.followUpStore.getRun(...lookup)
+  assert.equal(stale?.archiveState, "archived")
+  assert.ok(stale)
+
   // 5. Restoring recOldest removes its archive state while leaving recNewest archived.
   clockMs = Date.parse("2026-11-28T11:05:00.000Z")
   const afterRestore = await h2.frontDesk.handle("_deskfleet/super-agent/archiveFollowUpRun", {
@@ -185,4 +192,16 @@ test("archiving individual schedule runs isolates sibling runs, preserves schedu
   assert.equal(afterRestore.followUpRuns?.find(r => r.id === recOldest.id)?.archivedAt, undefined)
   assert.equal(afterRestore.followUpRuns?.find(r => r.id === recNewest.id)?.archiveState, "archived")
   assert.equal(afterRestore.followUpRuns?.find(r => r.id === recNewest.id)?.archivedAt, "2026-11-28T10:00:00.000Z")
+  // A delayed event from before the restore updates its payload without re-archiving the run.
+  const memory = new MemoryFollowUpStore()
+  await memory.upsertRun(stale)
+  await memory.setRunArchive({ userId: userA.userId!, workspaceId: wsId, runRecordId: stale.id,
+    archived: false, updatedAt: now().toISOString() })
+  for (const store of [h2.followUpStore, memory]) {
+    await store.upsertRun({ ...stale, summary: "Delayed result", updatedAt: now().toISOString() })
+    const current = await store.getRun(...lookup)
+    assert.equal(current?.summary, "Delayed result")
+    assert.equal(current?.archiveState, undefined)
+    assert.equal(current?.archivedAt, undefined)
+  }
 })

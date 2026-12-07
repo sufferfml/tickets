@@ -1,4 +1,4 @@
-import { installCentralAccount } from "./central-account.ts"
+import { installCentralAccount, installDesktopProtocol } from "./central-account.ts"
 import { installFiles } from "./files.ts"
 import { installPorts } from "./ports.ts"
 import { installLocalChannels } from "./local-channels.ts"
@@ -50,6 +50,8 @@ import { installApplication } from "./application.ts"
 import { installGoogleTag } from "./google-tag.ts"
 
 function start(): void {
+  // Register before Electron is ready so a launch URL is not missed.
+  installDesktopProtocol()
   const linuxKeyringPath = join(app.getPath("userData"), "linux-keyring.json")
   const { appliedUseSystemKeyring, overriddenExternally } = configureLinuxPasswordStore({
     platform: process.platform,
@@ -74,7 +76,7 @@ function start(): void {
   let startupVisible = false
   let initialHash = ""
   let startupTimer: ReturnType<typeof setTimeout> | undefined
-  const show = (hash = "") => {
+  const show = (hash: string): void => {
     if (initialized) void showMainWindow(lifecycle, hash)
     else {
       if (hash) initialHash = hash
@@ -92,7 +94,7 @@ function start(): void {
       updates?.close()
       return
     }
-    show()
+    show("")
   }
 
   app.on("second-instance", reopen)
@@ -103,7 +105,7 @@ function start(): void {
     installAppearance(new AppearanceSettingsController(join(app.getPath("userData"), "appearance.json")))
     installRendererProtocol()
     app.on("activate", reopen)
-    createTray({ show, quit: () => { userQuit = true; lifecycle.quit() } })
+    createTray({ show: reopen, quit: () => { userQuit = true; lifecycle.quit() } })
     if (process.platform === "darwin") {
       startupTimer = setTimeout(() => {
         startupVisible = true
@@ -224,6 +226,7 @@ function start(): void {
     const localChannels = installLocalChannels(central)
     const muxChannels = installMuxChannels(central)
     closers.push(
+      () => central.dispose(),
       () => files.close(),
       () => ports.close(),
       () => localChannels.close(),

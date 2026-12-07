@@ -10,6 +10,7 @@ import { useFleetStore } from "../../stores/fleet.ts"
 import { useLayoutStore } from "../../stores/layout.ts"
 import { useTerminalsStore } from "../../stores/terminals.ts"
 import { catalogFixture, sessionId, workspaceId } from "../../test/catalog.ts"
+import { finishFakeAnim, mockElementAnimate, type FakeAnim } from "../../test/waapi-animate.ts"
 import MobileWindowManager from "./MobileWindowManager.vue"
 
 let wrapper: VueWrapper | undefined
@@ -22,6 +23,7 @@ afterEach(async () => {
   wrapper?.unmount(); wrapper = undefined
   disposePinia(pinia)
   window.localStorage.clear()
+  vi.restoreAllMocks()
   await router.replace("/")
 })
 
@@ -179,4 +181,73 @@ test("mobile overview creates, persists lazily, activates, and closes web previe
 
   expect(second.find(`[data-mobile-view="web-preview:${previewId}"]`).exists()).toBe(false)
   expect(JSON.parse(window.localStorage.getItem(`deskfleet.mobile-web-previews:${sessionId}`)!)).toEqual([])
+})
+
+test("mobile webPreview window requests reuse blank or matching host:port entries and create new entries for distinct ports", async () => {
+  const view = await setup({ platform: "web", mobile: true })
+  const layout = useLayoutStore(pinia)
+
+  await view.get("[data-open-overview]").trigger("click")
+  await flushPromises()
+  await view.get("[data-new-web-preview]").trigger("click")
+  await flushPromises()
+
+  // Reuses the blank entry.
+  expect(layout.requestSessionWindow({ kind: "webPreview", item: { url: "http://localhost:5173/first", sessionId } })).toBe(true)
+  await flushPromises()
+  let stored = JSON.parse(window.localStorage.getItem(`deskfleet.mobile-web-previews:${sessionId}`)!)
+  expect(stored).toHaveLength(1)
+  expect(stored[0].url).toBe("http://localhost:5173/first")
+  expect(view.get("[data-session-web-preview]").attributes("data-url")).toBe("http://localhost:5173/first")
+
+  // Reuses the same host:port entry and updates its path.
+  expect(layout.requestSessionWindow({ kind: "webPreview", item: { url: "http://localhost:5173/updated", sessionId } })).toBe(true)
+  await flushPromises()
+  stored = JSON.parse(window.localStorage.getItem(`deskfleet.mobile-web-previews:${sessionId}`)!)
+  expect(stored).toHaveLength(1)
+  expect(stored[0].url).toBe("http://localhost:5173/updated")
+
+  // Creates a second entry for a different port.
+  expect(layout.requestSessionWindow({ kind: "webPreview", item: { url: "http://localhost:8080/api", sessionId } })).toBe(true)
+  await flushPromises()
+  stored = JSON.parse(window.localStorage.getItem(`deskfleet.mobile-web-previews:${sessionId}`)!)
+  expect(stored).toHaveLength(2)
+  expect(stored[1].url).toBe("http://localhost:8080/api")
+})
+
+test("selecting a non-first view from animated overview aligns pager scrollLeft after overflow-x-auto is restored", async () => {
+  vi.spyOn(window, "matchMedia").mockImplementation(query => Object.assign(new EventTarget(), { matches: query.includes("max-width"), media: query }) as MediaQueryList)
+  const anims: FakeAnim[] = []
+  const animSpy = mockElementAnimate(anims)
+  const origClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth")
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get() { return 390 } })
+  try {
+    const view = await setup()
+    const pager = view.get("[data-mobile-pager]").element as HTMLElement
+    // Emulate browser clamping scrollLeft to 0 whenever the pager is not yet in overflow-x-auto mode.
+    let rawScrollLeft = 0
+    Object.defineProperty(pager, "scrollLeft", {
+      configurable: true,
+      get: () => rawScrollLeft,
+      set: (value: number) => { rawScrollLeft = pager.classList.contains("overflow-x-auto") ? value : 0 },
+    })
+
+    await view.get("[data-open-overview]").trigger("click")
+    await flushPromises()
+    expect(anims.length).toBeGreaterThan(0)
+    anims.splice(0).forEach(finishFakeAnim)
+    await flushPromises()
+
+    await view.get('[data-view-overview] [aria-label="Changes"]').trigger("click")
+    await flushPromises()
+    expect(anims.length).toBeGreaterThan(0)
+    anims.splice(0).forEach(finishFakeAnim)
+    await flushPromises()
+
+    expect(pager.classList.contains("overflow-x-auto")).toBe(true)
+    expect(pager.scrollLeft).toBe(390)
+  } finally {
+    animSpy.mockRestore()
+    if (origClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", origClientWidth)
+  }
 })

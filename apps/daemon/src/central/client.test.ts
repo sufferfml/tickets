@@ -168,7 +168,7 @@ test("read and signaling RPCs do not republish catalogs; resource events still s
         id: journalIds(),
         identity: { originId: "origin", machineId: "local" },
         list: async () => hasSession ? [snapshot().session] : [], read: async () => snapshot(),
-        commandsSince: async () => ({ commands: [], revision: "-1" }), serial: async (_id: string, action: () => Promise<unknown>) => action(),
+        historyCaptures: async () => [{ snapshot: snapshot(), commands: [], revision: "-1", events: [{ sessionId: "session", seq: "1" }] }],
         history: async () => [{ sessionId: "session", seq: "1" }],
       },
     },
@@ -389,33 +389,22 @@ test("credential rejection close still persists local revocation", { timeout: 5_
   } as unknown as MachineOperations
   const central = new CentralClient(directory, operations, {} as ControlPeers)
   context.after(async () => {
-    await central.close()
-    socket()?.destroy()
-    await server[Symbol.asyncDispose]()
-    await rm(directory, { recursive: true, force: true })
+    try { await central.close() }
+    finally {
+      socket()?.destroy()
+      await server[Symbol.asyncDispose]()
+      await rm(directory, { recursive: true, force: true })
+    }
   })
   await central.init()
   await closed
-  await waitForRevoked(central, path)
+  await context.waitFor(() => assert.equal(central.status().revoked, true))
+  // Closing joins the pending credential write. Opening its destination earlier
+  // can prevent Windows from atomically replacing the file.
+  await central.close()
   assert.deepEqual(tokens, ["rejected-secret"])
-  assert.equal(central.status().revoked, true)
-  assert.equal(JSON.parse(await readFile(path, "utf8")).machineId, "machine-old")
-  await central.stop()
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { ...credentials, revoked: true })
 })
-
-async function waitForRevoked(central: CentralClient, path: string): Promise<void> {
-  const deadline = Date.now() + 2_000
-  while (Date.now() < deadline) {
-    if (central.status().revoked) {
-      try {
-        if (JSON.parse(await readFile(path, "utf8")).revoked === true) return
-      } catch { /* rename still in flight */ }
-    }
-    await new Promise(resolve => setTimeout(resolve, 10).unref())
-  }
-  assert.equal(central.status().revoked, true)
-  assert.equal(JSON.parse(await readFile(path, "utf8")).revoked, true)
-}
 
 test("real Node WebSocket closes malformed control traffic without unhandled failures", { timeout: 5_000 }, async context => {
   const directory = await mkdtemp(join(tmpdir(), "df-control-failure-"))

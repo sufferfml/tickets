@@ -1,5 +1,5 @@
-import type { AgentConfigOption } from "@deskfleet/protocol/agent-configuration"
 import type { SuperEvidenceRequest } from "./evidence.ts"
+export { selectReadOnlyMode } from "../agent/session-configuration.ts"
 
 export const MAX_EVIDENCE_ROUNDS = 5
 export const MAX_EVIDENCE_ITEMS = 12
@@ -39,47 +39,6 @@ export function computeEvidenceBudget(roundsUsed: number, itemsUsed: number): Su
   }
 }
 
-const READ_ONLY_MODE_IDS = new Set(["read-only", "read_only", "readonly"])
-const MANUAL_APPROVAL_MODE_IDS = new Set(["default", "manual"])
-const AUTO_OR_WRITE_MODE_IDS = new Set([
-  "agent",
-  "agent-full-access",
-  "agent_full_access",
-  "workspace-write",
-  "workspace_write",
-  "full-access",
-  "full_access",
-  "acceptedits",
-  "accept-edits",
-  "accept_edits",
-  "bypasspermissions",
-  "bypass-permissions",
-  "bypass_permissions",
-  "bypass",
-  "auto",
-  "dontask",
-  "dont-ask",
-  "dont_ask",
-  "yolo",
-])
-
-/**
- * Pick the safest advertised execution mode for a read-only investigation strictly from the
- * provider's live mode catalog (never inferred from provider names):
- * 1. Prefer an explicit read-only mode (e.g. Codex `read-only`) so the provider runs in a read-only execution mode.
- * 2. Otherwise, if the provider's current default is a permissive/auto-write mode and it offers `default` or `manual`, clamp to that.
- */
-export function selectReadOnlyMode(modes: AgentConfigOption | null | undefined): string | undefined {
-  if (!modes?.options.length) return undefined
-  const readOnly = modes.options.find(choice => READ_ONLY_MODE_IDS.has(choice.id.trim().toLowerCase()))
-  if (readOnly) return readOnly.id
-  if (AUTO_OR_WRITE_MODE_IDS.has(modes.currentValue.trim().toLowerCase())) {
-    const manual = modes.options.find(choice => MANUAL_APPROVAL_MODE_IDS.has(choice.id.trim().toLowerCase()))
-    if (manual) return manual.id
-  }
-  return undefined
-}
-
 function normalizeWhitespace(raw: string): string {
   return raw
     .replace(/\r\n?/gu, "\n")
@@ -110,6 +69,8 @@ function formatEvidenceHeader(request: SuperEvidenceRequest): string {
       return `[search "${request.query ?? ""}" in ${request.path ?? "."}]`
     case "list":
       return `[list ${request.path ?? "."}]`
+    case "report":
+      return `[report ${request.messageId}@${request.offset ?? 0}]`
     case "ticket":
       return `[ticket ${request.ticketId}]`
     case "backlog":
@@ -120,6 +81,10 @@ function formatEvidenceHeader(request: SuperEvidenceRequest): string {
       return `[schedule ${request.scheduleId}]`
     case "scheduleRuns":
       return `[scheduleRuns ${request.scheduleId}${request.runId ? `:${request.runId}` : ""}]`
+    case "gitBranches":
+      return `[gitBranches workspace:${request.workspaceId}]`
+    case "gitStatus":
+      return `[gitStatus session:${request.sessionId}${request.mode ? `:${request.mode}` : ""}]`
   }
 }
 
@@ -133,6 +98,7 @@ function extractEvidenceBody(request: SuperEvidenceRequest, result: string): str
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return result
   const obj = parsed as Record<string, unknown>
 
+  if (request.kind === "report" && typeof obj.text === "string") return obj.text
   if (request.kind === "read" && typeof obj.text === "string") {
     const linePrefix = typeof obj.firstLine === "number" ? `L${obj.firstLine}: ` : ""
     return `${linePrefix}${obj.text}`

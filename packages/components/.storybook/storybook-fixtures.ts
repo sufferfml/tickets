@@ -625,6 +625,7 @@ export function createStorybookCentral(): CentralApi & SiteAdministrationApi {
   const machines = structuredClone(storybookMachines)
   const mcpServers = structuredClone(storybookMcpServers)
   const schedules = structuredClone(storybookSchedules)
+  let trialSettings = { trialDays: 7 }
 
   return {
     status: async () => ({
@@ -660,6 +661,8 @@ export function createStorybookCentral(): CentralApi & SiteAdministrationApi {
     turnSettings: async () => ({ ...turn, urls: [...turn.urls] }),
     creditRates: async () => ({ ...rates }),
     updateCreditRates: async next => { rates = { ...next }; return { ...rates } },
+    trialSettings: async () => ({ ...trialSettings }),
+    updateTrialSettings: async next => { trialSettings = { ...next }; return { ...trialSettings } },
     planQuotas: async () => planQuotas.map(row => ({ ...row })),
     updatePlanQuota: async (plan, limits) => {
       const updated = { plan, ...limits }
@@ -730,6 +733,10 @@ export function createStorybookCentral(): CentralApi & SiteAdministrationApi {
       } : null,
     }),
     superAgentSessions: async () => [],
+    superAgentConclusions: async () => [],
+    archiveSuperAgentSession: async () => {},
+    restoreSuperAgentSession: async () => {},
+    deleteSuperAgentSession: async () => {},
     registerSuperAgentMachineSession: async (_teamId, input) => ({
       sessionId: input.sessionId,
       title: input.title ?? null,
@@ -1169,6 +1176,8 @@ export function createStorybookRouter() {
     routes: [
       { path: "/", name: "new-session", component: { template: "<div />" } },
       { path: "/search", name: "search", component: { template: "<div />" } },
+      { path: "/super-agent", name: "super-agent", component: { template: "<div />" } },
+      { path: "/workspaces/:workspaceId/agent", name: "workspace-agent", component: { template: "<div />" }, props: true },
       { path: "/desktops", name: "remote-desktops", component: { template: "<div />" } },
       { path: "/admin", name: "site-admin", component: { template: "<div />" } },
       { path: "/schedules/:scheduleId?", name: "schedules", component: { template: "<div />" }, props: true },
@@ -1196,6 +1205,7 @@ export function createStorybookRouter() {
       { path: "/settings/agents", name: "settings-agents", component: { template: "<div />" } },
       { path: "/settings/mcp-servers", name: "settings-mcp-servers", component: { template: "<div />" } },
       { path: "/team/settings", name: "team-settings", component: { template: "<div />" } },
+      { path: "/team/settings/general", name: "team-settings-general", component: { template: "<div />" } },
       { path: "/team/settings/plans", name: "team-settings-plans", component: { template: "<div />" } },
       { path: "/team/settings/ai-usage", name: "team-settings-ai-usage", component: { template: "<div />" } },
       { path: "/:pathMatch(.*)*", redirect: "/" },

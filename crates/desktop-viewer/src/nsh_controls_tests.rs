@@ -67,6 +67,19 @@ fn controls_require_connected_acknowledged_unpaused_control() {
 }
 
 #[test]
+fn input_warning_is_visible_without_disabling_remote_control() {
+    let mut state = connected(false);
+    state.ui.input_error = Some("unsupported input".into());
+    assert!(state.controls_enabled());
+    let (mut core, mounted, actions) = mount(state);
+    press(&mut core, &mounted, "Control · unsupported input");
+    assert_eq!(
+        *actions.lock().unwrap(),
+        [ToolbarAction::TogglePanel(Panel::Control)]
+    );
+}
+
+#[test]
 fn mobile_and_desktop_roots_render_the_same_keyboard_and_keep_callbacks_local() {
     for mobile in [false, true] {
         let actions = Arc::new(Mutex::new(Vec::new()));
@@ -260,6 +273,43 @@ fn each_panel_owns_its_features() {
     assert!(labels(&mounted).contains(&"Monitor".to_string()));
     state.ui.status = Status::Disconnected;
     assert!(find(&mount(state).1, "Close panel").is_none());
+}
+
+#[test]
+fn config_offers_shared_codecs_and_failed_forced_streams_can_return_to_auto() {
+    use crate::protocol::{Codec, CodecPreference};
+    for (mobile, failed) in [(false, false), (true, true)] {
+        let mut state = connected(mobile);
+        state.ui.available_codecs = Box::new([Codec::H265, Codec::PyroWave]);
+        state.ui.codec = Some(Codec::H265);
+        if failed {
+            state.ui.status = Status::Error;
+            state.ui.codec_preference = CodecPreference::PyroWave;
+        } else {
+            state.panel = Some(Panel::Config);
+        }
+        let (mut core, mounted, actions) = mount(state);
+        press(&mut core, &mounted, "Codec");
+        core.run_component_tasks();
+        let menu = core.commit().expect("codec choices mounted");
+        let shown = labels(&menu);
+        for title in ["Auto", "HEVC", "PyroWave"] {
+            assert!(shown.iter().any(|s| s == title), "{title} in {shown:?}");
+        }
+        assert!(!shown.iter().any(|s| s == "AV1" || s == "H.264"));
+        let (title, choice) = if failed {
+            ("Auto", CodecPreference::Auto)
+        } else {
+            ("PyroWave", CodecPreference::PyroWave)
+        };
+        press(&mut core, &menu, title);
+        assert!(
+            actions
+                .lock()
+                .unwrap()
+                .contains(&ToolbarAction::SelectCodec(choice))
+        );
+    }
 }
 
 #[test]

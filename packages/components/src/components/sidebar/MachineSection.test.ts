@@ -538,9 +538,11 @@ test("local workspace agents separate opening the project from expanding existin
   expect(router.currentRoute.value.fullPath).toBe("/workspaces/workspace/agent?machine=local-daemon")
   expect(toggle.attributes("aria-expanded")).toBe("false")
   await toggle.trigger("click")
-  expect(wrapper.get('a[href="/sessions/old?superFrom=workspace&superMachine=local-daemon"]').text()).toBe("Existing Session")
+  const sessionLink = wrapper.get('a[href="/sessions/old?superFrom=workspace&superMachine=local-daemon"]')
+  expect(sessionLink.text()).toBe("Existing Session")
+  expect(sessionLink.find("svg").exists()).toBe(false)
   expect(router.currentRoute.value.fullPath).toBe("/workspaces/workspace/agent?machine=local-daemon")
-  expect(wrapper.find('button[aria-label="New session"]').exists()).toBe(false)
+  expect(projectRow.find('button[aria-label="New session"]').exists()).toBe(true)
   expect(projectRow.get('a[href="/terminals/workspace-shell"]').text()).toBe("Task shell")
   const create = vi.spyOn(useTerminalsStore(), "create").mockResolvedValue({
     id: "new-shell", title: "shell", cwd: "/project", cols: 80, rows: 24, status: "running",
@@ -704,7 +706,7 @@ test("project sidebar supports hide -> reopen persistence -> machine reveal -> u
   }
 
   // First mount: hide alpha and beta; verify live task and catalog stay untouched.
-  const first = await setup({ id: "mac-mini", name: "morrowdeMac-mini.local", workspaces }, undefined, undefined, superAgent)
+  const first = await setup({ id: "mac-mini", name: "dev-host.local", workspaces }, undefined, undefined, superAgent)
   const fleet = useFleetStore()
   const agents = useAgentSessionsStore()
   const deleteWorkspace = vi.spyOn(fleet, "deleteWorkspace")
@@ -743,7 +745,7 @@ test("project sidebar supports hide -> reopen persistence -> machine reveal -> u
   // Reopen app (fresh Pinia + component): alpha and beta remain hidden even if renamed, because stable IDs are persisted.
   const reopened = await setup({
     id: "mac-mini",
-    name: "morrowdeMac-mini-renamed.local",
+    name: "dev-host-renamed.local",
     workspaces: [
       { ...workspaces[0]!, name: "alpha-renamed" },
       workspaces[1]!,
@@ -791,7 +793,7 @@ test("project sidebar supports hide -> reopen persistence -> machine reveal -> u
   reopened.wrapper.unmount()
 
   // Reopen app again: alpha stays visible in regular list, beta stays hidden.
-  const final = await setup({ id: "mac-mini", name: "morrowdeMac-mini.local", workspaces }, undefined, undefined, superAgent)
+  const final = await setup({ id: "mac-mini", name: "dev-host.local", workspaces }, undefined, undefined, superAgent)
   expect(final.wrapper.findAll("[data-project-workspace]").map(row => row.attributes("data-project-workspace"))).toEqual(["ws-alpha", "ws-gamma"])
   final.wrapper.unmount()
 })
@@ -802,7 +804,7 @@ test("two machines with same-name and same-id workspaces keep hidden state and m
   const superAgent: SuperAgentApi = { snapshot: vi.fn(), send: vi.fn(), settings: vi.fn(), correct: vi.fn() }
   const account = createAccountSession(fakeCentral({
     machines: [
-      machineFixture("machine-a", "team-1", "morrowdeMac-mini.local"),
+      machineFixture("machine-a", "team-1", "dev-host.local"),
       machineFixture("machine-b", "team-1", "workstation.local"),
     ],
   }).central)
@@ -829,7 +831,7 @@ test("two machines with same-name and same-id workspaces keep hidden state and m
     await flushPromises()
   }
 
-  const machineA = await setup({ id: "machine-a", name: "morrowdeMac-mini.local", workspaces: sharedWorkspaces }, account, undefined, superAgent, undefined, sharedRuntimes)
+  const machineA = await setup({ id: "machine-a", name: "dev-host.local", workspaces: sharedWorkspaces }, account, undefined, superAgent, undefined, sharedRuntimes)
   const machineB = await setup({ id: "machine-b", name: "workstation.local", local: false, workspaces: sharedWorkspaces }, account, undefined, superAgent, undefined, sharedRuntimes)
   try {
     // Hide "deskfleet-sa" (id: 7) on machine A only -> machine B is unaffected.
@@ -1035,5 +1037,23 @@ test.each([false, true])("mobile touch buttons hide/unhide workspaces and toggle
 
   expect(wrapper.findAll(`${rowSelector}:not([data-workspace-hidden])`).map(row => row.attributes(rowAttr))).toEqual(["ws-1", "ws-2"])
   expect(wrapper.find("[data-machine-toggle-hidden]").exists()).toBe(false)
+  wrapper.unmount()
+})
+
+test.each([
+  { mode: "classic", projectHome: false, local: true, label: "Local control" },
+  { mode: "classic", projectHome: false, local: false, label: "Remote control" },
+  { mode: "owner-agent", projectHome: true, local: false, label: "Remote control" },
+])("$mode places compact $label button on machine header row", async ({ projectHome, local, label }) => {
+  useWorkspaceAgentMode().value = projectHome
+  const { wrapper } = await setup(
+    { id: "m-ctrl", local, workspaces: [] },
+    undefined,
+    undefined,
+    projectHome ? { snapshot: vi.fn(), send: vi.fn(), settings: vi.fn(), correct: vi.fn() } : undefined,
+  )
+  const header = wrapper.get('[data-sidebar-sticky="machine"]')
+  expect(header.find(`a[title="${label}"]`).exists()).toBe(true)
+  expect(wrapper.findAll(`a[href="/machines/m-ctrl/control"]`)).toHaveLength(1)
   wrapper.unmount()
 })

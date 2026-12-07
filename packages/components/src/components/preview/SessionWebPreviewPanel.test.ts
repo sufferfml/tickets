@@ -28,6 +28,7 @@ interface SetupOptions {
   local?: boolean
   online?: boolean
   initialUrl?: string | null
+  withDevTools?: boolean
 }
 
 async function setup(options: SetupOptions = {}) {
@@ -53,6 +54,16 @@ async function setup(options: SetupOptions = {}) {
   })
   const stopMock = vi.fn(async (id: string) => { activeForwards.delete(id) })
   const openExternalMock = vi.fn(async () => {})
+  let devToolsState = false
+  const devToolsListeners = new Set<(open: boolean) => void>()
+  const devToolsToggleMock = vi.fn(async () => {
+    devToolsState = !devToolsState
+    return devToolsState
+  })
+  const emitDevToolsChanged = (open: boolean) => {
+    devToolsState = open
+    for (const listener of devToolsListeners) listener(open)
+  }
 
   const client: DeskfleetDesktopApi = {
     ...getClient(),
@@ -64,6 +75,19 @@ async function setup(options: SetupOptions = {}) {
       stop: stopMock,
       list: async () => [...activeForwards.values()],
     },
+    ...(options.withDevTools ? {
+      application: {
+        restart: vi.fn(async () => {}),
+        devtools: {
+          isOpen: vi.fn(async () => devToolsState),
+          toggle: devToolsToggleMock,
+          onChanged: (listener: (open: boolean) => void) => {
+            devToolsListeners.add(listener)
+            return () => { devToolsListeners.delete(listener) }
+          },
+        },
+      },
+    } : {}),
     ...(options.mobile ? { openExternal: openExternalMock } : {}),
   }
 
@@ -76,12 +100,18 @@ async function setup(options: SetupOptions = {}) {
   }
 
   let fleet!: ReturnType<typeof useFleetStore>
+  const urlRef = ref<string | null>(options.initialUrl ?? null)
+  const navigationIdRef = ref<number | undefined>(undefined)
   const Host = defineComponent({
     setup() {
       fleet = useFleetStore(pinia)
       fleet.catalog = { ...catalogFixture(), machineId }
       fleet.localDesktopTarget = { id: machineId, name: local ? "local-box" : "remote-box", online, desktop: true }
-      return () => h(SessionWebPreviewPanel, { sessionId, initialUrl: options.initialUrl ?? null })
+      return () => h(SessionWebPreviewPanel, {
+        sessionId,
+        initialUrl: urlRef.value,
+        navigationId: navigationIdRef.value,
+      })
     },
   })
 
@@ -91,11 +121,17 @@ async function setup(options: SetupOptions = {}) {
   return {
     wrapper,
     panel: () => wrapper.getComponent(SessionWebPreviewPanel),
+    navigateFromHost: (url: string, navigationId?: number) => {
+      urlRef.value = url
+      if (navigationId !== undefined) navigationIdRef.value = navigationId
+    },
     retireForward: (id: string) => activeForwards.delete(id),
     fleet,
     startMock,
     stopMock,
     openExternalMock,
+    devToolsToggleMock,
+    emitDevToolsChanged,
   }
 }
 
@@ -213,4 +249,93 @@ test("rejects invalid addresses and reconnects once offline remote machine retur
   expect(wrapper.find("[data-web-preview-offline]").exists()).toBe(false)
   expect(startMock).toHaveBeenCalledTimes(1)
   expect(wrapper.find("[data-web-preview-iframe]").exists()).toBe(true)
+})
+
+test("shows loading progress bar, preserves iframe node across same-origin navigation, and supports viewport resizing", async () => {
+  vi.useFakeTimers()
+  try {
+    const { wrapper } = await setup({ local: true, initialUrl: "http://localhost:5173" })
+    const iframe = wrapper.get("[data-web-preview-iframe]")
+    const initialEl = iframe.element
+    expect(Number(wrapper.get("[data-web-preview-progress]").attributes("aria-valuenow"))).toBeGreaterThan(0)
+
+    await iframe.trigger("load")
+    expect(wrapper.get("[data-web-preview-progress]").attributes("aria-valuenow")).toBe("100")
+    vi.advanceTimersByTime(300)
+    await flushPromises()
+    expect(wrapper.find("[data-web-preview-progress]").exists()).toBe(false)
+
+    await wrapper.get("[data-web-preview-address]").setValue("http://localhost:5173/settings")
+    await wrapper.get("form").trigger("submit")
+    await flushPromises()
+    expect(wrapper.get("[data-web-preview-iframe]").element).toBe(initialEl)
+    expect(wrapper.get("[data-web-preview-iframe]").attributes("src")).toBe("http://localhost:5173/settings")
+    expect(wrapper.find("[data-web-preview-progress]").exists()).toBe(true)
+
+    await wrapper.get("[data-web-preview-viewport-trigger]").trigger("click")
+    await flushPromises()
+    document.querySelector<HTMLButtonElement>("[data-web-preview-viewport-preset='mobile']")!.click()
+    await flushPromises()
+    expect(wrapper.get("[data-web-preview-iframe]").element).toBe(initialEl)
+    expect(wrapper.get("[data-web-preview-viewport-trigger]").text()).toContain("390×844")
+
+    await wrapper.get("[data-web-preview-resize='corner']").trigger("keydown", { key: "ArrowRight" })
+    await flushPromises()
+    expect(wrapper.get("[data-web-preview-viewport-trigger]").text()).toContain("406×844")
+
+    await wrapper.get("[data-web-preview-viewport-trigger]").trigger("click")
+    await flushPromises()
+    document.querySelector<HTMLButtonElement>("[data-web-preview-viewport-rotate]")!.click()
+    await flushPromises()
+    expect(wrapper.get("[data-web-preview-viewport-trigger]").text()).toContain("844×406")
+
+    document.querySelector<HTMLButtonElement>("[data-web-preview-viewport-preset='responsive']")!.click()
+    await flushPromises()
+    expect(wrapper.find("[data-web-preview-frame]").exists()).toBe(false)
+    expect(wrapper.get("[data-web-preview-iframe]").element).toBe(initialEl)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+test("toggles Electron DevTools on desktop and hides button when unavailable", async () => {
+  const desktop = await setup({ local: true, initialUrl: "http://localhost:5173", withDevTools: true })
+  vi.spyOn(desktop.wrapper.get("[data-web-preview-iframe]").element, "getBoundingClientRect").mockReturnValue({
+    x: 100, y: 80, left: 100, top: 80, width: 400, height: 300, right: 500, bottom: 380, toJSON: () => ({}),
+  })
+  const btn = desktop.wrapper.get("[data-web-preview-devtools]")
+  expect(btn.attributes("aria-pressed")).toBe("false")
+
+  await btn.trigger("click")
+  await flushPromises()
+  expect(desktop.devToolsToggleMock).toHaveBeenCalledWith({ x: 300, y: 230 })
+  expect(btn.attributes("aria-pressed")).toBe("true")
+  desktop.emitDevToolsChanged(false)
+  await flushPromises()
+  expect(btn.attributes("aria-pressed")).toBe("false")
+
+  const mobile = await setup({ platform: "web", mobile: true, local: false, initialUrl: "http://localhost:5173" })
+  expect(mobile.wrapper.find("[data-web-preview-devtools]").exists()).toBe(false)
+})
+
+test("reused panel navigates same-origin paths without restarting tunnel and reloads on explicit repeat navigation", async () => {
+  const remote = await setup({ local: false, initialUrl: "http://localhost:5173/old" })
+  expect(remote.startMock).toHaveBeenCalledTimes(1)
+  const firstIframe = remote.wrapper.get("[data-web-preview-iframe]").element
+  expect(firstIframe.getAttribute("src")).toBe("http://127.0.0.1:41234/old")
+
+  remote.navigateFromHost("http://localhost:5173/docs?tab=api", 1)
+  await flushPromises()
+  expect(remote.startMock).toHaveBeenCalledTimes(1)
+  expect(remote.stopMock).not.toHaveBeenCalled()
+  const updatedIframe = remote.wrapper.get("[data-web-preview-iframe]").element
+  expect(updatedIframe).toBe(firstIframe)
+  expect(updatedIframe.getAttribute("src")).toBe("http://127.0.0.1:41234/docs?tab=api")
+  expect((remote.wrapper.get("[data-web-preview-address]").element as HTMLInputElement).value).toBe("http://localhost:5173/docs?tab=api")
+
+  // Clicking the exact same link again increments navigationId and reloads the iframe in place.
+  remote.navigateFromHost("http://localhost:5173/docs?tab=api", 2)
+  await flushPromises()
+  expect(remote.startMock).toHaveBeenCalledTimes(1)
+  expect(remote.wrapper.get("[data-web-preview-iframe]").element).not.toBe(firstIframe)
 })

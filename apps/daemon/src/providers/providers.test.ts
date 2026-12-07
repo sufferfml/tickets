@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { EventEmitter, on } from "node:events"
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -122,10 +123,11 @@ test("bundled DeepSeek sessions isolate registration credentials without persist
   assert.equal(first.resolve(a.id).config.env?.DSH_HOME, undefined, "existing profiles and session history must stay in their original home")
   assert.deepEqual(first.get(a.id).env, {})
   assert.deepEqual(first.metadata().providers[0], { id: a.id, name: "DeepSeek", template: "deepseek-harness" })
-  await first.update(a.id, { name: "Custom home", env: { DSH_HOME: "/chosen/home" } })
-  assert.equal(first.resolve(a.id).config.env?.DSH_HOME, "/chosen/home")
+  const chosenHome = join(directory, "chosen-home")
+  await first.update(a.id, { name: "Custom home", env: { DSH_HOME: chosenHome } })
+  assert.equal(first.resolve(a.id).config.env?.DSH_HOME, chosenHome)
   assert.equal(first.resolve(a.id).config.env?.DESKFLEET_DSH_CREDENTIALS_PATH, undefined)
-  const localOnly = { DSH_HOME: "/chosen/home", DESKFLEET_DSH_DESKTOP_ROUTES: "0" }
+  const localOnly = { DSH_HOME: chosenHome, DESKFLEET_DSH_DESKTOP_ROUTES: "0" }
   await first.update(a.id, { name: "Local only", env: localOnly, inheritShellEnvironment: false })
   assert.deepEqual(first.resolve(a.id).config.env, localOnly)
   assert.deepEqual((await first.coordinatorConfig(a.id)).env, localOnly)
@@ -133,7 +135,7 @@ test("bundled DeepSeek sessions isolate registration credentials without persist
   assert.deepEqual(first.resolve(a.id).config.env, {})
 })
 
-test("a changed DSH desktop routing file refreshes the opted-in registration", async t => {
+test("a changed DSH desktop routing file refreshes the opted-in registration", { timeout: 8000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), "df-desktop-routes-"))
   t.after(() => rm(dir, { recursive: true, force: true }))
   const registry = new AgentProviders(join(dir, "registration"))
@@ -142,19 +144,22 @@ test("a changed DSH desktop routing file refreshes the opted-in registration", a
   const profile = join(selectedHome, "profiles", "desktop")
   await mkdir(profile, { recursive: true })
   const patch = join(profile, "cordis.patch.yml")
-  await writeFile(patch, "[]")
   await writeFile(join(selectedHome, "cordis.patch.yml"), "[]")
   const provider = await registry.create({ template: "deepseek-harness", name: "DSH", env: { DSH_HOME: selectedHome } })
   assert.equal(registry.resolve(provider.id).config.env?.DESKFLEET_DSH_DESKTOP_ROUTES, "1")
+  // watchFile reports an initially missing file on its first poll. Wait for it
+  // to observe the original file before testing its atomic replacement.
+  const events = new EventEmitter()
+  const changes = on(events, "change", { signal: t.signal })
+  t.after(registry.onChanged(() => events.emit("change")))
+  await changes.next()
+  await writeFile(patch, "[]")
+  await changes.next()
+
   const previous = registry.metadata().revision
-  const changed = new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("Desktop routes did not refresh")), 8000)
-    const stop = registry.onChanged(resolve)
-    t.after(() => { clearTimeout(timer); stop() })
-  })
   await writeFile(patch + ".tmp", "- id: agent-default-model")
   await rename(patch + ".tmp", patch)
-  await changed
+  await changes.next()
   assert.notEqual(registry.metadata().revision, previous)
   assert.equal(registry.snapshot().providers[0]?.id, provider.id)
 })

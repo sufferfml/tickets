@@ -1,8 +1,49 @@
 import type { AvailableCommand, SessionConfigOption, SessionNotification } from "@agentclientprotocol/sdk/unstable"
-import { agentConfiguration, agentConfigurationSelection, type AgentConfigurationSelection } from "@deskfleet/protocol/agent-configuration"
+import { agentConfiguration, agentConfigurationSelection, type AgentConfigOption, type AgentConfigurationSelection } from "@deskfleet/protocol/agent-configuration"
 import type { AgentCommand, AgentRun } from "@deskfleet/protocol/agent"
 import type { AgentJournal } from "./store.ts"
 import { isSubagentNotification } from "@deskfleet/protocol/agent-session-scope"
+
+const READ_ONLY_MODE_IDS = new Set(["read-only", "read_only", "readonly"])
+const MANUAL_APPROVAL_MODE_IDS = new Set(["default", "manual"])
+const AUTO_OR_WRITE_MODE_IDS = new Set([
+  "agent",
+  "agent-full-access",
+  "agent_full_access",
+  "workspace-write",
+  "workspace_write",
+  "full-access",
+  "full_access",
+  "acceptedits",
+  "accept-edits",
+  "accept_edits",
+  "bypasspermissions",
+  "bypass-permissions",
+  "bypass_permissions",
+  "bypass",
+  "auto",
+  "dontask",
+  "dont-ask",
+  "dont_ask",
+  "yolo",
+])
+
+/**
+ * Pick the safest advertised execution mode for a read-only investigation strictly from the
+ * provider's live mode catalog (never inferred from provider names):
+ * 1. Prefer an explicit read-only mode (e.g. Codex `read-only`) so the provider runs in a read-only execution mode.
+ * 2. Otherwise, if the provider's current default is a permissive/auto-write mode and it offers `default` or `manual`, clamp to that.
+ */
+export function selectReadOnlyMode(modes: AgentConfigOption | null | undefined): string | undefined {
+  if (!modes?.options.length) return undefined
+  const readOnly = modes.options.find(choice => READ_ONLY_MODE_IDS.has(choice.id.trim().toLowerCase()))
+  if (readOnly) return readOnly.id
+  if (AUTO_OR_WRITE_MODE_IDS.has(modes.currentValue.trim().toLowerCase())) {
+    const manual = modes.options.find(choice => MANUAL_APPROVAL_MODE_IDS.has(choice.id.trim().toLowerCase()))
+    if (manual) return manual.id
+  }
+  return undefined
+}
 
 /** Use the last confirmed provider choices, including after a daemon restart. */
 export async function savedAgentConfiguration(journal: AgentJournal, sessionId: string): Promise<{

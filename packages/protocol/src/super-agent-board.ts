@@ -59,6 +59,8 @@ export interface SuperTicketPauseState {
 
 /** Minimal ticket shape needed to compute canonical board placement and human action eligibility. */
 export interface BoardTicketLike {
+  objectiveId?: string
+  objective?: Pick<import("./super-agent-objective.ts").WorkspaceObjective, "state">
   id: string
   status?: SuperTicketStatus
   stage?: SuperTicketStage
@@ -172,7 +174,12 @@ export function resolveTicketBoardState(ticket: BoardTicketLike): ResolvedTicket
   let executionState: SuperTicketExecutionState
   let legacyOrigin = ticket.legacyOrigin
 
-  if (ticket.stage) {
+  if (ticket.objective) {
+    const state = ticket.objective.state
+    stage = state === "accepted" ? "completed" : "in_progress"
+    executionState = state === "accepted" ? "idle" : state === "stopped" ? "paused"
+      : state === "blocked" ? "dispatch_failed" : "running"
+  } else if (ticket.stage) {
     stage = ticket.stage
     if (ticket.executionState) {
       executionState = ticket.executionState
@@ -246,9 +253,10 @@ export function resolveTicketBoardState(ticket: BoardTicketLike): ResolvedTicket
 
   const isPausedZone = stage === "in_progress" && executionState === "paused"
   const canHumanArchive = stage === "backlog" || stage === "completed" || isPausedZone
-  const canHumanPause = stage === "in_progress" && !isPausedZone && executionState !== "pausing"
-  const canHumanResume = isPausedZone
-  const canHumanRetryDispatch = stage === "in_progress" && executionState === "dispatch_failed"
+  const ownsWorker = !ticket.objective && !ticket.objectiveId
+  const canHumanPause = ownsWorker && stage === "in_progress" && !isPausedZone && executionState !== "pausing"
+  const canHumanResume = ownsWorker && isPausedZone
+  const canHumanRetryDispatch = ownsWorker && stage === "in_progress" && executionState === "dispatch_failed"
 
   return {
     column: stage,

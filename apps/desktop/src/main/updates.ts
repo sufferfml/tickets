@@ -8,6 +8,7 @@ import { refreshLaunchAtStartup } from "./launch-at-startup.ts"
 import { saDisplayName } from "./sa-variant.ts"
 import type { BackgroundLifecycle } from "./lifecycle.ts"
 import { UpdateController, type UpdateDriver } from "./update-controller.ts"
+import { formatUpdateErrorMessage } from "./update-error.ts"
 
 const renderers = new Set<WebContents>()
 
@@ -39,7 +40,7 @@ export function installUpdateIpc(controller: UpdateController): void {
       await controller.install()
       return { ok: true, value: undefined }
     } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      return { ok: false, error: formatUpdateErrorMessage(error) }
     }
   })
 }

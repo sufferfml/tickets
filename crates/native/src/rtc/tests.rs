@@ -1,5 +1,8 @@
 use super::*;
 
+mod turn_relay;
+mod weak_network;
+
 #[tokio::test]
 async fn video_receiver_negotiates_receives_and_requests_refresh_without_a_sending_track() {
     use rtc::shared::marshal::Unmarshal;
@@ -110,20 +113,60 @@ async fn video_receiver_shutdown_cancels_waiting_for_the_first_track() {
 }
 
 #[tokio::test]
-async fn video_receiver_requires_video_and_rejects_unsupported_audio() {
+async fn video_receiver_requires_video() {
     assert!(matches!(
         Peer::new_video_receiver(PeerConfig::default()).await,
         Err(PeerError::VideoReceive(_))
     ));
-    assert!(matches!(
-        Peer::new_video_receiver(PeerConfig {
-            video: Some(VideoCodec::H264),
-            audio: true,
-            ..Default::default()
-        })
-        .await,
-        Err(PeerError::VideoReceive(_))
-    ));
+}
+
+#[tokio::test]
+async fn negotiated_audio_reaches_receive_only_native_viewer() {
+    let config = PeerConfig {
+        video: Some(VideoCodec::H264),
+        audio: true,
+        ..Default::default()
+    };
+    let viewer = Peer::new_video_receiver(config.clone()).await.unwrap();
+    let sender = Peer::new(config).await.unwrap();
+    assert!(!viewer.has_audio()); // No sending audio track on the native viewer.
+    let mut audio = viewer.take_audio_receiver().unwrap();
+    assert!(viewer.take_audio_receiver().is_err());
+    connect(&viewer, &sender).await;
+    let silence = Bytes::from_static(&[0xf8, 0xff, 0xfe]);
+    let duration = Duration::from_millis(20);
+    sender
+        .write_audio_at(silence.clone(), duration, Some(0))
+        .await
+        .unwrap();
+    let packet = tokio::time::timeout(Duration::from_secs(5), audio.next_packet())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(packet.payload, silence);
+    let first_timestamp = packet.header.timestamp;
+    sender.set_audio_enabled(false).unwrap();
+    sender
+        .write_audio_at(silence.clone(), duration, Some(2_000_000_000))
+        .await
+        .unwrap();
+    sender.set_audio_enabled(true).unwrap();
+    for (timestamp_ns, ticks) in [(2_020_000_000, 96_960), (2_040_000_000, 97_920)] {
+        sender
+            .write_audio_at(silence.clone(), duration, Some(timestamp_ns))
+            .await
+            .unwrap();
+        let packet = tokio::time::timeout(Duration::from_secs(5), audio.next_packet())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(packet.header.timestamp.wrapping_sub(first_timestamp), ticks);
+    }
+    viewer.close().await.unwrap();
+    assert!(audio.next_packet().await.unwrap().is_none());
+    sender.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -212,6 +255,27 @@ async fn connect(left: &Peer, right: &Peer) {
             }
         }
     }).await.expect("local peers should connect");
+}
+
+/// Measures channel creation through the open events at both ends, excluding
+/// socket setup and teardown. Run with `--ignored --nocapture` for PR comparisons.
+#[tokio::test]
+#[ignore = "wall-clock timing on the host"]
+async fn measure_local_handshake() {
+    for _ in 0..10 {
+        let left = Peer::new_loopback_for_test(PeerConfig::default(), false)
+            .await
+            .unwrap();
+        let right = Peer::new_loopback_for_test(PeerConfig::default(), false)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        connect(&left, &right).await;
+        eprintln!("loopback handshake {} ms", started.elapsed().as_millis());
+        let (a, b) = tokio::join!(left.close(), right.close());
+        a.unwrap();
+        b.unwrap();
+    }
 }
 
 async fn next_data(peer: &Peer) -> (String, Bytes, bool) {
@@ -609,6 +673,47 @@ async fn bounded_event_queue_reports_lag_and_close_finishes_pending_receive() {
 }
 
 #[tokio::test]
+async fn data_channel_burst_exceeding_permit_budget_applies_backpressure_without_lag() {
+    let left = Peer::new_loopback_for_test(PeerConfig::default(), false)
+        .await
+        .unwrap();
+    let right = Peer::new_loopback_for_test(PeerConfig::default(), false)
+        .await
+        .unwrap();
+    connect(&left, &right).await;
+
+    let total = channels::DATA_EVENT_CAPACITY + 256;
+    let sender = async {
+        for index in 0..total {
+            let mut payload = vec![0u8; 256];
+            payload[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            left.send_data_when_writable("operations", Bytes::from(payload))
+                .await
+                .unwrap();
+        }
+    };
+    let receiver = async {
+        // Pause briefly so the reader saturates DATA_EVENT_CAPACITY before draining.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for expected in 0..total {
+            let (_, data, is_string) = next_data(&right).await;
+            assert!(!is_string);
+            let mut header = [0u8; 8];
+            header.copy_from_slice(&data[..8]);
+            assert_eq!(u64::from_be_bytes(header) as usize, expected);
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(sender, receiver);
+    })
+    .await
+    .expect("data channel burst should drain without lagging the event queue");
+    let (a, b) = tokio::join!(left.close(), right.close());
+    a.unwrap();
+    b.unwrap();
+}
+
+#[tokio::test]
 async fn h264_negotiation_rejects_high_profile_but_accepts_browser_level_31() {
     let config = PeerConfig {
         video: Some(VideoCodec::H264),
@@ -711,4 +816,234 @@ async fn paced_video_completes_fragmented_idr_and_close_cancels_pending_sample()
     .await
     .expect("close should cancel a pending paced sample");
     viewer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn pyrowave_video_rtp_roundtrip_over_two_peers() {
+    use pyrowave::ChromaSubsampling;
+    use pyrowave::framing::{decode_rtp_payload, pack_frame_packets};
+    use rtc::shared::marshal::Unmarshal;
+
+    let config = PeerConfig {
+        video: Some(VideoCodec::PyroWave),
+        ..Default::default()
+    };
+    let viewer = Peer::new_video_receiver(config.clone()).await.unwrap();
+    let sender = Peer::new(config).await.unwrap();
+    let mut receiver = viewer.take_video_receiver().unwrap();
+    connect(&viewer, &sender).await;
+
+    let p1 = b"pyrowave-block-0".as_slice();
+    let p2 = b"pyrowave-block-1".as_slice();
+    let mut frame = Vec::new();
+    pack_frame_packets(
+        1920,
+        1080,
+        ChromaSubsampling::Yuv420,
+        [p1, p2].into_iter(),
+        &mut frame,
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let send = sender.write_video(frame.into(), Duration::from_millis(16));
+        let receive = async {
+            let mut received_payloads = Vec::new();
+            loop {
+                let pkt = receiver.next_packet().await.unwrap().unwrap();
+                let mut raw = pkt.data;
+                let rtp = rtc::rtp::Packet::unmarshal(&mut raw).unwrap();
+                let (hdr, body) = decode_rtp_payload(&rtp.payload).expect("valid pyrowave RTP");
+                assert!(hdr.start && hdr.end);
+                assert_eq!((hdr.width, hdr.height), (1920, 1080));
+                assert_eq!(hdr.chroma, ChromaSubsampling::Yuv420);
+                received_payloads.push(body.to_vec());
+                if rtp.header.marker {
+                    break;
+                }
+            }
+            assert_eq!(received_payloads, vec![p1.to_vec(), p2.to_vec()]);
+        };
+        let (sent, ()) = tokio::join!(send, receive);
+        sent.unwrap();
+    })
+    .await
+    .expect("pyrowave RTP frame should deliver end-to-end");
+
+    sender.close().await.unwrap();
+    viewer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn lan_path_recognizes_host_candidates_embedded_in_the_offer() {
+    let viewer = Peer::new_loopback_for_test(PeerConfig::default(), false)
+        .await
+        .unwrap();
+    let sender = Peer::new_loopback_for_test(PeerConfig::default(), false)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        viewer.create_lan_probe_channel().await.unwrap();
+        viewer.create_offer().await.unwrap();
+        while !matches!(
+            viewer.next_event().await.unwrap(),
+            Some(PeerEvent::IceCandidate(None))
+        ) {}
+        let offer = viewer.pc.local_description().await.unwrap().sdp;
+        assert!(offer.contains("a=candidate:"));
+        let answer = sender.answer_offer(offer).await.unwrap();
+        viewer.accept_answer(answer).await.unwrap();
+        loop {
+            match sender.next_event().await.unwrap().unwrap() {
+                PeerEvent::IceCandidate(Some(candidate)) => {
+                    viewer.add_ice_candidate(candidate).await.unwrap()
+                }
+                PeerEvent::StateChanged(PeerState::Connected) => break,
+                PeerEvent::Error { message, .. } => panic!("sender: {message}"),
+                _ => {}
+            }
+        }
+        let status = sender.lan_path_status().await;
+        assert_eq!(status.remote_address.as_deref(), Some("127.0.0.1"));
+        assert!(status.is_direct_lan, "{status:?}");
+    })
+    .await
+    .expect("loopback peers should connect using the embedded offer candidates");
+    sender.close().await.unwrap();
+    viewer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn lan_path_verifies_a_peer_reflexive_endpoint_against_the_late_host_candidate() {
+    use rtc::peer_connection::transport::RTCIceCandidateType;
+
+    // ICE can discover a remote endpoint before its host candidate reaches
+    // either the offerer or the answerer through signaling.
+    for delay_offer_candidate in [false, true] {
+        let offerer = Peer::new_loopback_for_test(PeerConfig::default(), false)
+            .await
+            .unwrap();
+        let answerer = Peer::new_loopback_for_test(PeerConfig::default(), false)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            offerer.create_data_channel("operations".into()).await.unwrap();
+            let offer = offerer.create_offer().await.unwrap();
+            let answer = answerer.answer_offer(offer).await.unwrap();
+            offerer.accept_answer(answer).await.unwrap();
+            let (early, late) = if delay_offer_candidate {
+                (&answerer, &offerer)
+            } else {
+                (&offerer, &answerer)
+            };
+
+            // Deliver only early's candidate. late reaches early via a STUN
+            // connectivity check and the data channel opens over that endpoint.
+            let mut held = None;
+            let mut open = false;
+            while held.is_none() || !open {
+                tokio::select! {
+                    e = early.next_event() => match e.unwrap().unwrap() {
+                        PeerEvent::IceCandidate(Some(c)) => late.add_ice_candidate(c).await.unwrap(),
+                        PeerEvent::DataChannelOpen { .. } => open = true,
+                        PeerEvent::Error { message, .. } => panic!("{message}"),
+                        _ => {}
+                    },
+                    e = late.next_event() => match e.unwrap().unwrap() {
+                        PeerEvent::IceCandidate(Some(c)) => held = Some(c),
+                        PeerEvent::Error { message, .. } => panic!("{message}"),
+                        _ => {}
+                    }
+                }
+            }
+            let ice = early.pc.sctp().await.unwrap().transport().ice_transport();
+            let pair = ice.get_selected_candidate_pair().await.unwrap().unwrap();
+            assert_eq!(pair.remote().typ, RTCIceCandidateType::Prflx);
+            assert!(!early.lan_path_status().await.is_direct_lan);
+
+            early.add_ice_candidate(held.unwrap()).await.unwrap();
+            // A busy runner can exceed the separate RTT gate during ICE startup.
+            loop {
+                let status = early.lan_path_status().await;
+                if status.rtt_ms.is_none_or(|rtt| rtt <= 10.0) {
+                    assert!(status.is_direct_lan, "matching host endpoint must qualify: {status:?}");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }).await.expect("delayed host candidate test timed out");
+        offerer.close().await.unwrap();
+        answerer.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn lan_probe_detects_direct_loopback_and_measures_bandwidth() {
+    let config = PeerConfig {
+        video: Some(VideoCodec::H264),
+        ..Default::default()
+    };
+    // Bind explicitly to loopback so CI runners with virtual container bridges
+    // (such as `docker0`) do not race and win ICE nomination over loopback.
+    let viewer = Peer::new_loopback_for_test(config.clone(), true)
+        .await
+        .unwrap();
+    let sender = Peer::new_loopback_for_test(config, false).await.unwrap();
+    viewer.create_lan_probe_channel().await.unwrap();
+    connect(&viewer, &sender).await;
+
+    let status = viewer.lan_path_status().await;
+    assert!(
+        status.is_direct_lan,
+        "local loopback host-to-host ICE must classify as direct LAN: {status:?}"
+    );
+    let measured = viewer
+        .probe_lan_bandwidth()
+        .await
+        .expect("probe should not error");
+    if !crate::network_cost::is_network_metered().await {
+        let LanProbeOutcome::Measured(bps) = measured else {
+            panic!("unmetered loopback probe should return bandwidth: {measured:?}");
+        };
+        assert!(bps > 0, "measured bandwidth should be positive");
+        eprintln!("loopback LAN probe measured {:.1} Mbps", bps as f64 / 1e6);
+    }
+
+    sender.close().await.unwrap();
+    viewer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn lan_handshake_does_not_block_on_unresolvable_stun_and_turn_hostnames() {
+    let config = PeerConfig {
+        ice_servers: vec![
+            IceServer {
+                urls: vec!["stun:stun.invalid:3478".into()],
+                username: String::new(),
+                credential: String::new(),
+            },
+            IceServer {
+                urls: vec![
+                    "turn:turn.invalid:3478?transport=udp".into(),
+                    "turn:turn.invalid:3478?transport=tcp".into(),
+                ],
+                username: "user".into(),
+                credential: "pass".into(),
+            },
+        ],
+        ..Default::default()
+    };
+    let left = Peer::new_loopback_for_test(config.clone(), false)
+        .await
+        .unwrap();
+    let right = Peer::new_loopback_for_test(config, false).await.unwrap();
+    let started = std::time::Instant::now();
+    connect(&left, &right).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "loopback handshake with unresolvable STUN/TURN hostnames took {elapsed:?}"
+    );
+    let (a, b) = tokio::join!(left.close(), right.close());
+    a.unwrap();
+    b.unwrap();
 }

@@ -9,35 +9,76 @@ napi-rs boundary. The TypeScript daemon owns peer sessions.
 
 ## Transport
 
-`deskfleet_native::rtc::Peer` uses `webrtc-rs` 0.21.1 and its `rtc` Sans-I/O core.
+`deskfleet_native::rtc::Peer` uses `webrtc-rs` 0.21.2 and its `rtc` Sans-I/O core.
 Each peer owns its connection, optional video/Opus tracks, DataChannel event
 readers, and RTCP reader tasks. The API accepts
 ICE servers and credentials from the signaling caller, including TURN and a
 relay-only policy. No public STUN server or credentials are hardcoded.
 
+For a `turn:` URL with `transport=tcp`, a native viewer or daemon opens a TCP
+connection to the TURN server and requests a UDP relay allocation. A mobile
+viewer can use this path when the carrier blocks outbound UDP. Advertise a TCP
+TURN URL in the grant and allow connections to its listening port. The TURN
+server still needs its UDP relay port range. Native `turns:` (TLS) support is
+pending upstream. Browser viewers use the browser's own ICE implementation.
+
 Offer/answer operations begin trickle ICE. Consume `nextEvent()` and forward
 `iceCandidate` events through the signaling service. Apply remote candidates
 after installing the remote description. `iceGatheringComplete` marks local
 completion. Events also report state changes, channel open/close, binary/text
-messages, keyframe requests, and errors. The queue holds 256 events and reports
+messages, keyframe requests, and errors. The queue holds 4,096 events (with
+inbound DataChannel frames gated to 2,048 queued events) and reports
 an overrun when full. One consumer owns each peer's event loop.
 
-DataChannels are ordered and reliable. Messages are limited to 64 KiB and each
-channel has a 1 MiB buffered-send budget. A full buffer is an explicit error;
+DataChannels are ordered and reliable. Messages are limited to 64 KiB, each
+channel has an 8 MiB buffered-send budget, and SCTP advertises an 8 MiB receive window. A full buffer is an explicit error;
 callers must pace/chunk larger terminal or operation results. Default RTCP
 interceptors handle reports and retransmission. PLI/FIR requests and connection
 establishment request encoder keyframes.
 
-The 0.21 transport resolves mDNS candidates before matching incoming STUN
-responses and keeps receiving after recoverable UDP errors, including Windows
-`WSAECONNRESET` during ICE checks. These fixes replace the legacy 0.17 transport;
-no local ICE dependency patch is required.
+Native peers can exchange host candidates while STUN and TURN hostnames
+resolve. Each lookup has a five-second deadline. ICE allows 25 binding
+requests per pair at the default 200 ms check interval and can nominate a
+working peer-reflexive endpoint after 100 ms. The driver also wakes for
+signaled UDP and mDNS candidates and keeps the UDP socket available after an
+unreachable-path or oversized-datagram error.
 
 The H.265 RTP payloader is carried over from the old project to support mixed
 three- and four-byte Annex B start codes. The sample track uses the negotiated
 payload type and validates the encoded codec profile with the new sender API.
 Video uses H.264 constrained baseline, H.265 Main, or AV1 Main, selected before
-negotiation. H.264/H.265 input is Annex B; AV1 is an OBU stream. Encoders select
+negotiation. Native viewers additionally support PyroWave (`video/PYROWAVE`),
+bound statically from a minimal vendored subset of `Themaister/pyrowave` via
+`pyrowave-sys` and `pyrowave` (Vulkan compute on Windows, Linux, and Android;
+Apple7+ Metal on macOS and iOS, with Metal texture readback implemented in pure
+Rust via `objc2-metal`). In **Auto** mode, PyroWave is eligible when the
+session is running on an unmetered, direct `host` ↔ `host` intranet path (private
+RFC 1918, ULA, same-`/64` IPv6 LAN, link-local, or loopback addresses with
+RTT ≤ 10 ms; excluding public WAN IPs, CGNAT `100.64.0.0/10`, and relays), both
+endpoints independently verify that their local ICE address belongs to a real
+physical Ethernet/Wi-Fi NIC (or loopback) rather than an overlay VPN or virtual
+TUN/TAP/ZeroTier/Tailscale/WireGuard adapter and has link speed ≥ 200 Mbps when
+reported, and a short native LAN bandwidth probe over the reserved
+`deskfleet-bw-probe` DataChannel confirms at least 200 Mbps (configurable via
+`DESKFLEET_PYROWAVE_MIN_BANDWIDTH_BPS`). Auto starts on the best
+standard codec (AV1 → HEVC → H.264). After the first decoded frame, the viewer
+checks the ICE transport's selected candidate pair. An incoming connectivity
+check may discover the remote endpoint before its host candidate arrives
+through signaling. In that case, both must identify the same IP address, port,
+protocol, component and TCP type before the endpoint qualifies. The viewer
+retries the path check briefly while ICE settles. An eligible path triggers one
+bandwidth probe before the viewer requests an upgrade. If the active path
+leaves the LAN, becomes metered, or experiences sustained congestion below 120 Mbps
+(`DESKFLEET_PYROWAVE_DOWNGRADE_BANDWIDTH_BPS`), DeskFleet automatically
+downgrades to the standard codec. After a 30-second cooldown, the replacement
+peer can check eligibility again. Both sender- and viewer-detected congestion
+use this cooldown. An encoder failure excludes that codec until reconnect.
+Browser viewers and preview thumbnails never select PyroWave.
+H.264/H.265 input is Annex B; AV1 is an OBU stream; PyroWave carries its own
+intra-only packetized wavelet blocks inside a 6-byte self-describing RTP header.
+The viewer groups these packets by frame and keeps the newest waiting frame
+while the GPU is busy. This lets it drain RTP continuously and record packet
+loss before applying decode backpressure. Encoders select
 levels automatically. Resolution and frame-rate adaptation to the remote
 decoder's level are not implemented; callers must choose settings the receiving
 device can decode. Sending video peers enable webrtc-rs send-side congestion
@@ -89,9 +130,24 @@ the output name. Changing ports or docks may therefore assign a new number.
 | Platform | Capture | Video encoder | System audio |
 | --- | --- | --- | --- |
 | macOS | ScreenCaptureKit / IOSurface | VideoToolbox hardware H.264/H.265/AV1, subject to runtime support; optional x264 H.264 fallback | ScreenCaptureKit → Opus |
-| Windows | DXGI Desktop Duplication / D3D11 | NVENC, then Media Foundation hardware H.264/H.265/AV1, subject to GPU/driver support; optional x264 H.264 fallback | Unsupported |
-| Linux Wayland | RemoteDesktop + ScreenCast portal / PipeWire | GStreamer VA-API or NVENC H.264/H.265/AV1, subject to GPU/driver support; optional x264 H.264 software fallback | Unsupported |
-| Linux X11 | RandR / GetImage with XFixes cursor | Same GStreamer encoders as Wayland | Unsupported |
+| Windows | DXGI Desktop Duplication / D3D11 | NVENC, then Media Foundation hardware H.264/H.265/AV1, subject to GPU/driver support; optional x264 H.264 fallback | WASAPI default playback endpoint → Opus |
+| Linux Wayland | RemoteDesktop + ScreenCast portal / PipeWire | GStreamer VA-API or NVENC H.264/H.265/AV1, subject to GPU/driver support; optional x264 H.264 software fallback | Default output monitor → Opus |
+| Linux X11 | RandR / GetImage with XFixes cursor | Same GStreamer encoders as Wayland | Default output monitor → Opus |
+
+Windows captures the shared mix from the default multimedia playback endpoint through
+WASAPI in the active console session. Both the user daemon and the optional desktop
+service use the system API without installing a virtual audio device. Windows mixes
+all streams routed to that endpoint, which can include streams from other logon
+sessions. A live capture releases its playback endpoint when its session loses the
+console and can reopen it when the same session returns. The service continues to
+check ownership of the active console. An audio failure leaves video capture running.
+
+Linux X11 and Wayland load `libpulse.so.0` on demand and capture the default sink’s
+monitor through the logged-in user’s PulseAudio or pipewire-pulse service. Capture
+follows changes to the default output and pins each recording to the selected
+monitor so unplugging a device cannot redirect capture to a microphone. Both
+platforms convert the output mix to 48 kHz stereo float PCM for the existing
+20 ms Opus encoder. Display previews stay silent.
 
 WebRTC DataChannels and Opus encoding work without a display. Loading the addon,
 creating a peer does not enumerate displays or probe video encoders. On Linux,
@@ -129,11 +185,13 @@ memory; macOS row padding is removed before encoding. An odd trailing column
 or row is cropped to satisfy x264's 4:2:0 input requirements. Working native
 hardware paths keep their GPU surfaces and do not require GStreamer.
 
-Changing the negotiated codec requires a new peer. If the video encoder fails
+Changing the negotiated codec requires a new peer. In Auto, if the video encoder fails
 while starting, while waiting for its first packet, or mid-session, the viewer
-closes that peer and negotiates the next common codec. Permission, missing
-display, ICE, and transport failures stop without another codec. The desktop
-error event includes `reason: "encoder"` for the failures that may continue.
+closes that peer and negotiates the next common codec. The sender reports
+`reason: "encoder"` for a failed encoder. Sustained low bandwidth on a PyroWave
+stream produces `reason: "lowBandwidth"`, allowing the viewer to return to a
+standard codec and probe again after the cooldown. Permission, missing
+display, ICE, and other transport failures stop without another codec.
 Older callers omit `reason`; those failures are not retried.
 
 The shared source has an overall 30-second deadline for its first nonempty
@@ -158,9 +216,8 @@ and AV1. B-frames, lookahead, and temporal AQ are explicitly disabled; the
 infinite GOP and on-demand keyframes remain unchanged. The preset's VBV and
 multipass settings are retained. Spatial AQ remains disabled: a synthetic
 scrolling-text comparison on an RTX 4090 showed that spatial AQ and a one-frame
-VBV budget reduced text fidelity, especially on the first frame. An idle
-desktop does not continuously re-encode, so that first image must stand on its
-own. P3 modestly improved quality over P1 in that comparison, while P4 added
+VBV budget reduced text fidelity, especially on the first frame. P3 modestly
+improved quality over P1 in that comparison, while P4 added
 encoding time for little further benefit. This is a workload-specific choice
 within the [NVENC tuning controls](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html#encoder-tuning-info-and-preset-configurations);
 other GPUs and content still need measurement. Linux's GStreamer encoder
@@ -171,6 +228,9 @@ GPU and supplies retained D3D11 textures to the asynchronous hardware encoder.
 It requires a D3D11-aware H.264, H.265, or AV1 hardware MFT and a compatible
 video processor.
 It uses bounded input buffering, low-latency configuration, and requested keyframes.
+For AV1, the encoder retains the current sequence header from the output media
+type or bitstream and includes it on clean points. This lets the RTP packetizer
+mark a new coded sequence for viewers joining or recovering after loss.
 An unsupported optional force-keyframe property is logged without aborting frame
 submission. The capture worker retains the latest owned frame so PLI/FIR can
 request a new keyframe even when the desktop stops changing. Repeated submissions
@@ -219,14 +279,15 @@ startup (or from Settings), the updated app streams a newer bundled
 local named pipe (`\\.\pipe\deskfleet-maintenance-service`) directly into the
 protected staging directory without passing any caller filesystem paths to
 `LocalSystem`. `DeskFleetMaintenance` verifies the SHA-256 digest, checks the
-Ed25519 signature against its compile-time trusted public keys
+format 2 manifest's ML-DSA-65 signature against its compile-time trusted public keys
 (`DESKFLEET_WINDOWS_SERVICE_PUBLIC_KEYS`), enforces a monotonic SemVer floor
 against `desktop-service.installed.json` and its own version to prevent
 downgrades, atomically swaps and restarts `DeskFleetDesktop` with recovery
-rollback, and exits. Unsigned development builds and legacy installations that
-predate `DeskFleetMaintenance` never elevate automatically on startup; instead,
-Settings offers an online **Update** action that runs while DeskFleet remains
-connected so remote users can approve UAC directly.
+rollback, and exits. For unsigned builds and installations with a missing or
+older maintenance service, Settings offers an online **Update** action. The
+user approves UAC to install both current services while DeskFleet remains
+connected. This also provisions the trusted ML-DSA-65 keys on hosts upgrading
+from the original maintenance service.
 
 When installed, display discovery, codec probing, capture/encoding, and input use
 the service. A missing service preserves the user-process backend. A stopped or
@@ -325,8 +386,8 @@ support keyboard and pointer access and monitor capture; a ScreenCast-only
 backend is insufficient. GNOME and KDE provide these interfaces. When the portal
 implements `org.freedesktop.portal.Clipboard`, the session requests clipboard
 access before `RemoteDesktop.Start` so plain-text clipboard updates can flow in
-both directions while remote control is active. Login-screen
-access, remote unlock, and system audio are outside this backend.
+both directions while remote control is active. The portal requires an unlocked
+desktop. System audio comes from the user’s audio server independently of the portal.
 
 After discovery and local IPC are ready, both standalone and Electron-hosted
 daemons request screen and input access together. This runs asynchronously so a
@@ -450,8 +511,7 @@ hold the input worker's shutdown indefinitely. Release is best-effort if the
 server stops responding or the connection is lost.
 
 Run the daemon inside the user's X11 session with its display credentials.
-This backend does not create an X server, provide remote login/unlock, or capture
-system audio. Desktop streaming still requires one of the GStreamer encoders above.
+Desktop streaming requires an existing X server and one of the GStreamer encoders above.
 
 ### Android Termux (`scrcpy-server`)
 
@@ -464,6 +524,44 @@ through `com.genymobile.scrcpy.Server` in UID 2000 instead of Wayland or X11
 (`DESKFLEET_ANDROID_SERIAL` or `ANDROID_SERIAL`), or uses
 `DESKFLEET_ANDROID_SHELL` (e.g. `rish -c` or `su -c`) over an abstract Unix
 socket; `DESKFLEET_ANDROID_SCRCPY_VERSION` overrides the server version string.
+
+### External TCP screen bridge
+
+On Linux, macOS, and Windows, a TCP screen and input bridge can be enabled via
+environment variables (`DESKFLEET_SCREEN_BRIDGE_ADDR`, optional
+`DESKFLEET_SCREEN_BRIDGE_TOKEN`, and optional `DESKFLEET_SCREEN_BRIDGE_SCOPE`).
+Each bridge self-describes its `scope` over `INFO`:
+
+- `scope: "self"` (default) represents the machine running the daemon (for
+  example, a mobile host VM). When active, it serves display/codec discovery,
+  Annex-B video streaming, input injection, and plain-text clipboard sync
+  instead of local OS capture, bypasses local OS capture/accessibility prompts,
+  and reports `audio: false` (`linuxDesktopBackend` stays `null`;
+  `DESKFLEET_ANDROID_SCRCPY_SERVER` takes precedence on Linux when both are
+  set).
+- `scope: "external"` declares that the signal belongs to an external target
+  device rather than the daemon host itself (for example, an HDMI + USB HID KVM
+  input). It never replaces the host's local `self` desktop.
+
+Each TCP connection authenticates with `AUTH <token>\n` → `OK\n`, then sends
+one mode command:
+
+- `INFO\n` → one JSON line `{available, scope?, control, name?, width?,
+  height?, fps?, codecs, displays?}` where `codecs` accepts `"h264"`, `"h265"`,
+  and `"av1"`. Multi-display hosts supply `displays: [{id, name?, width,
+  height, fps}]`; single-display hosts may omit `displays` and supply top-level
+  `width`, `height`, `fps`, and optional `name` for `id = 0`.
+- `VIDEO <codec> <fps> <bitrate_bps> <max_width> <max_height> [display_id]\n`
+  (`display_id` omitted when `0`) → `OK ...\n`, followed by 14-byte big-endian
+  frames (`kind: u8`, `flags: u8`, `pts_ns: u64`, `len: u32` ≤ 16 MiB,
+  `payload`) where `kind = 0` is keepalive and `kind = 1` is Annex-B video
+  (`flags & 1` marks keyframes). The daemon sends `[1]` for keyframe requests
+  and `[2, bitrate_bps: u32 BE]` for adaptive bitrate updates.
+- `INPUT [display_id]\n` (`display_id` omitted when `0`) → `OK\n`, followed by
+  newline-delimited JSON in both directions: daemon-to-host `move` (`x`, `y`
+  normalized `[0, 1]`), `btn` (`b`, `p`), `wheel` (`dx`, `dy`), `key` (`c` DOM
+  `KeyboardEvent.code`, `p`, `r`), and `clip` (`s`); host-to-daemon `clip`
+  (`s`).
 
 ### Permission status and stream lifecycle
 
@@ -510,8 +608,23 @@ when known. Optional `maxWidth` and `maxHeight` bounds must be supplied together
 The native pipeline preserves the display's aspect ratio, rounds down to even
 encoder dimensions, and never upscales. Windows resizes BGRA surfaces on the GPU
 before encoding, macOS requests smaller ScreenCaptureKit surfaces, and Linux
-downsamples the captured BGRA buffer. Capture acquisition is paced at the
-selected frame rate; keyframe requests coalesce until the next video tick. The
+downsamples the captured BGRA buffer. On Windows, the capture worker waits on a
+periodic GPU fence for vertical blank on the display it duplicates. For a cloned
+desktop, the highest-priority active target supplies both the fence and its
+refresh rate. For lower requested rates the worker selects a fraction of that
+target's refreshes. For example, a 30 fps request
+on a 59.94 Hz output uses every second refresh, yielding 29.97 fps. The worker
+collects DXGI updates during the last two refresh intervals before a scheduled
+sample. It checks once more at vertical blank, then submits the latest image
+with the timestamp of that edge. An idle desktop reuses its last image. The
+worker limits each wait to 40 ms so audio, startup deadlines, and shutdown can
+progress when scanout stops. A timeout or unavailable fence allows delivery
+of fresh DXGI images and requested keyframes at the configured cap. After a
+fallback sample, the first vertical blank allowed by that cap starts the next
+sampling sequence.
+A desktop switch discards the retained image before capture resumes.
+The other backends pace acquisition at the selected frame rate.
+Keyframe requests coalesce until the next admitted video tick. The
 UI does not expose encoding parameter knobs; codec choice remains automatic by
 mutual support.
 
@@ -681,14 +794,14 @@ Electron opens `deskfleet-viewer`, a Rust executable whose thin entry
 point calls the reusable `deskfleet-desktop-viewer` library. The desktop UI uses
 a GPUI Fast window with a pure-Rust NSH floating toolbar.
 The viewer owns its window, receive-only WebRTC peer, decoder, and GPU
-presentation. The current native receive path supports AV1 Main, HEVC Main,
-H.264 constrained baseline,
-and optional mouse/keyboard control;
-it does not negotiate system audio. Electron's embedded launch page omits its
-floating controls; display and control settings belong to the native window.
+presentation. The native receive path supports AV1 Main, HEVC Main,
+H.264 constrained baseline, PyroWave, optional mouse/keyboard control, and a receive-only Opus track
+when the host advertises system audio.
+Electron's embedded launch page omits its floating controls. Display, codec, audio
+and control settings belong to the native window.
 Android/iOS expose display and control selection in their native floating
-controls as well as their explicit launch page. Browser-only
-codec, audio, and reverse-scroll options remain hidden for native launch paths.
+controls as well as their explicit launch page. The native viewer decodes Opus and plays it through the default
+local output using cpal. An unavailable audio output leaves video and control usable.
 
 The toolbar follows the embedded desktop viewer's layout, color tokens, and
 English, Chinese, and Japanese translations. Electron supplies the selected
@@ -705,8 +818,14 @@ full screen; everything else lives in the dropdowns, and at most one is open:
   shortcut chips for the remote platform, Ctrl+Alt+Del, and clipboard sharing.
   On phones and tablets it also selects Direct or Trackpad touch, drag lock, and
   pinch zoom.
-- **Config** owns the session: display selection, the remote-control
-  permission, full screen, reconnect, and disconnect.
+- **Config** offers display and video codec selection, remote-control
+  permission, full screen, reconnect and disconnect. Every new window starts
+  in **Auto**. The menu also offers the codecs that the display can encode and
+  the viewer can decode. Picking one renegotiates the stream in the same
+  window and retains that choice across reconnects. A manual PyroWave
+  selection skips automatic LAN probing and bandwidth-based codec downgrades.
+  If the codec fails, the window shows the error and lets the user select
+  another codec or return to Auto.
 - **Monitor** owns stream health. Its trigger shows a quality dot and frame rate;
   the panel shows received bitrate with a 30-second history, frame rate, packet
   loss, jitter, resolution, codec, lost packets, skipped frames, and keyframe
@@ -722,8 +841,9 @@ stream running and shows a settings error. Control-setting changes configure
 the current peer, while pause only gates local input.
 The Ctrl+Alt+Del action appears when the target Windows machine advertises
 secure-attention support. A view-only session keeps input disabled until control
-is enabled through an acknowledged, authorized settings change. System audio
-remains unavailable in the native receive contract. Toolbar interactions are
+is enabled through an acknowledged, authorized settings change. The Config panel
+can mute playback in a view-only or control session. Mute belongs to the window
+and persists across reconnects and display changes. Toolbar interactions are
 handled locally before remote input; entering the controls, pausing control,
 losing window focus, or closing the
 window releases remote keys and mouse buttons. Video coordinates exclude
@@ -829,9 +949,12 @@ Electron treats this user action as immediate cancellation even after a deferred
 transport failure; the final process `closed` notification remains separate.
 
 Capture startup waits for both the native peer's connection and its explicit
-acknowledgement that the SDP answer was applied. Local ICE candidates wait for
-the signaling answer; remote candidates remain ordered behind that answer on
-the viewer pipe. Control input is sent only after the remote `deskfleet-input`
+acknowledgement that the SDP answer was applied. After the signaling answer,
+native and browser viewers upload up to six local candidates concurrently.
+Queued IPv4 UDP host candidates go first, followed by other host candidates,
+reflexive candidates, and relays. An end-of-candidates marker waits for preceding
+uploads. Remote candidates remain ordered behind the answer on the native
+viewer pipe. Control input is sent only after the remote `deskfleet-input`
 channel returns `ready`; an error or channel closure ends the session. Opening
 a control window waits for capture startup, the first decoded frame, and this readiness acknowledgement,
 with a 10-second input readiness deadline after capture starts. View-only windows
@@ -878,6 +1001,9 @@ HEVC supports single NAL, aggregation, and fragmentation units without DONL;
 recovery waits for an IRAP with cached VPS/SPS/PPS. AV1 reassembles sized OBUs
 using the transport's AV1 depacketizer, rejects orphaned fragments, and waits
 for a new coded sequence after loss. Fragmented OBUs share the picture bound.
+The assembler combines consecutive single-element middle fragments from the
+sender before depacketization. While waiting for a keyframe, it retries the
+picture loss indication once per second, including when the screen is idle.
 Media Foundation output is polled while idle, without EOS flushing or a PTS
 playback scheduler. Output type changes renegotiate NV12; owned RGBA pixels
 honor the output color matrix and nominal range. Hardware mode requires DXGI
@@ -928,6 +1054,12 @@ does not establish the depth of GPUI's or the compositor's presentation queues.
 Latency, frame pacing, and resource use still require measurements
 on each supported desktop platform.
 
+On iOS, `Info.plist` enables `CADisableMinimumFrameDurationOnPhone`, the Metal
+surface keeps `CAMetalLayer`'s 3-drawable pool, and `RemoteDesktopViewController`
+runs a main-run-loop `CADisplayLink` with a 60–120 Hz `CAFrameRateRange` while
+a visible foreground session is connecting, starting, or connected, pausing it
+when idle or backgrounded and invalidating it when closed.
+
 Status distinguishes decoded, submitted, and candidate-drop counts.
 The ready-to-submit measurement starts after decoding and excludes transport,
 decoder delay, and scanout. These measurements do not establish end-to-end
@@ -967,6 +1099,7 @@ mise run viewer:build
 mise run desktop:smoke-native-viewer
 DESKFLEET_SMOKE_CODEC=h265 mise run desktop:smoke-native-viewer
 DESKFLEET_SMOKE_CODEC=av1 mise run desktop:smoke-native-viewer
+DESKFLEET_SMOKE_CODEC=pyrowave mise run desktop:smoke-native-viewer
 DESKFLEET_SMOKE_HARDWARE=1 DESKFLEET_SMOKE_FPS=60 mise run desktop:smoke-native-viewer
 mise exec -- cargo test -p deskfleet-gstreamer-media --locked decoder::tests -- --ignored --nocapture
 ```
@@ -974,7 +1107,14 @@ mise exec -- cargo test -p deskfleet-gstreamer-media --locked decoder::tests -- 
 The smoke command opens a real native window and negotiates fixture video
 with another Rust peer. It checks answer application, the real ordered input
 channel's readiness handshake, decode, and image submission, without desktop
-capture or OS input injection. On Linux, `DESKFLEET_VIEWER_DECODER=software` explicitly selects
+capture or OS input injection. The PyroWave fixture uses the GPU to encode a
+1080p frame and repeats it over WebRTC for a 12-second observation by default.
+The smoke fails if the viewer requests a downgrade during playback.
+On a machine with multiple interfaces, set `DESKFLEET_SMOKE_ICE_ADDRESS` to a
+physical LAN interface's IP to exchange ICE candidates for that address.
+Set `DESKFLEET_SMOKE_FORCE_CODEC=1` alongside `DESKFLEET_SMOKE_CODEC=pyrowave`
+to exercise a manual selection on a link that Auto would reject.
+On Linux, `DESKFLEET_VIEWER_DECODER=software` explicitly selects
 GStreamer's `avdec_h264` for diagnostics; this requires the libav plugin and is
 never an automatic fallback. Runtime decoder tests separately exercise hardware
 encoding/decoding, delivery of an initial IDR and a final dependent P picture
@@ -1101,8 +1241,14 @@ positions. Buttons follow DOM numbering (left, middle, right, back, forward).
 `wheel` carries CSS pixel deltas (positive right/down), and `key` carries physical
 `KeyboardEvent.code`, pressed state, and repeat. The remote keyboard layout
 determines characters. Physical keys that the target cannot map are ignored without
-releasing held input or disconnecting the stream. Malformed messages and OS injection
-failures still fail the connection. `clipboard` carries plain-text UTF-8 payloads
+releasing held input or disconnecting the stream. Rejected input operations,
+including unsupported actions, native validation errors, and OS injection failures,
+return an `inputError` reply. Both viewers display the error without stopping
+video or closing the controller; later events use the same ordered channel.
+The native controller attempts held-input cleanup after failed injection, and
+the Windows helper continues serving subsequent input requests. Invalid channel
+framing, expired or revoked grants, and WebRTC transport failures still close the peer.
+`clipboard` carries plain-text UTF-8 payloads
 from 1 through 32,768 bytes (`MAX_CLIPBOARD_BYTES`) in both directions on
 `deskfleet-input` while control is active, deduplicating echoes so remote writes
 do not loop back. Both the embedded browser viewer and the native GPUI desktop
@@ -1118,7 +1264,8 @@ automatic sharing while input is enabled. Target clipboard integration uses Win3
 `CF_UNICODETEXT` on the bound input desktop (including across the Windows
 desktop service worker pipe on `RefreshInput`), macOS `NSPasteboard`, Wayland
 `org.freedesktop.portal.Clipboard`, X11 `CLIPBOARD` selection ownership and
-`XFIXES` notifications, and Android `scrcpy-server` control/device messages.
+`XFIXES` notifications, Android `scrcpy-server` control/device messages, and
+external TCP screen bridge `clip` messages.
 Mobile system keyboards commit text after IME composition through ordered
 `clipboard` and paste-key events (Command+V on macOS targets, Control+V elsewhere).
 The **Terminal paste** option uses Control+Shift+V for terminal applications on
@@ -1302,6 +1449,38 @@ X11 uses x11rb. Machines without the desktop runtime still load the addon and ru
 local WebRTC peers, binary/text DataChannel delivery, SDP profile and H.265
 packetization checks, and Opus encode/decode roundtrips. Capture tests requiring
 a screen or recording permission are ignored in ordinary runs.
+
+To measure loopback handshake latency, run
+
+```sh
+mise exec -- cargo test --locked -p deskfleet-native --lib measure_local_handshake -- --ignored --nocapture
+```
+
+Each of the ten samples starts with data channel creation and ends when both
+peers report an open channel. Run the slow desktop connection test with
+
+```sh
+mise exec -- cargo test --locked -p deskfleet-native --lib weak_network
+```
+
+Two loopback peers exchange only the UDP proxy's candidates. In each direction
+the proxy drops the first ICE check and holds each subsequent datagram for
+50 ms before forwarding it. The test verifies receipt of a desktop input message
+on the host and an H.264 RTP payload on the viewer, without capture permissions.
+
+To check a particular TURN path, set `DESKFLEET_TEST_TURN_URL`,
+`DESKFLEET_TEST_TURN_USERNAME` and `DESKFLEET_TEST_TURN_PASSWORD` to a TURN
+URL and valid credentials for that server. Run the relay test with
+
+```sh
+mise exec -- cargo test --locked -p deskfleet-native --lib desktop_video_and_input_over_turn_only -- --ignored
+```
+
+Both peers require relay candidates. The test checks the selected ICE pair on
+each peer before sending input and video through the relay. The backend CI job
+runs it with UDP and TCP listeners on separate host ports so a TCP trial cannot
+pass over UDP on the same port.
+
 Run the macOS capture and hardware-encoder tests on a graphical host with:
 
 ```sh
@@ -1319,6 +1498,27 @@ xvfb-run -a env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 mise exec -- cargo test 
 These checks validate real X protocol capture, input, and stream cleanup. Real
 Xorg multi-monitor layouts, display changes, cursor rendering, and GPU encoding
 still need acceptance checks on the target desktop.
+
+The Linux audio integration tests can run against a private PulseAudio-compatible
+server with a stereo virtual sink named `deskfleet_test`. Set `PULSE_SERVER` to
+its socket, select that sink as the server default, and point `ALSA_CONFIG_PATH`
+at a configuration that routes the default PCM to that server through the Pulse
+plugin. With the tests prebuilt, run them concurrently. The viewer plays a 440 Hz
+Opus tone for two seconds and the host checks its frequency on the sink monitor.
+
+```sh
+export PULSE_SINK=deskfleet_test
+mise exec -- cargo test -p deskfleet-desktop-viewer --lib runtime_plays_opus_tone_on_private_output -- --ignored &
+mise exec -- cargo test -p deskfleet-capture runtime_records_stereo_tone_from_default_monitor -- --ignored
+wait
+```
+
+On a Windows console with a working default playback device, the following test
+plays a tone and checks its frequency and channel format through WASAPI loopback.
+
+```powershell
+mise exec -- cargo test -p deskfleet-capture captures_playback_at_requested_rate_and_channels -- --ignored
+```
 
 `mise run desktop:smoke-media` uses a test-only native sender and a small generated
 H.264 fixture to exercise Chromium negotiation and video decoding without screen
@@ -1456,6 +1656,6 @@ Remove-Item Env:DESKFLEET_SMOKE_PREVIEW
 Remove-Item Env:DESKFLEET_SMOKE_CAPTURE_SECONDS
 ```
 
-This checks decoded dimensions within 320 x 180 and at most one new frame per
-second over the observation period, allowing one in-flight frame. The desktop
-pixels are not saved. An unchanged desktop can produce fewer frames.
+This checks decoded dimensions within 320 x 180 and at most one decoded frame
+per second over the observation period, allowing one in-flight frame. The smoke
+records decoder counters without saving desktop pixels.

@@ -8,6 +8,7 @@ mod android_decoder;
 mod android_keyboard;
 #[cfg(target_os = "android")]
 mod android_window;
+mod audio;
 #[cfg(any(target_os = "macos", target_os = "ios", test))]
 mod av1_config;
 mod clipboard;
@@ -31,6 +32,7 @@ mod input_configuration;
 mod input_queue;
 mod input_reply;
 mod input_text;
+mod input_wire;
 #[cfg(any(target_os = "ios", test))]
 mod ios_clipboard_delivery;
 #[cfg(any(target_os = "ios", test))]
@@ -75,6 +77,8 @@ mod nsh_window;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod physical_input;
 mod protocol;
+mod pyrowave_decoder;
+mod pyrowave_lan;
 mod queue;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 mod renderer;

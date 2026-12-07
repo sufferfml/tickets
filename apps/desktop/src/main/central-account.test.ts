@@ -20,7 +20,7 @@ vi.mock("./desktop-media.ts", () => ({ isDesktopMediaSender: () => true }))
 vi.mock("./daemon-client.ts", () => ({ DaemonClient: { connect: vi.fn() } }))
 vi.mock("./backend.ts", () => ({ backendUrl: "https://fleet.example/" }))
 import { app, BrowserWindow, ipcMain, net, powerMonitor, safeStorage } from "electron"
-import { CENTRAL_CHANNEL, CENTRAL_EVENT, installCentralAccount } from "./central-account.ts"
+import { CENTRAL_CHANNEL, CENTRAL_EVENT, installCentralAccount, receiveAuthCallback } from "./central-account.ts"
 
 const user = { id: "user-1", name: "Ada" }
 const serverUrl = "https://fleet.example"
@@ -87,6 +87,38 @@ test("restores an encrypted account using the async decryption result", async ()
   expect(safeStorage.decryptStringAsync).toHaveBeenCalledExactlyOnceWith(encrypted)
   expect(sentRequest(f.fetch).url).toBe(`${serverUrl}/api/me`)
   expect(sentRequest(f.fetch).headers.get("authorization")).toBe("Bearer restored-token")
+})
+
+test("desktop shutdown drains an explicit logout while the replacement token is being encrypted", async () => {
+  const f = await setup({ encryptedToken: Buffer.from("previous-token").toString("base64"), user })
+  const client = await f.install()
+  const encryption = Promise.withResolvers<Buffer>()
+  vi.mocked(safeStorage.encryptStringAsync).mockReturnValueOnce(encryption.promise)
+  const exchange = client.exchange("code", "verifier")
+  await vi.waitFor(() => expect(safeStorage.encryptStringAsync).toHaveBeenCalledWith("new-token"))
+
+  const revoked = Promise.withResolvers<Response>()
+  f.fetch.mockReturnValueOnce(revoked.promise)
+  const logout = client.logout()
+  const results = Promise.allSettled([exchange, logout])
+  const closed = vi.fn()
+  const drain = client.dispose().then(closed)
+  const quitting = vi.mocked(app.once).mock.calls.find(([event]) => String(event) === "will-quit")![1]
+  quitting()
+
+  encryption.resolve(Buffer.from("encrypted-new-token"))
+  await vi.waitFor(() => expect(f.fetch).toHaveBeenCalledTimes(2))
+  const closedBeforeRevocation = closed.mock.calls.length
+  revoked.resolve(new Response(null, { status: 204 }))
+  await drain
+  const saved = JSON.parse(await readFile(f.path, "utf8"))
+  const [replaced, signedOut] = await results
+  expect(closedBeforeRevocation).toBe(0)
+  expect(replaced).toMatchObject({ status: "rejected", reason: { name: "AbortError" } })
+  expect(signedOut.status).toBe("fulfilled")
+  expect(sentRequest(f.fetch)).toMatchObject({ url: `${serverUrl}/api/auth/logout`, method: "POST" })
+  expect(sentRequest(f.fetch).headers.get("authorization")).toBe("Bearer new-token")
+  expect(saved).toEqual({ serverUrl })
 })
 
 test("the desktop account bridge forwards ownership transfer to the selected Team", async () => {
@@ -302,6 +334,116 @@ test("the browser login callback submits its code as a same-origin form", async 
   expect(JSON.parse(await readFile(f.path, "utf8")).encryptedToken).toBe(Buffer.from("encrypted-new-token").toString("base64"))
 })
 
+test("the callback page reports a missing login code instead of waiting for the timeout", async () => {
+  const f = await setup()
+  let returnTo = ""
+  f.fetch.mockImplementation(async input => {
+    const request = input as Request
+    if (request.url.endsWith("/api/auth/start")) {
+      returnTo = (await request.json()).returnTo
+      return Response.json({ authorizationUrl: "https://fleet.example/auth/authorize", loginVerifier: "private-verifier" })
+    }
+    throw new Error("exchange must not run without a login code")
+  })
+  const client = await installCentralAccount({ openAuthorization: async () => {
+    const page = await networkFetch(returnTo)
+    const html = await page.text()
+    expect(html).toContain('<form method="post" action="/auth/failed">')
+    const origin = new URL(returnTo).origin
+    const rejected = await networkFetch(`${origin}/auth/failed`, { method: "POST", headers: { Origin: "https://other.example" }, body: new URLSearchParams({ reason: "missing_code" }) })
+    expect(rejected.status).toBe(404)
+    const accepted = await networkFetch(`${origin}/auth/failed`, { method: "POST", headers: { Origin: origin }, body: new URLSearchParams({ reason: "missing_code" }) })
+    expect(accepted.status).toBe(200)
+    expect(await accepted.text()).toBe("Sign-in failed. Return to DeskFleet and try again.")
+  } })
+  clients.push(client)
+  await expect(client.login()).rejects.toThrow("did not return a login code")
+  expect(f.fetch).toHaveBeenCalledTimes(1)
+})
+
+test("the macOS desktop scheme delivers its code to the pending login", async () => {
+  const f = await setup()
+  const loginCode = "one-use+code&value"
+  let returnTo = ""
+  f.fetch.mockImplementation(async input => {
+    const request = input as Request
+    if (request.url.endsWith("/api/auth/start")) {
+      returnTo = (await request.json()).returnTo
+      return Response.json({ authorizationUrl: "https://fleet.example/auth/authorize", loginVerifier: "private-verifier" })
+    }
+    expect(request.url).toBe(`${serverUrl}/api/auth/exchange`)
+    expect(await request.json()).toEqual({ code: loginCode, loginVerifier: "private-verifier" })
+    return Response.json({ token: "new-token", user })
+  })
+  const client = await installCentralAccount({
+    authCallback: "scheme",
+    openAuthorization: async () => {
+      expect(returnTo).toBe("ai.yetanother.deskfleet://auth/callback")
+      receiveAuthCallback(`ai.yetanother.deskfleet://auth/callback#loginCode=${encodeURIComponent(loginCode)}`)
+    },
+  })
+  clients.push(client)
+  await client.login()
+  expect(f.fetch).toHaveBeenCalledTimes(2)
+})
+
+test("an older desktop login close keeps a newer pending callback", async () => {
+  const f = await setup()
+  const loginCode = "second-login-code"
+  let starts = 0
+  f.fetch.mockImplementation(async input => {
+    const request = input as Request
+    const body = await request.json()
+    if (request.url.endsWith("/api/auth/start")) {
+      starts++
+      return Response.json({ authorizationUrl: `https://fleet.example/auth/authorize?login=${starts}`, loginVerifier: `verifier-${starts}` })
+    }
+    expect(request.url).toBe(`${serverUrl}/api/auth/exchange`)
+    expect(body).toEqual({ code: loginCode, loginVerifier: "verifier-2" })
+    return Response.json({ token: "new-token", user })
+  })
+  let rejectFirst!: (error: Error) => void
+  let secondOpened!: () => void
+  const secondReady = new Promise<void>(resolve => { secondOpened = resolve })
+  let opened = 0
+  const client = await installCentralAccount({
+    authCallback: "scheme",
+    openAuthorization: () => {
+      if (++opened === 1) return new Promise((_, reject) => { rejectFirst = reject })
+      secondOpened()
+      return Promise.resolve()
+    },
+  })
+  clients.push(client)
+  const first = client.login().catch(error => error)
+  await vi.waitFor(() => expect(opened).toBe(1))
+  const second = client.login()
+  await secondReady
+  rejectFirst(new Error("first login aborted"))
+  expect(await first).toBeInstanceOf(Error)
+  receiveAuthCallback(`ai.yetanother.deskfleet://auth/callback#loginCode=${encodeURIComponent(loginCode)}`)
+  await expect(second).resolves.toBeUndefined()
+  expect(f.fetch).toHaveBeenCalledTimes(3)
+})
+
+test("a desktop scheme callback without a code fails immediately", async () => {
+  const f = await setup()
+  f.fetch.mockImplementation(async input => {
+    const request = input as Request
+    if (request.url.endsWith("/api/auth/start")) {
+      return Response.json({ authorizationUrl: "https://fleet.example/auth/authorize", loginVerifier: "private-verifier" })
+    }
+    throw new Error("exchange must not run without a login code")
+  })
+  const client = await installCentralAccount({
+    authCallback: "scheme",
+    openAuthorization: async () => { receiveAuthCallback("ai.yetanother.deskfleet://auth/callback") },
+  })
+  clients.push(client)
+  await expect(client.login()).rejects.toThrow("did not return a login code")
+  expect(f.fetch).toHaveBeenCalledTimes(1)
+})
+
 test("central IPC preserves network diagnostics for caught renderer failures without exposing request payloads", async () => {
   const f = await setup({ encryptedToken: Buffer.from("saved-token").toString("base64"), user })
   await f.install()
@@ -399,4 +541,69 @@ test("initial desktop focus preserves startup machine admission", async () => {
   await expect(client.rpc("team", "machine", "systemStatus", {})).resolves.toEqual({ status: "ready" })
   expect(f.fetch).toHaveBeenCalledOnce()
   expect(sentRequest(f.fetch)).toMatchObject({ method: "POST", url: `${serverUrl}/api/teams/team/machines/machine/rpc` })
+})
+
+test("desktop session renewal skips tray and blurred states and runs when a window regains focus", async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date("2026-11-10T12:00:00Z"))
+  const dayMs = 24 * 60 * 60 * 1000
+  const agedExpiry = new Date(Date.now() + 25 * dayMs).toISOString()
+  const renewedExpiry = new Date(Date.now() + 30 * dayMs).toISOString()
+
+  const f = await setup({ encryptedToken: Buffer.from("saved-token").toString("base64"), user })
+  const sockets: { onopen?: () => void; onmessage?: (event: { data: string }) => void; readyState: number; send: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn> }[] = []
+  vi.mocked(net.WebSocket).mockImplementation(function () {
+    const socket = { readyState: 1, send: vi.fn(), close: vi.fn() }
+    sockets.push(socket)
+    return socket as unknown as WebSocket
+  } as unknown as typeof net.WebSocket)
+  f.fetch.mockImplementation(async input => {
+    const url = (input as Request).url
+    if (url.endsWith("/api/me")) return Response.json({ user, siteAdmin: false, expiresAt: agedExpiry })
+    if (url.endsWith("/api/auth/sessions/renew")) return Response.json({ sessionId: "s1", expiresAt: renewedExpiry })
+    return Response.json({})
+  })
+
+  try {
+    const client = await f.install()
+    const focused = vi.mocked(app.on).mock.calls.find(([event]) => String(event) === "browser-window-focus")![1]
+    const blurred = vi.mocked(app.on).mock.calls.find(([event]) => String(event) === "browser-window-blur")![1]
+
+    // Tray-only state (no active windows): status and heartbeat do not renew.
+    await client.status()
+    sockets[0]!.onopen?.()
+    sockets[0]!.onmessage?.({ data: JSON.stringify({ type: "ready" }) })
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(f.fetch.mock.calls.filter(([input]) => (input as Request).url.endsWith("/api/auth/sessions/renew"))).toHaveLength(0)
+
+    // Window exists but blurred: heartbeat still skips renewal.
+    let mainFocused = false
+    let sessionFocused = false
+    vi.mocked(BrowserWindow.getAllWindows).mockReturnValue([
+      { isDestroyed: () => false, isFocused: () => mainFocused, webContents: { send: vi.fn() } },
+      { isDestroyed: () => false, isFocused: () => sessionFocused, webContents: { send: vi.fn() } },
+    ] as unknown as Electron.BrowserWindow[])
+    blurred()
+    sockets[0]!.onmessage?.({ data: JSON.stringify({ type: "pong" }) })
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(f.fetch.mock.calls.filter(([input]) => (input as Request).url.endsWith("/api/auth/sessions/renew"))).toHaveLength(0)
+
+    // Regaining focus wakes the client and renews the aged session once.
+    mainFocused = true
+    focused()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(f.fetch.mock.calls.filter(([input]) => (input as Request).url.endsWith("/api/auth/sessions/renew"))).toHaveLength(1)
+
+    // Switching from main window to session window when focus arrives before blur keeps foreground true.
+    vi.setSystemTime(Date.now() + 25 * 60 * 60 * 1000)
+    mainFocused = false
+    sessionFocused = true
+    focused()
+    blurred()
+    sockets[0]!.onmessage?.({ data: JSON.stringify({ type: "pong" }) })
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(f.fetch.mock.calls.filter(([input]) => (input as Request).url.endsWith("/api/auth/sessions/renew"))).toHaveLength(2)
+  } finally {
+    vi.useRealTimers()
+  }
 })

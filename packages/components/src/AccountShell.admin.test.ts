@@ -27,7 +27,7 @@ beforeAll(async () => {
     import("./components/settings/CloudflareTurnSettings.vue"),
     import("./components/settings/EnterpriseTeams.vue"),
     import("./components/settings/SiteDeletionRequests.vue"),
-    import("./views/NewSessionView.vue"),
+    import("./views/SessionView.vue"),
     import("./components/account/MachineSurface.vue"),
   ])
 })
@@ -152,6 +152,38 @@ test("credit rates persist across plans and retry failed loads and saves", async
   await router.push("/admin/plan-quotas")
   await settled(() => expect(input("cacheWrite").element.value).toBe("1.25"))
   expect(button("Save rates").attributes("disabled")).toBeDefined()
+})
+
+test("site admins can configure the site-wide subscription free trial duration", async () => {
+  const fake = fakeCentral({ siteAdmin: true })
+  fake.central.trialSettings.mockRejectedValueOnce(new Error("Unable to load trial settings"))
+  await router.push("/admin/plan-quotas")
+  mountShell(fake)
+  await settled(() => expect(page().get('[role="alert"]').text()).toBe("Unable to load trial settings"))
+  await button("Try again").trigger("click")
+  const input = () => page().get<HTMLInputElement>('input[name="trialDays"]')
+  await settled(() => expect(input().element.value).toBe("7"))
+  expect(button("Save trial").attributes("disabled")).toBeDefined()
+
+  await input().setValue("731")
+  await button("Save trial").trigger("click")
+  await flushPromises()
+  expect(input().attributes("aria-invalid")).toBe("true")
+  expect(page().get('[role="alert"]').text()).toBe("Enter a whole number between 0 and 730.")
+  expect(fake.central.updateTrialSettings).not.toHaveBeenCalled()
+
+  await input().setValue("14")
+  fake.central.updateTrialSettings.mockRejectedValueOnce(new Error("Unable to save trial"))
+  await button("Save trial").trigger("click")
+  await settled(() => expect(page().get('[role="alert"]').text()).toBe("Unable to save trial"))
+  await button("Save trial").trigger("click")
+  await settled(() => expect(page().get('[role="status"]').text()).toBe("Trial settings saved."))
+  expect(fake.central.updateTrialSettings).toHaveBeenLastCalledWith({ trialDays: 14 })
+  expect(button("Save trial").attributes("disabled")).toBeDefined()
+
+  await input().setValue("0")
+  await button("Save trial").trigger("click")
+  await settled(() => expect(fake.central.updateTrialSettings).toHaveBeenLastCalledWith({ trialDays: 0 }))
 })
 
 test("editing other quotas preserves the hidden monthly credit allowance", async () => {

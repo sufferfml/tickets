@@ -1,4 +1,5 @@
 import { client as platformClient } from "@deskfleet/client/platform"
+import { dispatchAppForeground } from "@deskfleet/client/app-foreground"
 import { DOMWrapper, flushPromises, mount, type VueWrapper } from "@vue/test-utils"
 import { createPinia, disposePinia } from "pinia"
 import { afterEach, beforeEach, expect, test, vi } from "vitest"
@@ -9,6 +10,9 @@ import { i18n } from "./i18n/index.ts"
 import { router } from "./router/index.ts"
 import { actor, agentElicitation, agentEvent, agentInput, agentPermission, agentSnapshot } from "./test/agent.ts"
 import { catalogFixture, sessionId as otherSessionId, workspaceId } from "./test/catalog.ts"
+import { fakeCentral, machineFixture } from "./test/central.ts"
+import { accountSessionKey, createAccountSession } from "./composables/useAccountSession.ts"
+import { windowHeaderActionsTargetKey } from "./components/chrome/windowHeaderActions.ts"
 import { useAgentSessionsStore } from "./stores/agent-sessions.ts"
 import { useFleetStore } from "./stores/fleet.ts"
 import { useProvidersStore } from "./stores/providers.ts"
@@ -100,6 +104,86 @@ test("a resumed page reconnects a failed Session without a manual action", async
   await flushPromises()
   expect(transport.call.mock.calls.some(([method]) => method === "_deskfleet/session/subscribe")).toBe(true)
   expect(useAgentSessionsStore(pinia).state).toBe("connected")
+})
+
+test.each([
+  { rosterOnline: false, targetOnline: true, subscriptions: 1 },
+  { rosterOnline: true, targetOnline: false, subscriptions: 1 },
+  { rosterOnline: false, targetOnline: false, subscriptions: 0 },
+])("foreground Session recovery with rosterOnline=$rosterOnline and targetOnline=$targetOnline", async ({ rosterOnline, targetOnline, subscriptions }) => {
+  wrapper.unmount()
+  const fleet = useFleetStore(pinia)
+  const machine = machineFixture(fleet.targetId, "team-1", "Host", rosterOnline)
+  const account = createAccountSession(fakeCentral({ machines: [machine] }).central)
+  try {
+    await router.push({ name: "session", params: { sessionId: "30" } })
+    wrapper = mount(SessionView, { props: { sessionId: "30" }, global: {
+      plugins: [pinia, router, i18n], provide: { [accountSessionKey as symbol]: account, [windowHeaderActionsTargetKey as symbol]: null },
+    } })
+    await flushPromises()
+    fleet.localDesktopTarget.online = targetOnline
+    expect(account.machines.value[0]?.online).toBe(rosterOnline)
+    expect(fleet.findSession("30")?.machine.online).toBe(targetOnline)
+    transport.state("error")
+    await flushPromises()
+    transport.call.mockClear()
+
+    dispatchAppForeground()
+    await flushPromises()
+    expect(transport.call.mock.calls.filter(([method]) => method === "_deskfleet/session/subscribe")).toHaveLength(subscriptions)
+  } finally { account.dispose() }
+})
+
+test("a foregrounded Session recovers when its pending subscription fails after resume", async () => {
+  await useAgentSessionsStore(pinia).open("30")
+  const pending = deferred<AgentSnapshot>()
+  const subscribe = vi.fn(async () => structuredClone(snapshot)).mockReturnValueOnce(pending.promise)
+  const normal = transport.call.getMockImplementation()!
+  transport.call.mockImplementation((method, params) => method === "_deskfleet/session/subscribe" ? subscribe() : normal(method, params))
+  await router.push({ name: "session", params: { sessionId: "30" } })
+  await flushPromises()
+  expect(subscribe).toHaveBeenCalledOnce()
+
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+  try {
+    transport.state("error")
+    await flushPromises()
+    dispatchAppForeground()
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(subscribe).toHaveBeenCalledOnce()
+    expect(wrapper.find("[data-error-notice]").exists()).toBe(false)
+
+    pending.reject(new Error("Agent connection closed"))
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(2_000)
+    await flushPromises()
+    expect(subscribe).toHaveBeenCalledTimes(2)
+    expect(wrapper.find("[data-error-notice]").exists()).toBe(false)
+    expect(wrapper.get("textarea").element.disabled).toBe(false)
+  } finally { vi.useRealTimers() }
+})
+
+test("Session subscription retries stop after five failures on a connected peer and resume on foreground", async () => {
+  const subscribe = vi.fn<() => Promise<AgentSnapshot>>().mockRejectedValue(new Error("Session subscription failed"))
+  const normal = transport.call.getMockImplementation()!
+  transport.call.mockImplementation((method, params) => method === "_deskfleet/session/subscribe" ? subscribe() : normal(method, params))
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+  try {
+    await router.push({ name: "session", params: { sessionId: "30" } })
+    await flushPromises()
+    expect(useAgentSessionsStore(pinia).state).toBe("connected")
+    expect(subscribe).toHaveBeenCalledOnce()
+
+    await vi.advanceTimersByTimeAsync(90_000)
+    expect(subscribe).toHaveBeenCalledTimes(6)
+    expect(wrapper.get("[data-error-notice]").text()).toContain("Session subscription failed")
+    subscribe.mockResolvedValue(structuredClone(snapshot))
+    dispatchAppForeground()
+    await flushPromises()
+    expect(subscribe).toHaveBeenCalledTimes(7)
+    expect(wrapper.find("[data-error-notice]").exists()).toBe(false)
+    expect(wrapper.get("textarea").element.disabled).toBe(false)
+  } finally { vi.useRealTimers() }
 })
 
 test("the Session disconnect notice retains guidance and diagnostics for real failures", async () => {
@@ -805,7 +889,9 @@ test("a supported idle Session forks in the chosen workspace context and navigat
   await dialog.get(".ui-button-primary").trigger("click")
   await flushPromises()
   expect(transport.call).toHaveBeenCalledWith("_deskfleet/session/fork", { sessionId: "30", context: "directory", operationId: expect.any(String) })
-  expect(wrapper.get('[aria-label="Session actions"]').attributes("aria-disabled")).toBe("true")
+  await wrapper.get('[aria-label="Session actions"]').trigger("click"); await flushPromises()
+  expect(page().findAll('[role="menuitem"]').find(item => item.text() === "Rename session")?.attributes("aria-disabled")).toBe("true")
+  await page().get('[role="menu"]').trigger("keydown", { key: "Escape" }); await flushPromises()
   expect(button("Check result")).toBeUndefined()
   expect(router.currentRoute.value.params.sessionId).toBe("30")
   forkResponse.resolve(structuredClone(forked))
@@ -881,12 +967,14 @@ test.each(["completed", "failed"] as const)("checking a lost fork response recov
   expect(dialog.findAll('[role="radio"]').every(radio => radio.attributes("disabled") !== undefined)).toBe(true)
   expect(dialog.get(".ui-button-primary").text()).toBe("Check result")
   expect(router.currentRoute.value.params.sessionId).toBe("30")
-  expect(wrapper.get('[aria-label="Session actions"]').attributes("aria-disabled")).toBe("true")
   emit("elicitation", agentElicitation())
   await flushPromises()
   expect(dialog.get(".ui-button-primary").attributes("disabled")).toBeUndefined()
   await dialog.get(".ui-button").trigger("click")
-  expect(wrapper.get('[aria-label="Session actions"]').attributes("aria-disabled")).toBe("true")
+  await flushPromises()
+  await wrapper.get('[aria-label="Session actions"]').trigger("click"); await flushPromises()
+  expect(page().findAll('[role="menuitem"]').find(item => item.text() === "Rename session")?.attributes("aria-disabled")).toBe("true")
+  await page().get('[role="menu"]').trigger("keydown", { key: "Escape" }); await flushPromises()
   await button("Check result").trigger("click")
   await flushPromises()
   if (status === "completed") {
@@ -895,7 +983,9 @@ test.each(["completed", "failed"] as const)("checking a lost fork response recov
   } else {
     expect(router.currentRoute.value.params.sessionId).toBe("30")
     expect(wrapper.get("main").text()).toContain("Fork failed")
-    expect(wrapper.get('[aria-label="Session actions"]').attributes("aria-disabled")).toBeUndefined()
+    await wrapper.get('[aria-label="Session actions"]').trigger("click"); await flushPromises()
+    expect(page().findAll('[role="menuitem"]').find(item => item.text() === "Rename session")?.attributes("aria-disabled")).toBeUndefined()
+    await page().get('[role="menu"]').trigger("keydown", { key: "Escape" }); await flushPromises()
     expect(button("Check result")).toBeUndefined()
   }
   expect(transport.call.mock.calls.filter(([method]) => method === "_deskfleet/session/fork")).toHaveLength(1)
@@ -1033,6 +1123,7 @@ test("scroll-to-bottom appears when reading history and restores follow on click
   emit("acp", { sessionId: "provider", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "After spring" } } })
   await flushPromises()
   await vi.waitFor(() => expect(scrollTo).toHaveBeenCalledWith({ top: 1600 }))
+  scrollTo.mockRestore()
 
   await router.push({ name: "new-session" })
   await flushPromises()
@@ -1040,6 +1131,7 @@ test("scroll-to-bottom appears when reading history and restores follow on click
   const returnScroll = vi.spyOn(HTMLElement.prototype, "scrollTo")
   await router.push({ name: "session", params: { sessionId: "30" } })
   await flushPromises()
+  expect(session.get("[data-session-scroll-viewport]").element).toBe(scroller.element)
   expect(returnScroll).toHaveBeenCalledWith({ top: 1600 })
 })
 

@@ -1,5 +1,6 @@
 import type { SettingsApi } from "./settings.ts"
-import type { TaskNotification } from "./task-notification-monitor.ts"
+import { browserNotificationChanges } from "./browser-notification-settings.ts"
+import { taskNotificationBody, type TaskNotification } from "./task-notification-monitor.ts"
 
 export type BrowserNotificationPermission = NotificationPermission | "unsupported"
 
@@ -11,7 +12,10 @@ export function getBrowserNotificationPermission(): BrowserNotificationPermissio
 /** Call directly from a user gesture, before any asynchronous work. */
 export async function requestBrowserNotificationPermission(): Promise<BrowserNotificationPermission> {
   const permission = getBrowserNotificationPermission()
-  return permission === "default" ? Notification.requestPermission() : permission
+  if (permission !== "default") return permission
+  const result = await Notification.requestPermission()
+  browserNotificationChanges.dispatchEvent(new Event("change"))
+  return result
 }
 
 /** Owns every notification for the current browser page and account. */
@@ -43,7 +47,7 @@ export class BrowserNotifications {
       const settings = await this.#settings.getNotifications()
       if (this.#closed || epoch !== this.#epoch || !settings.enabled || !settings[event.kind]
         || getBrowserNotificationPermission() !== "granted") return
-      const body = event.detail && event.title ? `${event.title}\n${event.detail}` : (event.detail ?? event.title)
+      const body = taskNotificationBody(event)
       const notification = new Notification(this.#title(event.kind), { body })
       this.#notifications.add(notification)
       notification.onclick = () => {

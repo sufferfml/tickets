@@ -1,6 +1,7 @@
 import { createRouter, createWebHashHistory } from "vue-router"
 import { client } from "@deskfleet/client/platform"
 import { installRouterModuleRecovery } from "../services/module-recovery.ts"
+import { isCompactSettingsViewport } from "../services/navigation-motion.ts"
 import { supportsWorkspaceNavigation, usesWorkspaceNavigation } from "../services/workspace-agent-navigation.ts"
 
 declare module "vue-router" {
@@ -24,7 +25,12 @@ export const router = createRouter({
       component: () => import("../views/SiteAdminView.vue"),
       meta: { fullWindow: true },
       children: [
-        { path: "", name: "site-admin", redirect: { name: "site-admin-settings" } },
+        {
+          path: "",
+          name: "site-admin",
+          beforeEnter: () => isCompactSettingsViewport() ? true : { name: "site-admin-settings" },
+          component: { render: () => null },
+        },
         {
           path: "settings",
           name: "site-admin-settings",
@@ -76,7 +82,7 @@ export const router = createRouter({
       name: "new-session",
       // Only project-aware clients load the workspace entry bundle.
       component: () => supportsWorkspaceNavigation(client)
-        ? import("../views/WorkspaceEntryView.vue") : import("../views/NewSessionView.vue"),
+        ? import("../views/WorkspaceEntryView.vue") : import("../views/SessionView.vue"),
     },
     {
       path: "/workspaces/:workspaceId/agent",
@@ -93,10 +99,8 @@ export const router = createRouter({
     },
     {
       path: "/compose",
-      name: "manual-session",
-      // Old desktop bookmarks should enter the project flow as well.
-      beforeEnter: () => usesWorkspaceNavigation(client) ? { name: "new-project", replace: true } : true,
-      component: () => import("../views/NewSessionView.vue"),
+      // Old desktop bookmarks enter either the project flow or the unified session composer.
+      redirect: () => ({ name: usesWorkspaceNavigation(client) ? "new-project" : "new-session" }),
     },
     {
       path: "/super-agent",
@@ -163,7 +167,12 @@ export const router = createRouter({
       component: () => import("../views/SettingsView.vue"),
       meta: { fullWindow: true },
       children: [
-        { path: "", name: "settings", redirect: { name: "settings-preferences" } },
+        {
+          path: "",
+          name: "settings",
+          beforeEnter: () => isCompactSettingsViewport() ? true : { name: "settings-preferences" },
+          component: { render: () => null },
+        },
         {
           path: "preferences",
           name: "settings-preferences",
@@ -244,6 +253,12 @@ export const router = createRouter({
         {
           path: "",
           name: "team-settings",
+          component: () => import("../components/team/TeamSettings.vue"),
+        },
+        {
+          path: "general",
+          name: "team-settings-general",
+          beforeEnter: () => isCompactSettingsViewport() ? true : { name: "team-settings" },
           component: () => import("../components/team/TeamSettings.vue"),
         },
         {

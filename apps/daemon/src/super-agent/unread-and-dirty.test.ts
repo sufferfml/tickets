@@ -370,7 +370,7 @@ test("snapshot_dirty emits after state settles on routing failure, dispatch fail
 test("summary exposes authoritative sessionArchiveStates across archive, restore, re-archive, and daemon restart without opening detail", async () => {
   let nextTitle = "First task"
   const env = await openServiceEnv({
-    backend: makeAcpToolBackend(() => ({ text: "Completed." })),
+    backend: makeAcpToolBackend(() => ({ text: "Completed. Verification passed." })),
     model: async () => ({
       reason: "delegate",
       actions: [{ kind: "create", title: nextTitle, scope: nextTitle, prompt: `Do ${nextTitle}` }],

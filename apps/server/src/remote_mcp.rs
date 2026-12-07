@@ -11,6 +11,51 @@ use std::time::Duration;
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn scheduling_summary(status: &Value) -> Value {
+    let active_turns = status["activeTurnCount"].as_u64().unwrap_or(0);
+    let busy_sessions = status["busySessionCount"].as_u64().unwrap_or(0);
+    let active_terminals = status["activeTerminalCount"].as_u64().unwrap_or(0);
+    let pending_permissions = status["pendingPermissionCount"].as_u64().unwrap_or(0);
+    let cpu = status["system"]["cpuUsagePercent"].as_f64();
+    let cpu_penalty = cpu.map_or(0, |pct| (pct.clamp(0.0, 100.0) / 10.0).round() as u64);
+    let active_locks: Vec<String> = status["activeResourceLocks"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item["lock"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let busy_score = active_turns * 10
+        + busy_sessions * 5
+        + active_terminals * 2
+        + pending_permissions * 3
+        + (active_locks.len() as u64) * 8
+        + cpu_penalty;
+    let memory_available = match (
+        status["system"]["memoryTotalBytes"].as_u64(),
+        status["system"]["memoryUsedBytes"].as_u64(),
+    ) {
+        (Some(total), Some(used)) => Some(total.saturating_sub(used)),
+        _ => None,
+    };
+    json!({
+        "idle": active_turns == 0 && busy_sessions == 0 && active_locks.is_empty(),
+        "busyScore": busy_score,
+        "os": status["system"]["os"],
+        "arch": status["system"]["arch"],
+        "cpuUsagePercent": cpu,
+        "memoryAvailableBytes": memory_available,
+        "activeLocks": active_locks,
+        "busyDirectoryWorkspaces": status["activeDirectoryWorkspaces"],
+    })
+}
+
+mod exchanges;
+mod team_objective;
+pub(crate) use team_objective::published_conclusions;
+
 #[cfg(test)]
 mod tests;
 
@@ -37,6 +82,7 @@ pub async fn call(
     dispatch(
         &state,
         Source {
+            login_id: None,
             team_id: &source.team_id,
             session_id: &body.session_id,
             machine_id: Some(&source.machine_id),
@@ -51,6 +97,7 @@ pub async fn call(
 }
 
 pub(crate) struct Source<'a> {
+    pub login_id: Option<&'a str>,
     pub team_id: &'a str,
     pub session_id: &'a str,
     /// Hosted Super Agent Sessions have no source Machine.
@@ -70,6 +117,22 @@ pub(crate) async fn dispatch(
     if actor.device_id.is_empty() || source.session_id.is_empty() || !arguments.is_object() {
         return Err(ApiError::bad("invalid Agent MCP delegation"));
     }
+    if operation == RemoteMcpOperation::TeamObjective {
+        return team_objective::handle(state, &source, &actor, arguments)
+            .await
+            .map(web::Json);
+    }
+    if matches!(
+        operation,
+        RemoteMcpOperation::SessionAsk
+            | RemoteMcpOperation::SessionReply
+            | RemoteMcpOperation::SessionWaits
+            | RemoteMcpOperation::SessionResult
+    ) {
+        return exchanges::handle(state, &source, &actor, operation, machine_id, arguments)
+            .await
+            .map(web::Json);
+    }
     let source_context = match source.machine_id {
         Some(id) if source.super_agent => {
             json!({"teamId": source.team_id, "machineId": id, "kind": "superAgent", "sessionId": source.session_id})
@@ -88,9 +151,9 @@ pub(crate) async fn dispatch(
             ));
         }
         let machines = state.store.machines(&actor.user_id, source.team_id).await?;
-        let online = state
+        let mut routes = state
             .hub
-            .online_machines(
+            .machine_routes(
                 &machines
                     .iter()
                     .map(|machine| machine.id.clone())
@@ -98,17 +161,29 @@ pub(crate) async fn dispatch(
             )
             .await;
         // Ask each target for current host consent. Offline machines and denied targets
-        // expose no cached catalog or conversation data to an Agent.
+        // expose no cached catalog or conversation data to an Agent, only their public
+        // availability status so coordinators can explain why a machine is unavailable.
+        let mut unavailable = Vec::new();
         let mut pending = tokio::task::JoinSet::new();
-        for mut machine in machines.into_iter().filter(|machine| {
-            online.contains(&machine.id) && Some(machine.machine_id.as_str()) != source.machine_id
-        }) {
+        for mut machine in machines
+            .into_iter()
+            .filter(|machine| Some(machine.machine_id.as_str()) != source.machine_id)
+        {
+            let Some(route) = routes.remove(&machine.id) else {
+                unavailable.push(json!({
+                    "id": machine.machine_id,
+                    "name": machine.name,
+                    "online": false,
+                    "reason": "offline",
+                }));
+                continue;
+            };
             machine.online = true;
             let state = state.clone();
             let actor = actor.clone();
             let source_context = source_context.clone();
             pending.spawn(async move {
-                let access = state
+                let mut access = match state
                     .hub
                     .request_with_timeout(
                         &machine.id,
@@ -116,23 +191,46 @@ pub(crate) async fn dispatch(
                         source_context,
                         Some(actor),
                         DISCOVERY_TIMEOUT,
+                        Some(route),
                     )
                     .await
-                    .ok()?;
+                {
+                    Ok(access) => access,
+                    Err(_) => {
+                        return Err(json!({
+                            "id": machine.machine_id,
+                            "name": machine.name,
+                            "online": true,
+                            "reason": "discovery_timeout",
+                        }));
+                    }
+                };
                 if access["allowRead"] != true
                     && access["allowOperate"] != true
                     && access["allowSessions"] != true
                     && access["allowWorkspaces"] != true
                 {
-                    return None;
+                    return Err(json!({
+                        "id": machine.machine_id,
+                        "name": machine.name,
+                        "online": true,
+                        "reason": "access_denied",
+                    }));
                 }
-                Some(json!({"machine": machine.into_public(), "access": access}))
+                let status = access.as_object_mut().and_then(|map| map.remove("status"));
+                let mut entry = json!({"machine": machine.into_public(), "access": access});
+                if let Some(status) = status {
+                    entry["scheduling"] = scheduling_summary(&status);
+                    entry["status"] = status;
+                }
+                Ok(entry)
             });
         }
         let mut available = Vec::new();
         while let Some(result) = pending.join_next().await {
-            if let Some(machine) = result.map_err(|_| ApiError::internal())? {
-                available.push(machine);
+            match result.map_err(|_| ApiError::internal())? {
+                Ok(machine) => available.push(machine),
+                Err(reason) => unavailable.push(reason),
             }
         }
         available.sort_by(|a, b| {
@@ -140,9 +238,12 @@ pub(crate) async fn dispatch(
                 .as_str()
                 .cmp(&b["machine"]["id"].as_str())
         });
-        return Ok(web::Json(
-            json!({"teamId": source.team_id, "machines": available}),
-        ));
+        unavailable.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        return Ok(web::Json(json!({
+            "teamId": source.team_id,
+            "machines": available,
+            "unavailableMachines": unavailable,
+        })));
     }
     let machine_id = machine_id
         .filter(|id| !id.is_empty())
@@ -154,7 +255,20 @@ pub(crate) async fn dispatch(
         operation,
         RemoteMcpOperation::SessionCreate
             | RemoteMcpOperation::SessionSend
+            | RemoteMcpOperation::SessionCancel
+            | RemoteMcpOperation::SessionStop
+            | RemoteMcpOperation::SessionArchive
+            | RemoteMcpOperation::SessionRestore
+            | RemoteMcpOperation::SessionFork
+            | RemoteMcpOperation::SessionDelete
+            | RemoteMcpOperation::SessionAnswer
             | RemoteMcpOperation::WorkspaceCreate
+            | RemoteMcpOperation::WorkspaceUpdate
+            | RemoteMcpOperation::WorkspaceDelete
+            | RemoteMcpOperation::ScheduleCreate
+            | RemoteMcpOperation::ScheduleUpdate
+            | RemoteMcpOperation::ScheduleDelete
+            | RemoteMcpOperation::ScheduleRun
             | RemoteMcpOperation::McpCall
             | RemoteMcpOperation::FilesWrite
     ) {
@@ -166,6 +280,15 @@ pub(crate) async fn dispatch(
         .store
         .authorize_registration(&actor.user_id, source.team_id, machine_id, action)
         .await?;
+    if operation == RemoteMcpOperation::SessionAnswer {
+        exchanges::authorize_worker_answer(state, &source, &actor, &target, arguments).await?;
+    }
+    if matches!(
+        operation,
+        RemoteMcpOperation::SessionCreate | RemoteMcpOperation::SessionSend
+    ) {
+        exchanges::bind_assignment(state, &source, &actor, operation, &target, arguments).await?;
+    }
     let result = state
         .hub
         .request(

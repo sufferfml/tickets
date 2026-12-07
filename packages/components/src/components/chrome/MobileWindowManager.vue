@@ -1,19 +1,22 @@
 <script setup lang="ts">
 import { Globe, Grid3x3, MonitorPlay, Plus, SquareTerminal, X } from "@lucide/vue"
 import { useElementSize, useLocalStorage, usePreferredReducedMotion } from "@vueuse/core"
-import { computed, defineAsyncComponent, nextTick, provide, reactive, ref, useTemplateRef, watch } from "vue"
+import { computed, defineAsyncComponent, nextTick, provide, reactive, ref, useId, useTemplateRef, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import { truncateGeneratedTitle } from "@deskfleet/protocol/titles"
 import { usePlatformClient } from "../../composables/usePlatformClient.ts"
 import { useSessionLabel } from "../../composables/useSessionLabel.ts"
 import { useMobileViewportSwipe } from "../../composables/useMobileViewportSwipe.ts"
+import { previewDefaultTitle } from "../../services/preview.ts"
 import {
+  findReusableWebPreview,
   formatWebPreviewTabTitle,
   isWebPreviewSupported,
   normalizeWebPreviewUrl,
+  parseWebPreviewInput,
 } from "../../services/web-preview.ts"
 import { useFleetStore } from "../../stores/fleet.ts"
-import { pendingMermaidLocate, useLayoutStore, type SessionWindowRequest } from "../../stores/layout.ts"
+import { useLayoutStore, type ContentSessionWindowRequest } from "../../stores/layout.ts"
 import { pendingPreviewLocate } from "../../stores/previews.ts"
 import { useTerminalsStore } from "../../stores/terminals.ts"
 import ErrorNotice from "../common/ErrorNotice.vue"
@@ -36,7 +39,7 @@ interface StoredMobileWebPreview {
 type MobileView =
   | { id: string; title: string; kind: "chat" | "changes" | "desktops" | "github" }
   | { id: string; title: string; kind: "terminal"; terminalId: string }
-  | { id: string; title: string; kind: "preview"; request: SessionWindowRequest }
+  | { id: string; title: string; kind: "preview"; request: ContentSessionWindowRequest }
   | { id: string; title: string; kind: "webPreview"; previewId: string; url: string | null }
 
 function parseStoredMobileWebPreviews(raw: string): StoredMobileWebPreview[] {
@@ -53,7 +56,7 @@ function parseStoredMobileWebPreviews(raw: string): StoredMobileWebPreview[] {
   }
 }
 
-const props = defineProps<{ sessionId: string }>()
+const props = defineProps<{ sessionId?: string }>()
 const { t } = useI18n()
 const platformClient = usePlatformClient()
 const platform = platformClient.platform
@@ -64,26 +67,28 @@ const terminals = useTerminalsStore()
 const sessionLabel = useSessionLabel()
 const SessionView = defineAsyncComponent(() => import("../../views/SessionView.vue"))
 const TerminalShellWindow = defineAsyncComponent(() => import("../terminal/TerminalShellWindow.vue"))
-const location = computed(() => fleet.findSession(props.sessionId))
+const location = computed(() => props.sessionId ? fleet.findSession(props.sessionId) : null)
 const worktree = computed(() => location.value?.worktree)
 const hasGithub = computed(() => !!location.value?.workspace?.githubRepositories?.length)
-const githubOpen = useLocalStorage(() => `deskfleet.mobile-github-tab:${props.sessionId}`, false)
+const githubOpen = useLocalStorage(() => `deskfleet.mobile-github-tab:${props.sessionId ?? "__draft__"}`, false)
 const previews = ref<Extract<MobileView, { kind: "preview" }>[]>([])
 const storedWebPreviews = useLocalStorage<StoredMobileWebPreview[]>(
-  () => `deskfleet.mobile-web-previews:${props.sessionId}`,
+  () => `deskfleet.mobile-web-previews:${props.sessionId ?? "__draft__"}`,
   [],
   { serializer: { read: parseStoredMobileWebPreviews, write: JSON.stringify } },
 )
+const webPreviewNavigationIds = reactive<Record<string, number>>({})
 const activeId = ref("chat")
 const visited = ref(new Set(["chat"]))
 const overviewOpen = ref(false)
 const busy = ref(false)
 const error = ref<string>()
-const headerId = computed(() => windowHeaderActionsId(`mobile-${props.sessionId}`))
-provide(windowHeaderActionsTargetKey, computed(() => windowHeaderActionsTarget(`mobile-${props.sessionId}`)))
+const mobileHeaderKey = `mobile-${useId()}`
+const headerId = windowHeaderActionsId(mobileHeaderKey)
+provide(windowHeaderActionsTargetKey, computed(() => windowHeaderActionsTarget(mobileHeaderKey)))
 
 const webPreviewViews = computed<Extract<MobileView, { kind: "webPreview" }>[]>(() => {
-  if (!webPreviewAvailable) return []
+  if (!props.sessionId || !webPreviewAvailable) return []
   return storedWebPreviews.value.map(entry => ({
     id: `web-preview:${entry.id}`,
     kind: "webPreview" as const,
@@ -93,7 +98,7 @@ const webPreviewViews = computed<Extract<MobileView, { kind: "webPreview" }>[]>(
   }))
 })
 
-const views = computed<MobileView[]>(() => [
+const views = computed<MobileView[]>(() => props.sessionId ? [
   { id: "chat", kind: "chat", title: location.value ? sessionLabel(location.value.session) : t("panel.chat") },
   { id: "changes", kind: "changes", title: t("panel.changes") },
   { id: "desktops", kind: "desktops", title: t("desktopOverview.title") },
@@ -104,7 +109,7 @@ const views = computed<MobileView[]>(() => [
   })),
   ...previews.value,
   ...webPreviewViews.value,
-])
+] : [{ id: "chat", kind: "chat", title: t("panel.chat") }])
 const activeIndex = computed(() => Math.max(0, views.value.findIndex(view => view.id === activeId.value)))
 const activeView = computed(() => views.value[activeIndex.value]!)
 
@@ -129,25 +134,32 @@ function openGithub(): void {
 watch(() => props.sessionId, () => {
   activeId.value = "chat"
   visited.value = new Set(["chat"])
+  previews.value = []
+  for (const key of Object.keys(webPreviewNavigationIds)) delete webPreviewNavigationIds[key]
+  overviewOpen.value = false
 })
 watch(views, next => {
   if (!next.some(view => view.id === activeId.value)) { activeId.value = "chat"; reveal(0) }
 })
 watch(() => layout.sidebarOpen, open => { if (open && overviewOpen.value) void transitionOverview(false) })
 watch(() => layout.detailsOpen, open => {
-  if (open) { layout.closeCompactPanel(); selectId("changes") }
+  if (open && props.sessionId) { layout.closeCompactPanel(); selectId("changes") }
 })
 watch(() => layout.sessionWindowRequest, request => {
-  if (!request) return
-  const title = request.kind === "mermaid" ? t("mermaid.title")
-    : request.kind === "resource" ? (request.item.title || request.item.request.uri.replace(/[?#].*$/u, "").split(/[\\/]/u).filter(Boolean).at(-1) || request.item.request.uri)
-    : request.item.title || (request.item.kind === "image" ? t("agent.image") : t("agent.contentType", { type: request.item.kind }))
+  if (!request || !props.sessionId) return
+  if (request.kind === "webPreview") {
+    openWebPreviewForUrl(request.item.url, request.id)
+    return
+  }
+  const title = request.kind === "resource"
+    ? (request.item.title || request.item.request.uri.replace(/[?#].*$/u, "").split(/[\\/]/u).filter(Boolean).at(-1) || request.item.request.uri)
+    : request.item.title || previewDefaultTitle(request.item.kind, t)
   const id = `preview:${request.id}`
   previews.value.push({ id, kind: "preview", title, request })
   selectId(id)
 })
-watch([pendingPreviewLocate, pendingMermaidLocate], requests => {
-  if (requests.some(request => request && (!request.sessionId || request.sessionId === props.sessionId))) selectId("chat")
+watch(pendingPreviewLocate, request => {
+  if (request && (!request.sessionId || request.sessionId === props.sessionId)) selectId("chat")
 }, { flush: "sync" })
 
 if (!terminals.loaded) void terminals.refresh()
@@ -157,6 +169,19 @@ function updateWebPreviewUrl(previewId: string, url: string): void {
   storedWebPreviews.value = storedWebPreviews.value.map(entry =>
     entry.id === previewId ? { id: previewId, url: canonical } : entry,
   )
+}
+function openWebPreviewForUrl(rawUrl: string, navigationId: number): void {
+  const normalized = normalizeWebPreviewUrl(rawUrl)
+  const target = normalized ? parseWebPreviewInput(normalized) : null
+  if (!webPreviewAvailable || !normalized || !target) return
+  const reusable = findReusableWebPreview(storedWebPreviews.value, entry => entry.url, target)
+  const id = reusable?.id ?? crypto.randomUUID()
+  webPreviewNavigationIds[id] = navigationId
+  if (!reusable) storedWebPreviews.value = [...storedWebPreviews.value, { id, url: normalized }]
+  else if (reusable.url !== normalized) {
+    storedWebPreviews.value = storedWebPreviews.value.map(entry => entry.id === id ? { id, url: normalized } : entry)
+  }
+  selectId(`web-preview:${id}`)
 }
 function newWebPreview(): void {
   if (!webPreviewAvailable || busy.value) return
@@ -184,6 +209,7 @@ async function closeView(view: MobileView): Promise<void> {
     else if (view.kind === "preview") previews.value = previews.value.filter(preview => preview.id !== view.id)
     else if (view.kind === "webPreview") {
       storedWebPreviews.value = storedWebPreviews.value.filter(entry => entry.id !== view.previewId)
+      delete webPreviewNavigationIds[view.previewId]
       visited.value.delete(view.id)
     }
   } catch (reason) { error.value = reason instanceof Error ? reason.message : String(reason) }
@@ -202,30 +228,48 @@ const { width: viewportWidth, height: viewportHeight } = useElementSize(viewport
 const reducedMotion = usePreferredReducedMotion()
 const surfaceMotion = reactive<Record<string, boolean>>({})
 const zooming = computed(() => views.value.some(view => surfaceMotion[view.id]))
+const settlingOverview = ref(false)
+const pagerMode = computed(() => !overviewOpen.value && !zooming.value && !settlingOverview.value)
 const scrollOrigin = ref(0)
+const scrollOriginX = ref(0)
 const cardWidth = computed(() => Math.max(0, (viewportWidth.value - 56) / 3))
 const cardScale = computed(() => viewportWidth.value > 0 ? cardWidth.value / viewportWidth.value : 1)
 const rowHeight = computed(() => viewportHeight.value * cardScale.value + 52)
 const gridHeight = computed(() => Math.ceil(views.value.length / 3) * rowHeight.value + 16)
 let overviewRevision = 0
 
+watch(zooming, (isZooming, wasZooming) => {
+  if (wasZooming && !isZooming && !overviewOpen.value && settlingOverview.value) {
+    settlingOverview.value = false
+  }
+})
+
 // Every live surface owns its spring. Reversing this transition only changes
 // the target, including while the overview has been scrolled.
 async function transitionOverview(open: boolean, selectedId = activeId.value): Promise<void> {
   const revision = ++overviewRevision
   const previousScroll = scroller.value?.scrollTop ?? 0
+  const previousScrollLeft = pagerMode.value ? (scroller.value?.scrollLeft ?? activeIndex.value * viewportWidth.value) : 0
   if (!open && document.activeElement && stage.value?.contains(document.activeElement)) {
     viewport.value?.parentElement?.querySelector<HTMLButtonElement>("[data-open-overview]")?.focus({ preventScroll: true })
   }
   activeId.value = selectedId
+  if (open) {
+    settlingOverview.value = false
+    if (previousScrollLeft) scrollOriginX.value -= previousScrollLeft
+  } else {
+    settlingOverview.value = reducedMotion.value !== "reduce"
+  }
   overviewOpen.value = open
   const nextScroll = open ? Math.floor(activeIndex.value / 3) * rowHeight.value : 0
   if (open) views.value.forEach((_, index) => reveal(index))
   await nextTick()
   if (revision !== overviewRevision || !scroller.value) return
+  scroller.value.scrollLeft = pagerMode.value ? activeIndex.value * viewportWidth.value : 0
   scroller.value.scrollTop = nextScroll
   // Use the browser-clamped scroll offset after the new layout is present.
   scrollOrigin.value += scroller.value.scrollTop - previousScroll
+  if (!open && !zooming.value) settlingOverview.value = false
 }
 function dismissOverview(): void {
   if (overviewOpen.value) {
@@ -233,11 +277,12 @@ function dismissOverview(): void {
     viewport.value?.parentElement?.querySelector<HTMLButtonElement>("[data-open-overview]")?.focus({ preventScroll: true })
   }
 }
-const { offset, dragging, settling } = useMobileViewportSwipe({
-  viewport,
+const { scrolling } = useMobileViewportSwipe({
+  scroller,
+  width: () => viewportWidth.value,
   index: () => activeIndex.value,
   count: () => views.value.length,
-  enabled: () => !overviewOpen.value && !zooming.value && !layout.sidebarOpen,
+  enabled: () => pagerMode.value && !layout.sidebarOpen,
   reducedMotion: () => reducedMotion.value === "reduce",
   select, reveal,
 })
@@ -249,21 +294,37 @@ const { offset, dragging, settling } = useMobileViewportSwipe({
       <WindowToolbar :history="false" />
       <h1 class="m-0 min-w-0 flex-1 truncate text-sm font-medium">{{ overviewOpen ? t('mobileViews.overview') : activeView.title }}</h1>
       <div :id="headerId" v-show="activeId === 'chat' && !overviewOpen" />
-      <UiButton variant="ghost" size="icon" :label="overviewOpen ? t('common.close') : t('mobileViews.overview')" :aria-expanded="overviewOpen" data-open-overview @click="toggleOverview"><component :is="overviewOpen ? X : Grid3x3" :size="16" :stroke-width="1.75" aria-hidden="true" /></UiButton>
+      <UiButton v-if="sessionId" variant="ghost" size="icon" :label="overviewOpen ? t('common.close') : t('mobileViews.overview')" :aria-expanded="overviewOpen" data-open-overview @click="toggleOverview"><component :is="overviewOpen ? X : Grid3x3" :size="16" :stroke-width="1.75" aria-hidden="true" /></UiButton>
     </header>
     <ErrorNotice v-if="error" :error="error" />
-    <div ref="viewport" data-mobile-viewport class="relative min-h-0 flex-1 overflow-hidden" :class="{ dragging: dragging || settling, zooming }">
-      <div ref="scroller" class="absolute inset-0 overscroll-contain" :class="overviewOpen ? 'overflow-x-hidden overflow-y-auto' : 'overflow-clip'" :data-view-overview="overviewOpen ? '' : undefined">
-        <div ref="stage" class="relative w-full" :style="{ height: `${overviewOpen ? gridHeight + (worktree || hasGithub || webPreviewAvailable ? 64 : 0) : viewportHeight}px`, transform: `translate3d(${offset}px, 0, 0)` }">
-          <MobileViewFrame v-for="(view, index) in views" :key="view.id" :data-mobile-view="view.id" :aria-hidden="!overviewOpen && view.id !== activeId" :title="view.title" :active="view.id === activeId" :preview="overviewOpen" :source-width="viewportWidth" :source-height="viewportHeight" :x="overviewOpen ? 16 + (index % 3) * (cardWidth + 12) : (index - activeIndex) * viewportWidth" :y="overviewOpen ? 48 + Math.floor(index / 3) * rowHeight : 0" :scale="overviewOpen ? cardScale : 1" :closable="view.kind === 'terminal' || view.kind === 'preview' || view.kind === 'github' || view.kind === 'webPreview'" :busy="busy" :direct="!overviewOpen && !zooming && (dragging || settling)" :scroll-origin="scrollOrigin" @motion="surfaceMotion[view.id] = $event" @select="select(index)" @close="closeView(view)">
+    <div ref="viewport" data-mobile-viewport class="relative min-h-0 flex-1 overflow-hidden" :class="{ dragging: scrolling, zooming }">
+      <div
+        ref="scroller"
+        data-mobile-pager
+        class="mobile-pager-scroller absolute inset-0 overscroll-contain"
+        :class="overviewOpen ? 'overflow-x-hidden overflow-y-auto' : pagerMode ? 'mobile-pager-native overflow-x-auto overflow-y-hidden' : 'overflow-clip'"
+        :data-view-overview="overviewOpen ? '' : undefined"
+      >
+        <div
+          ref="stage"
+          class="relative"
+          :style="{
+            width: pagerMode && viewportWidth > 0 ? `${views.length * viewportWidth}px` : '100%',
+            height: `${overviewOpen ? gridHeight + (worktree || hasGithub || webPreviewAvailable ? 64 : 0) : viewportHeight}px`,
+          }"
+        >
+          <div v-if="pagerMode" class="pointer-events-none absolute inset-0 flex" aria-hidden="true">
+            <div v-for="view in views" :key="view.id" class="mobile-snap-slot h-full shrink-0" :style="{ width: viewportWidth > 0 ? `${viewportWidth}px` : '100%' }" />
+          </div>
+          <MobileViewFrame v-for="(view, index) in views" :key="view.id" :data-mobile-view="view.id" :aria-hidden="!overviewOpen && view.id !== activeId" :title="view.title" :active="view.id === activeId" :preview="overviewOpen" :source-width="viewportWidth" :source-height="viewportHeight" :x="overviewOpen ? 16 + (index % 3) * (cardWidth + 12) : pagerMode ? index * viewportWidth : (index - activeIndex) * viewportWidth" :y="overviewOpen ? 48 + Math.floor(index / 3) * rowHeight : 0" :scale="overviewOpen ? cardScale : 1" :closable="view.kind === 'terminal' || view.kind === 'preview' || view.kind === 'github' || view.kind === 'webPreview'" :busy="busy" :direct="pagerMode" :scroll-origin="scrollOrigin" :scroll-origin-x="scrollOriginX" @motion="surfaceMotion[view.id] = $event" @select="select(index)" @close="closeView(view)">
             <template v-if="visited.has(view.id)">
               <SessionView v-if="view.kind === 'chat'" :session-id="sessionId" />
               <ChangesPanel v-else-if="view.kind === 'changes'" windowed standalone />
-              <GithubPanel v-else-if="view.kind === 'github'" :session-id="sessionId" @insert="selectId('chat')" />
-              <SessionDesktopPanel v-else-if="view.kind === 'desktops'" :session-id="sessionId" :active="activeId === view.id && !overviewOpen && !zooming && !layout.sidebarOpen" class="h-full" />
+              <GithubPanel v-else-if="sessionId && view.kind === 'github'" :session-id="sessionId" @insert="selectId('chat')" />
+              <SessionDesktopPanel v-else-if="sessionId && view.kind === 'desktops'" :session-id="sessionId" :active="activeId === view.id && !overviewOpen && !zooming && !layout.sidebarOpen" class="h-full" />
               <TerminalShellWindow v-else-if="view.kind === 'terminal'" :terminal-id="view.terminalId" @title="terminals.titles[view.terminalId] = truncateGeneratedTitle($event)" />
               <SessionPreviewWindow v-else-if="view.kind === 'preview'" :request="view.request" />
-              <SessionWebPreviewPanel v-else-if="view.kind === 'webPreview'" :session-id="sessionId" :initial-url="view.url" class="h-full" @change="updateWebPreviewUrl(view.previewId, $event)" />
+              <SessionWebPreviewPanel v-else-if="sessionId && view.kind === 'webPreview'" :session-id="sessionId" :initial-url="view.url" :navigation-id="webPreviewNavigationIds[view.previewId]" class="h-full" @change="updateWebPreviewUrl(view.previewId, $event)" />
             </template>
             <div v-else-if="view.kind === 'terminal'" data-unopened-terminal class="flex h-full flex-col items-center justify-center gap-6 px-8 text-center text-ui-text-muted">
               <SquareTerminal :size="80" :stroke-width="1.25" aria-hidden="true" />
@@ -288,3 +349,18 @@ const { offset, dragging, settling } = useMobileViewportSwipe({
     </div>
   </main>
 </template>
+
+<style scoped>
+.mobile-pager-native {
+  scroll-snap-type: x mandatory;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.mobile-pager-native::-webkit-scrollbar {
+  display: none;
+}
+.mobile-snap-slot {
+  scroll-snap-align: start;
+  scroll-snap-stop: always;
+}
+</style>

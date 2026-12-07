@@ -719,11 +719,11 @@ test("restart recovery reconciles stale active/busy Central summary against auth
       machineName: "Studio Mac",
       workspaces: [{
         id: workspaceId,
-        name: "deskfleet-sa",
+        name: "deskfleet-app",
         worktrees: [
-          { id: "wt-main", workspaceId, directories: [{ path: "/code/deskfleet-sa" }] },
-          { id: "wt-85", workspaceId, sessionId: archivedId, directories: [{ path: "/code/deskfleet-sa" }] },
-          { id: "wt-114", workspaceId, sessionId: siblingId, directories: [{ path: "/code/deskfleet-sa/wt-114" }] },
+          { id: "wt-main", workspaceId, directories: [{ path: "/code/deskfleet-app" }] },
+          { id: "wt-85", workspaceId, sessionId: archivedId, directories: [{ path: "/code/deskfleet-app" }] },
+          { id: "wt-114", workspaceId, sessionId: siblingId, directories: [{ path: "/code/deskfleet-app/wt-114" }] },
         ],
       }],
       sessions: [],
@@ -753,7 +753,7 @@ test("restart recovery reconciles stale active/busy Central summary against auth
     await flushPromises()
 
     const projectRow = () => wrapper.get(`[data-project-workspace="${workspaceId}"]`)
-    const toggleWorkers = () => projectRow().get('button[aria-label="Sessions in deskfleet-sa"]')
+    const toggleWorkers = () => projectRow().get('button[aria-label="Sessions in deskfleet-app"]')
 
     if (order === "history-first") {
       // First-render assertions BEFORE summaryGate resolves: archived 85 must never flash or spin,
@@ -1034,8 +1034,8 @@ test("older daemon fallback: WorkspaceAgentView snapshot reconciles already-arch
     machineName: "Studio Mac",
     workspaces: [{
       id: workspaceId,
-      name: "deskfleet-sa",
-      worktrees: [{ id: "wt-main", workspaceId, directories: [{ path: "/code/deskfleet-sa" }] }],
+      name: "deskfleet-app",
+      worktrees: [{ id: "wt-main", workspaceId, directories: [{ path: "/code/deskfleet-app" }] }],
     }],
     sessions: [],
     sessionIds: [archivedId],
@@ -1201,8 +1201,8 @@ test("reconciliation preserves archiving progress on active machine and isolates
     machineName: "Studio Mac",
     workspaces: [{
       id: workspaceId,
-      name: "deskfleet-sa",
-      worktrees: [{ id: "wt-main", workspaceId, directories: [{ path: "/code/deskfleet-sa" }] }],
+      name: "deskfleet-app",
+      worktrees: [{ id: "wt-main", workspaceId, directories: [{ path: "/code/deskfleet-app" }] }],
     }],
     sessions: [],
     sessionIds: [sharedSessionId],
@@ -1377,10 +1377,10 @@ test("cold-start and persistent summary failure: archived 85 never renders or sp
       machineName: "Studio Mac",
       workspaces: [{
         id: workspaceId,
-        name: "deskfleet-sa",
+        name: "deskfleet-app",
         worktrees: [
-          { id: "wt-main", workspaceId, directories: [{ path: "/code/deskfleet-sa" }] },
-          { id: "wt-114", workspaceId, sessionId: siblingId, directories: [{ path: "/code/deskfleet-sa/wt-114" }] },
+          { id: "wt-main", workspaceId, directories: [{ path: "/code/deskfleet-app" }] },
+          { id: "wt-114", workspaceId, sessionId: siblingId, directories: [{ path: "/code/deskfleet-app/wt-114" }] },
         ],
       }],
       sessions: [],
@@ -1414,7 +1414,7 @@ test("cold-start and persistent summary failure: archived 85 never renders or sp
     await flushPromises()
 
     const projectRow = () => wrapper.get(`[data-project-workspace="${workspaceId}"]`)
-    const toggleWorkers = () => projectRow().get('button[aria-label="Sessions in deskfleet-sa"]')
+    const toggleWorkers = () => projectRow().get('button[aria-label="Sessions in deskfleet-app"]')
 
     // 1) No active sibling + summary failing: collapsed project and Worker row must NOT spin on first render.
     expect(agents.views[archivedId]).toBeUndefined()
@@ -1527,8 +1527,8 @@ test("archive regression guard (snapshot entry): late seq-less legacy WorkspaceA
     machineName: "Studio Mac",
     workspaces: [{
       id: workspaceId,
-      name: "deskfleet-sa",
-      worktrees: [{ id: "wt-main", workspaceId, directories: [{ path: "/code/deskfleet-sa" }] }],
+      name: "deskfleet-app",
+      worktrees: [{ id: "wt-main", workspaceId, directories: [{ path: "/code/deskfleet-app" }] }],
     }],
     sessions: [],
     sessionIds: [sessionId],
@@ -1681,8 +1681,8 @@ test("archive regression guard (confirmArchive entry): late archive confirmation
       machineName: "Studio Mac",
       workspaces: [{
         id: workspaceId,
-        name: "deskfleet-sa",
-        worktrees: [{ id: "wt-main", workspaceId, directories: [{ path: "/code/deskfleet-sa" }] }],
+        name: "deskfleet-app",
+        worktrees: [{ id: "wt-main", workspaceId, directories: [{ path: "/code/deskfleet-app" }] }],
       }],
       sessions: [],
       sessionIds: [sessionId],
@@ -1799,10 +1799,10 @@ test("cold-start when Central rejects _deskfleet/session/list (400 unsupported m
         machineName: "Studio Mac",
         workspaces: [{
           id: workspaceId,
-          name: "deskfleet-sa",
+          name: "deskfleet-app",
           worktrees: [
-            { id: "wt-main", workspaceId, directories: [{ path: "/code/deskfleet-sa" }] },
-            { id: "wt-114", workspaceId, sessionId: siblingId, directories: [{ path: "/code/deskfleet-sa/wt-114" }] },
+            { id: "wt-main", workspaceId, directories: [{ path: "/code/deskfleet-app" }] },
+            { id: "wt-114", workspaceId, sessionId: siblingId, directories: [{ path: "/code/deskfleet-app/wt-114" }] },
           ],
         }],
         sessions: [],
@@ -1967,7 +1967,7 @@ test("cold-start when Central rejects _deskfleet/session/list (400 unsupported m
       await flushPromises()
 
       const projectRow = () => wrapper.get(`[data-project-workspace="${workspaceId}"]`)
-      const toggleWorkers = () => projectRow().get('button[aria-label="Sessions in deskfleet-sa"]')
+      const toggleWorkers = () => projectRow().get('button[aria-label="Sessions in deskfleet-app"]')
 
       // FIRST RENDER while summary is STILL delayed (summaryGate unresolved) OR failing:
       // 85 must be archived/hidden/idle and collapsed project must NOT spin when no sibling runs.

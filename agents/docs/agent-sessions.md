@@ -6,6 +6,9 @@ the direct local message channel used by Electron for its registered local machi
 This document owns the collaboration, persistence, and transport
 contract; [architecture](architecture.md) owns the resource hierarchy.
 
+The [Super Agent delegation contract](super-agent-delegation.md) describe
+proposed collaboration between Team coordinators and worker Sessions.
+
 The target [identity and billing requirements](identity-billing.md) add Team
 capacity admission and per-Session turn limits. These are planned capabilities;
 the current journal and execution behavior below are not proof of enforcement.
@@ -57,16 +60,22 @@ Workspace is selected and remembers the last choice on that device.
 ### Git automation policy
 
 Daemon Git preparation, inspection, watchers, file-reference discovery, branch
-discovery, and generated-checkout lifecycle share the daemon's `git/execution.ts`. Inherited
-`GIT_*` overrides are removed. Every invocation disables repository hooks and
-fsmonitor; diffs disable external commands and text conversion, and checkouts
-disable all discovered filter drivers. Only HTTPS, SSH, and local-file transports
-are allowed. Private remotes use trusted host system/global credentials and SSH
-configuration, never repository-selected credential or SSH helpers.
-Fetch does not recurse into submodules, whose remote targets have not been
-inspected. Policy preflight, submodule inspection, and the final command share
-the caller's timeout budget. Local `~` and `~user` remote paths use Git's own
-home expansion before inspecting their metadata.
+discovery, and generated-checkout lifecycle share the daemon's `git/execution.ts`
+and `git/client.ts`. Repository discovery, local/worktree config policy validation,
+index tracking/submodule reads, and `.gitignore` matching run in-process through
+pure-Rust `gix-*` sub-crates in `@deskfleet/native` without spawning preflight
+or `check-ignore` subprocesses. Status, diffs, refs, network operations, and
+worktree mutations remain on system Git so DeskFleet preserves single-engine
+parity across `reftable`, SHA-256, combined conflict diffs (`--cc`), and
+worktree writes. Inherited `GIT_*` overrides are removed. Every invocation
+disables repository hooks and fsmonitor; diffs disable external commands and
+text conversion, and checkouts disable all discovered filter drivers. Only HTTPS,
+SSH, and local-file transports are allowed. Private remotes use trusted host
+system/global credentials and SSH configuration, never repository-selected
+credential or SSH helpers. Fetch does not recurse into submodules, whose remote
+targets have not been inspected. Policy preflight and the final command share
+the caller's timeout budget. Local `~` and `~user` remote paths use Git's path
+interpolation rules before inspecting their metadata.
 
 Repository-local and enabled worktree config allow unrelated tool metadata and
 other unknown keys. The wrapper rejects known executable helpers, includes,
@@ -189,8 +198,10 @@ the resource details panel and retains the last Conversations destination within
 mounted machine scope. A fresh machine scope resets that destination to New session.
 Reading a Session opens its history without restoring it. The restore action confirms
 before restoring and opening the Session; failures retain the confirmation for retry.
-Each archived row also offers Delete, with a hold-to-confirm button. Deletion
-removes the Session from the list; failures remain in the dialog for retry.
+Each archived row offers Delete. Its confirmation dialog initially focuses Cancel.
+Pointer users hold Delete for 1.2 seconds. Keyboard and assistive technology users
+can activate the dialog's Delete button directly. Deletion removes the Session
+from the list. Failures remain in the dialog for retry.
 Rows keep Rename and Restore in the Session context menu, without Pin/Unpin. Offline
 history remains readable, while restoration and other daemon mutations require the machine
 online. The page shows loading, empty, and retry states for list reads.
@@ -588,7 +599,14 @@ the daemon reconciles those same receipts against durable Session outcomes.
 Every mutation has a client-generated UUID `operationId` and a daemon-assigned
 command ID. Its actor comes from the authenticated connection, never request
 parameters or `_meta`. The actor contains `kind`, optional `userId`, an optional
-qualified `sourceMachine`, and optional `deviceId`. Input authors and the people selecting
+qualified `sourceMachine`, and optional `deviceId`. For Session creation and
+prompt submission through local or remote MCP tools, the target daemon marks
+the actor with `via: "mcp"` for a regular Agent or `via: "super_agent_mcp"`
+for a Super Agent. The issuing Session determines this attribution. The
+Session's `createdBy` records the creator
+even when creation has no initial prompt. Each input records its own author,
+so a human and an Agent can send messages under the same account in one Session.
+Earlier records can lack provenance. Input authors and the people selecting
 those inputs for steering are recorded separately. Default backlog dispatch is
 a system action. The target machine is the daemon's catalog identity.
 
@@ -839,6 +857,8 @@ The textarea offers completions at the cursor for `@` files and Sessions, `$`
 skills, and `/` commands at the start of a message. Selected file, Session, and
 skill identities remain associated with their text and appear as removable
 reference chips. Editing a selected token turns it back into ordinary text.
+Enter used to confirm an input method candidate leaves the draft in the
+composer. A subsequent Enter can accept a completion or send the draft.
 References and attachments share prompt serialization before the durable input
 is submitted, including on new-Session creation.
 
@@ -1090,9 +1110,9 @@ browser's negotiated SCTP limit when lower for WebRTC). Chunks are not JSON
 boundaries.
 Readers reconstruct split JSON and Unicode; writers finish a message before
 starting another. A reconstructed message has a 32 MiB limit, advertised at
-initialization. Viewer queues and outstanding requests are bounded. Native
-backpressure is retried within a bounded send deadline; a stalled viewer detaches
-without blocking the provider or other clients. Reconnection reads SQLite again.
+initialization. Viewer queues and outstanding requests are bounded. Each viewer's
+writer awaits transport capacity independently of the provider and other viewers.
+Reconnection reads SQLite again.
 
 The receive loop dispatches requests concurrently instead of waiting for one
 request to finish before accepting approvals and cancellation. Authentication is
@@ -1105,13 +1125,16 @@ use discovery credentials as Team authorization. Main claims a one-use secret
 from a centrally authorized local grant bound to the selected server, Team,
 Machine, and catalog origin. The host routes the claim to that registration;
 the renderer never receives the secret.
-Each binary frame waits for the preload delivery acknowledgement before the
-next frame, retaining the existing five-second send deadline.
+Local binary frames share a bounded delivery window. The owning renderer's ACKs
+replenish that window as it processes incoming messages.
 
 The Agent channel collects outgoing NDJSON bytes until the next event-loop turn
 and packs queued messages into frames of at most 16 KiB. A frame may contain
 several messages or a fragment of one; decoding preserves their byte order.
-Backpressure retries retain the same frame, and closing cancels pending delivery.
+The writer continues in order when capacity returns. The client starts a
+60-second RPC response deadline after submitting the full request to the
+channel. A late reply expires only that request. A timed-out initialization
+requires a fresh channel for the next handshake.
 
 | Operation | Contract |
 | --- | --- |
@@ -1144,7 +1167,7 @@ Backpressure retries retain the same frame, and closing cancels pending delivery
 | `_deskfleet/command/get` | Read the receipt/outcome after response loss |
 | `_deskfleet/session/resume`, `/stop` | Explicit provider lifecycle operations; input submission also resumes |
 | `_deskfleet/session/archive`, `/restore` | Backend management operations; reclaim/recreate generated checkouts, preserve history, and require an online daemon |
-| `_deskfleet/session/delete` | Delete local Session records and owned resources, including retained worktree refs; the archived Sessions page requires hold confirmation |
+| `_deskfleet/session/delete` | Delete local Session records and owned resources, including retained worktree refs. The archived Sessions page prompts for confirmation. |
 | `_deskfleet/session/rename` | Rename an active or archived Session through management RPC or ACP; preserve execution and record the customized title |
 
 Conversation ACP notifications, including provider Session IDs, are carried in

@@ -5,20 +5,28 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, Message, define_class, msg_send};
-use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode, kCGColorSpaceSRGB};
+use objc2_core_foundation::CFString;
+use objc2_core_graphics::{
+    CGDisplayCopyDisplayMode, CGDisplayIsAsleep, CGDisplayMode, CGError, CGGetOnlineDisplayList,
+    kCGColorSpaceSRGB,
+};
 use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
 use objc2_core_video::{
-    CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetIOSurface,
-    CVPixelBufferGetWidth,
+    CVPixelBufferGetBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight,
+    CVPixelBufferGetIOSurface, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
 };
 use objc2_foundation::{NSArray, NSError, NSObjectProtocol};
+use objc2_io_kit::{
+    IOPMAssertionDeclareUserActivity, IOPMAssertionID, IOPMUserActiveType, kIOPMNullAssertionID,
+    kIOReturnSuccess,
+};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
     SCStreamDelegate, SCStreamOutput, SCStreamOutputType, SCWindow,
@@ -41,9 +49,130 @@ type SharedVideo = Arc<LatestFrame<Frame>>;
 /// Shared, closable sender handle for audio frames.
 type SharedAudioSender = Arc<Mutex<Option<mpsc::SyncSender<AudioFrame>>>>;
 
+/// Maximum time to wait for sleeping displays to become capturable after
+/// declaring remote user activity through IOKit Power Management.
+const DISPLAY_WAKE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Polling interval while waiting for woken displays to appear in
+/// `ScreenCaptureKit`.
+const DISPLAY_WAKE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Assertion name reported to IOKit Power Management (`<= 128` characters).
+const DISPLAY_WAKE_ACTIVITY_NAME: &str = "DeskFleet remote desktop capture";
+
+/// Headroom applied to `minimumFrameInterval` so the requested rate is reached.
+///
+/// `minimumFrameInterval` is a floor on the gap between delivered frames, not a
+/// target rate. ScreenCaptureKit aligns delivery to the display's own refresh
+/// ticks, so asking for exactly 1/fps makes any tick that lands even slightly
+/// early ineligible and the next eligible tick is a full refresh period later.
+/// At 60 fps on a 144 Hz display that quantizes delivery to ~18 ms (~54 fps);
+/// a smaller interval lets the scheduler pick the tick nearest each deadline.
+const FRAME_INTERVAL_HEADROOM: f64 = 1.25;
+
+/// Lower the `minimumFrameInterval` floor so the configured rate is attainable.
+///
+/// The caller still paces encoding; this only removes the quantization floor.
+fn requested_frame_rate(fps: f64) -> f64 {
+    if fps.is_finite() && fps > 0.0 {
+        fps * FRAME_INTERVAL_HEADROOM
+    } else {
+        fps
+    }
+}
+
+/// Process-wide assertion ID passed back to `IOPMAssertionDeclareUserActivity`
+/// so repeated display-wake probes reuse one `UserIsActive` assertion in
+/// `powerd` rather than accumulating entries.
+static WAKE_ACTIVITY_ASSERTION: Mutex<IOPMAssertionID> = Mutex::new(kIOPMNullAssertionID);
+
 /// List available displays by synchronously querying `SCShareableContent`.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+///
+/// When macOS has put all online displays to sleep, `SCShareableContent`
+/// returns an empty list even though displays are attached. In that case,
+/// declare remote user activity via IOKit Power Management so the display wakes
+/// and becomes capturable for remote desktop discovery and connection.
 pub fn displays() -> Result<Vec<Display>, CaptureError> {
+    let displays = query_sc_displays()?;
+    if !displays.is_empty() || !has_asleep_online_display() {
+        return Ok(displays);
+    }
+    wake_asleep_displays_and_query(
+        DISPLAY_WAKE_TIMEOUT,
+        DISPLAY_WAKE_POLL_INTERVAL,
+        declare_display_wake,
+        query_sc_displays,
+    )
+}
+
+fn has_asleep_online_display() -> bool {
+    let mut count = 0u32;
+    // SAFETY: Passing a null display buffer queries the online display count.
+    let status = unsafe { CGGetOnlineDisplayList(0, std::ptr::null_mut(), &raw mut count) };
+    if status != CGError::Success || count == 0 {
+        return false;
+    }
+    let mut ids = vec![0u32; count as usize];
+    let mut actual = 0u32;
+    // SAFETY: `ids` has capacity for `count` display IDs and `actual` is a valid out pointer.
+    let status = unsafe { CGGetOnlineDisplayList(count, ids.as_mut_ptr(), &raw mut actual) };
+    status == CGError::Success
+        && ids[..actual as usize]
+            .iter()
+            .any(|&id| CGDisplayIsAsleep(id))
+}
+
+fn declare_display_wake() -> bool {
+    let name = CFString::from_static_str(DISPLAY_WAKE_ACTIVITY_NAME);
+    let mut assertion_id = WAKE_ACTIVITY_ASSERTION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // SAFETY: `name` is a valid non-null `CFString` reference and `assertion_id`
+    // is a valid, aligned writable pointer to an initialized `IOPMAssertionID`.
+    let status = unsafe {
+        IOPMAssertionDeclareUserActivity(
+            Some(&name),
+            IOPMUserActiveType::Remote,
+            std::ptr::from_mut(&mut *assertion_id),
+        )
+    };
+    if status == kIOReturnSuccess {
+        true
+    } else {
+        *assertion_id = kIOPMNullAssertionID;
+        tracing::warn!(
+            status,
+            "failed to declare remote user activity for display wake"
+        );
+        false
+    }
+}
+
+fn wake_asleep_displays_and_query(
+    timeout: Duration,
+    poll_interval: Duration,
+    declare_wake: impl FnOnce() -> bool,
+    mut query: impl FnMut() -> Result<Vec<Display>, CaptureError>,
+) -> Result<Vec<Display>, CaptureError> {
+    if !declare_wake() {
+        return Ok(Vec::new());
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        let displays = query()?;
+        if !displays.is_empty() {
+            return Ok(displays);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(Vec::new());
+        }
+        std::thread::sleep(remaining.min(poll_interval));
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn query_sc_displays() -> Result<Vec<Display>, CaptureError> {
     let (tx, rx) = mpsc::channel::<Result<Vec<Display>, CaptureError>>();
 
     let handler = RcBlock::new(
@@ -179,13 +308,24 @@ fn frame_from_sample_buffer(sample_buffer: &CMSampleBuffer) -> Option<Frame> {
     // SAFETY: ScreenCaptureKit supplies a valid sample buffer for this callback.
     let pixel_buffer = unsafe { sample_buffer.image_buffer()? };
 
-    // SAFETY: The retained pixel buffer is BGRA as configured on SCStream.
+    // SAFETY: The retained pixel buffer carries the format configured on SCStream.
     unsafe {
         let io_surface = CVPixelBufferGetIOSurface(Some(&*pixel_buffer))?;
 
         let width = CVPixelBufferGetWidth(&pixel_buffer);
         let height = CVPixelBufferGetHeight(&pixel_buffer);
-        let stride = CVPixelBufferGetBytesPerRow(&pixel_buffer);
+        // Report the format the buffer actually carries rather than the request,
+        // and read planar strides from plane 0: the non-planar accessor returns 0.
+        let (pixel_format, stride) = match CVPixelBufferGetPixelFormatType(&pixel_buffer) {
+            0x3432_3066 | 0x3432_3076 => (
+                PixelFormat::Nv12,
+                CVPixelBufferGetBytesPerRowOfPlane(&pixel_buffer, 0),
+            ),
+            _ => (
+                PixelFormat::Bgra8,
+                CVPixelBufferGetBytesPerRow(&pixel_buffer),
+            ),
+        };
 
         let pts: CMTime = sample_buffer.presentation_time_stamp();
         let timestamp_ns = timestamp_ns(pts);
@@ -201,7 +341,7 @@ fn frame_from_sample_buffer(sample_buffer: &CMSampleBuffer) -> Option<Frame> {
             width as u32,
             height as u32,
             stride as u32,
-            PixelFormat::Bgra8,
+            pixel_format,
             timestamp_ns,
             surface,
         ))
@@ -256,8 +396,9 @@ impl MacOSStream {
             // CMTime instead of truncating to integer timescales.
             const CM_TIME_TIMESCALE: i32 = 1_000_000;
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let frame_interval_value =
-                ((f64::from(CM_TIME_TIMESCALE)) / config.fps.max(1.0)).round() as i64;
+            let frame_interval_value = ((f64::from(CM_TIME_TIMESCALE))
+                / requested_frame_rate(config.fps).max(1.0))
+            .round() as i64;
             c.setMinimumFrameInterval(CMTime {
                 value: frame_interval_value.max(1),
                 timescale: CM_TIME_TIMESCALE,
@@ -265,7 +406,11 @@ impl MacOSStream {
                 epoch: 0,
             });
             c.setShowsCursor(config.show_cursor);
-            c.setPixelFormat(0x4247_5241); // kCVPixelFormatType_32BGRA
+            c.setPixelFormat(match config.pixel_format {
+                PixelFormat::Bgra8 => 0x4247_5241, // kCVPixelFormatType_32BGRA
+                // kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                PixelFormat::Nv12 => 0x3432_3066,
+            });
             c.setColorSpaceName(kCGColorSpaceSRGB);
 
             // Enable audio capture if requested.
@@ -553,8 +698,46 @@ fn timestamp_ns(time: CMTime) -> u64 {
 }
 
 #[cfg(test)]
-mod timestamp_tests {
+mod tests {
     use super::*;
+
+    fn sample_display() -> Display {
+        Display {
+            id: 1,
+            name: None,
+            display_number: None,
+            width: 1920,
+            height: 1200,
+            refresh_rate_hz: 60.0,
+        }
+    }
+
+    /// `minimumFrameInterval` is a floor, so requesting exactly 1/fps loses any
+    /// refresh tick that lands early and quantizes delivery to a lower rate.
+    #[test]
+    fn frame_interval_floor_leaves_room_to_reach_the_requested_rate() {
+        for fps in [30.0, 60.0, 59.94, 144.0] {
+            let requested = requested_frame_rate(fps);
+            assert!(
+                requested > fps,
+                "{fps} fps needs a shorter interval than its own period"
+            );
+            // Enough slack to clear a 144 Hz tick boundary at 60 fps, without
+            // asking for so many frames that capture wastes work.
+            assert!(requested <= fps * 1.5, "{fps} fps asked for {requested}");
+        }
+    }
+
+    #[test]
+    fn invalid_frame_rates_are_left_for_configuration_validation() {
+        for fps in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let requested = requested_frame_rate(fps);
+            assert!(
+                requested.is_nan() == fps.is_nan() && (fps.is_nan() || requested == fps),
+                "{fps} must pass through unchanged"
+            );
+        }
+    }
 
     #[test]
     fn nanosecond_timebase_does_not_wrap_after_seconds() {
@@ -565,5 +748,61 @@ mod timestamp_tests {
             epoch: 0,
         };
         assert_eq!(timestamp_ns(time), 60_000_000_000);
+    }
+
+    #[test]
+    fn wake_asleep_displays_polls_until_ready_and_propagates_errors() {
+        let mut queries = 0usize;
+        let displays = wake_asleep_displays_and_query(
+            Duration::from_millis(200),
+            Duration::from_millis(1),
+            || true,
+            || {
+                queries += 1;
+                Ok(if queries < 2 {
+                    Vec::new()
+                } else {
+                    vec![sample_display()]
+                })
+            },
+        )
+        .expect("wake query succeeds");
+        assert_eq!(displays.len(), 1);
+        assert_eq!(queries, 2);
+
+        let err = wake_asleep_displays_and_query(
+            Duration::from_millis(50),
+            Duration::from_millis(1),
+            || true,
+            || Err(CaptureError::Platform("permission denied".into())),
+        )
+        .expect_err("query error propagates");
+        assert!(matches!(err, CaptureError::Platform(msg) if msg == "permission denied"));
+    }
+
+    #[test]
+    fn wake_asleep_displays_returns_empty_on_failed_wake_or_timeout() {
+        let mut queries = 0usize;
+        let failed = wake_asleep_displays_and_query(
+            Duration::from_millis(50),
+            Duration::from_millis(1),
+            || false,
+            || {
+                queries += 1;
+                Ok(vec![sample_display()])
+            },
+        )
+        .expect("failed wake returns empty");
+        assert!(failed.is_empty());
+        assert_eq!(queries, 0);
+
+        let timed_out = wake_asleep_displays_and_query(
+            Duration::from_millis(5),
+            Duration::from_millis(1),
+            || true,
+            || Ok(Vec::new()),
+        )
+        .expect("timeout returns empty");
+        assert!(timed_out.is_empty());
     }
 }

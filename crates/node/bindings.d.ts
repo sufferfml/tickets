@@ -31,14 +31,26 @@ export declare class NativeCatalog {
   agentList(): Promise<string>
   agentSession(sessionId: string): Promise<string>
   agentSnapshot(sessionId: string): Promise<string>
+  agentSnapshots(sessionIds: Array<string>): Promise<string>
+  agentRecoveryIds(): Promise<string>
+  agentCreationActors(sessionIds: Array<string>): Promise<string>
   agentHistory(sessionId: string, afterSeq: string, limit: number): Promise<string>
   agentCommand(operationId: string): Promise<string>
   agentAdmissionDeleted(operationId: string): Promise<boolean>
   agentCommands(sessionId: string): Promise<string>
+  agentHistoryPages(cursors: string): Promise<string>
+  agentHistoryCaptures(cursors: string): Promise<string>
   agentCommandsSince(sessionId: string, afterRevision: string): Promise<string>
   agentCommit(transaction: string): Promise<string>
   agentCreateSession(request: string): Promise<string>
   close(): Promise<void>
+}
+
+export declare class NativeCredentialPipe {
+  connect(): Promise<void>
+  read(): Promise<Buffer>
+  write(bytes: Buffer): Promise<void>
+  close(): void
 }
 
 export declare class NativePeer {
@@ -51,7 +63,8 @@ export declare class NativePeer {
   enablePortForwarding(expiresAtMs: number): Promise<void>
   /** Bind a loopback TCP listener and prepare its channel before creating an offer. */
   listenPortForward(localPort: number, targetHost: string, targetPort: number): Promise<number>
-  sendData(label: string, data: Buffer): Promise<void>
+  /** Ordered writers can wait for send capacity. Other callers receive backpressure immediately. */
+  sendData(label: string, data: Buffer, waitForCapacity?: boolean | undefined | null): Promise<void>
   sendText(label: string, text: string): Promise<void>
   /** Consume events from one daemon loop. Resolves with null after close. */
   nextEvent(): Promise<PeerEvent | null>
@@ -154,6 +167,8 @@ export declare function checkScreenCaptureAccess(): Promise<boolean | null>
 /** Cancel pending Linux authorization and close shared resources on daemon shutdown. */
 export declare function closeLinuxDesktopAccess(): Promise<void>
 
+export declare function createCredentialPipe(name: string, first: boolean): Promise<NativeCredentialPipe>
+
 /** Create a transport without accessing a display or initializing an encoder. */
 export declare function createPeer(config: PeerConfig): Promise<NativePeer>
 
@@ -161,10 +176,14 @@ export declare function createSpeech(sessionId: string, locale: string): Promise
 
 export declare function createTerminal(config: TerminalConfig): Promise<NativeTerminal>
 
+/** Probe whether the active `self` desktop backend carries system audio. */
+export declare function desktopAudioSupported(): Promise<boolean>
+
 export interface DesktopConfig {
   displayId: number
   /** Enable mouse and keyboard input for this display after authorization. */
   control?: boolean
+  forceCodec?: boolean
   fps?: number
   /** Adaptive bitrate ceiling in bits/sec (default 8_000_000). */
   bitrateBps?: number
@@ -184,6 +203,47 @@ export interface DisplayInfo {
   width: number
   height: number
   refreshRateHz: number
+}
+
+export interface GitBranchConfig {
+  name: string
+  remote?: string
+  pushRemote?: string
+  merge?: string
+}
+
+export declare function gitExpandUserPath(raw: string): Promise<string>
+
+export declare function gitIgnoredPaths(root: string, paths: Array<string>): Promise<Array<string>>
+
+export declare function gitInspectPolicy(path: string, gitDirOnly?: boolean | undefined | null): Promise<GitPolicyPreflight>
+
+export interface GitPolicyPreflight {
+  workdir?: string
+  gitDirectory: string
+  commonDirectory: string
+  disabledFilters: Array<string>
+  remotes: Array<GitRemote>
+  refStorage: string
+  headRef?: string
+  remotePushDefault?: string
+  pushDefault?: string
+  branchConfigs: Array<GitBranchConfig>
+}
+
+export interface GitRemote {
+  name: string
+  url?: string
+  pushUrl?: string
+}
+
+export declare function gitWatchState(root: string): Promise<GitWatchState | null>
+
+export interface GitWatchState {
+  metadata: Array<string>
+  tracked: Array<string>
+  submodules: Array<string>
+  excludesFile?: string
 }
 
 export interface IceCandidate {
@@ -293,7 +353,7 @@ export interface PeerEvent {
   data?: Buffer
   isString?: boolean
   error?: string
-  /** `"encoder"` when the viewer may negotiate the next codec. Absent for every other failure. */
+  /** A codec fallback reason when the viewer should replace the peer. */
   reason?: string
 }
 
@@ -425,7 +485,9 @@ export interface TerminalEvent {
 /** Discover IPv4 NAT behavior using a configured RFC 5780 STUN host:port. */
 export declare function testNat(server: string): Promise<NatTestResult>
 
-export type VideoCodec = 'h264' | 'h265' | 'av1'
+export type VideoCodec = 'h264' | 'h265' | 'av1' | 'pyrowave'
 
 /** Wait for Linux authorization changes; X11 has no retained Portal grant. */
 export declare function waitLinuxDesktopAccessChange(seen: number): Promise<number | null>
+
+export declare function windowsAskpassLauncher(): Buffer

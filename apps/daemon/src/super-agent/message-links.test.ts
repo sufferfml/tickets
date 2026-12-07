@@ -171,7 +171,7 @@ function createFixture() {
     agents: workers,
     store,
     authorize: async a => a,
-    workspaces: async () => [{ id: workspaceId, name: "DeskFleet SA", roots: ["/tmp/nonexistent-root"] }],
+    workspaces: async () => [{ id: workspaceId, name: "DeskFleet Workspace", roots: ["/tmp/nonexistent-root"] }],
     providers: () => [{ id: "codex", name: "Codex" }],
     ensureDefaultWorkspace: async () => workspaceId,
     coordinatorOptions: async () => ({ models: [], defaultReasoningEfforts: [] }),

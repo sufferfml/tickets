@@ -29,7 +29,8 @@ import { computed, inject, onBeforeUnmount, provide, reactive, ref, useId } from
 import { useI18n } from "vue-i18n"
 import { agentResourceContextKey, type AgentResourceContext } from "../../services/agent-resources.ts"
 import { agentMarkdownParseOptions, createAgentMarkdownParser } from "../../services/agent-markdown.ts"
-import { previewKindFromMime } from "../../services/preview.ts"
+import { conversationEntryIdKey, previewKindFromMime } from "../../services/preview.ts"
+import { sessionLoopbackLinkKey } from "../../services/web-preview.ts"
 import { usePreviewActions } from "../../stores/previews.ts"
 import { markdownHostKey, type LoadedImage } from "./markdown/context.ts"
 import AgentResourceViewer from "./AgentResourceViewer.vue"
@@ -42,7 +43,9 @@ const parseMarkdown = createAgentMarkdownParser(useId())
 const nodes = computed(() => parseMarkdown(props.text, props.final ?? true))
 const { t } = useI18n()
 const { openResourceFromAction } = usePreviewActions()
+const injectedEntryId = inject(conversationEntryIdKey, computed(() => undefined))
 const context = inject(agentResourceContextKey, computed(() => undefined))
+const openLoopbackLink = inject(sessionLoopbackLinkKey, undefined)
 const error = ref<string>()
 const resource = ref<FileResourceRequest>()
 const files = computed(() => props.api ?? client.files)
@@ -159,12 +162,15 @@ async function click(event: MouseEvent): Promise<void> {
     return
   }
   const link = target?.closest<HTMLAnchorElement>("a[data-resource-link]")
-  if (!link) return
+  if (!link) {
+    if (event.button === 0) interceptLoopback(event, target)
+    return
+  }
   event.preventDefault()
   if (!files.value || !context.value) { error.value = t("files.resourceUnavailable"); return }
   error.value = undefined
   const uri = link.dataset.resourceLink!
-  const entryId = link.closest<HTMLElement>("[data-conversation-entry]")?.dataset.conversationEntry
+  const entryId = injectedEntryId.value
   const nextResource = resourceRequest(context.value, uri)
   const rawName = uri.replace(/[?#].*$/u, "").split(/[\\/]/u).filter(Boolean).at(-1)
   let fileName = rawName
@@ -183,6 +189,11 @@ async function click(event: MouseEvent): Promise<void> {
   resource.value = nextResource
 }
 
+function interceptLoopback(event: MouseEvent, target: EventTarget | null): void {
+  const href = (target instanceof Element ? target : null)?.closest<HTMLAnchorElement>("a[href]:not([data-resource-link])")?.getAttribute("href")
+  if (href && openLoopbackLink?.(href)) event.preventDefault()
+}
+
 onBeforeUnmount(() => {
   disposed = true
   for (const uri of images.keys()) release(uri)
@@ -191,7 +202,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div>
-    <div class="ui-markdown" data-reading-surface @click="click">
+    <div class="ui-markdown" data-reading-surface @click="click" @auxclick="$event.button === 1 && interceptLoopback($event, $event.target)">
       <!-- Chat updates already arrive incrementally; do not queue another delayed reveal. -->
       <MarkdownRender
         :nodes="nodes"

@@ -1,10 +1,10 @@
 import type { RelayDeniedReason } from "./relay.ts"
 import type { PeerTelemetryEvent } from "./peer-telemetry.ts"
 import type { ProviderDisplaySnapshot } from "./providers.ts"
-import type { BillingInterval, BillingPlan, CreditRates, HostedPlan, PlanQuota, TeamBilling, AdminTeamBillingPage, AdminTeamBillingQuery } from "./billing.ts"
+import type { BillingInterval, BillingPlan, CreditRates, HostedPlan, PlanQuota, TeamBilling, TrialSettings, AdminTeamBillingPage, AdminTeamBillingQuery } from "./billing.ts"
 import type { AccountDeletionRequestPage, AccountDeletionRequestQuery } from "./account-deletion.ts"
 import type { AiUsageQuery, TeamAiUsage, TeamAiUsageSessions } from "./ai-usage.ts"
-import type { RegisterSuperAgentMachineSessionInput, SuperAgentConfig, SuperAgentConfigUpdate, SuperAgentHistory, SuperAgentMessageContent, SuperAgentSession, SuperAgentUsage } from "./super-agent.ts"
+import type { RegisterSuperAgentMachineSessionInput, SuperAgentConclusion, SuperAgentConfig, SuperAgentConfigUpdate, SuperAgentHistory, SuperAgentMessageContent, SuperAgentSession, SuperAgentUsage } from "./super-agent.ts"
 import type { SiteUsagePeriod, SiteUsageTrends } from "./site-usage.ts"
 import type { ScheduleSnapshot, SearchPage, SearchQuery } from "./search.ts"
 import type { CatalogSnapshot } from "./catalog.ts"
@@ -84,6 +84,8 @@ export type AdminPlanQuota = PlanQuota & { plan: BillingPlan }
 export interface SiteAdministrationApi {
   creditRates(): Promise<CreditRates>
   updateCreditRates(rates: CreditRates): Promise<CreditRates>
+  trialSettings(): Promise<TrialSettings>
+  updateTrialSettings(settings: TrialSettings): Promise<TrialSettings>
   planQuotas(): Promise<AdminPlanQuota[]>
   updatePlanQuota(plan: HostedPlan, limits: PlanQuota): Promise<AdminPlanQuota>
   usageTrends(period: SiteUsagePeriod): Promise<SiteUsageTrends>
@@ -116,6 +118,10 @@ export interface CentralApi {
   superAgentConfig(teamId: string): Promise<SuperAgentConfig>
   updateSuperAgentConfig(teamId: string, config: SuperAgentConfigUpdate): Promise<SuperAgentConfig>
   superAgentSessions(teamId: string): Promise<SuperAgentSession[]>
+  superAgentConclusions(teamId: string, sessionId: string, machineId?: string): Promise<SuperAgentConclusion[]>
+  archiveSuperAgentSession(teamId: string, sessionId: string): Promise<void>
+  restoreSuperAgentSession(teamId: string, sessionId: string): Promise<void>
+  deleteSuperAgentSession(teamId: string, sessionId: string): Promise<void>
   registerSuperAgentMachineSession(teamId: string, session: RegisterSuperAgentMachineSessionInput): Promise<SuperAgentSession>
   superAgentUsage(teamId: string): Promise<SuperAgentUsage>
   createSuperAgentSession(teamId: string, operationId: string, message?: SuperAgentMessageContent): Promise<{ sessionId: string; deliveryId?: string }>

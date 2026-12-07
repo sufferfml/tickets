@@ -86,13 +86,14 @@ export interface SuperRoom {
   automationRuns?: AutomationDeliveryRun[]
 }
 export interface DispatchIntent {
+  objectiveVersion?: number
   adhdEnabled?: boolean
   automationDispatch?: boolean
   workerSelection?: SuperWorkerSelection
-  /** Explicit read-only investigation authority preserved across creation and retries. */
-  readOnly?: boolean
   /** True when this room explicitly cleared permission mode back to the provider's native default. */
   explicitWorkerModeReset?: boolean
+  /** Explicit read-only investigation authority preserved across creation and retries. */
+  readOnly?: boolean
   id: string
   roomId: SuperWorkspaceId
   messageId: string
@@ -104,11 +105,13 @@ export interface DispatchIntent {
   commandName?: string
   skills?: ComposerSkillReference[]
   references?: ComposerReference[]
+  attachmentIndices?: number[]
   attachmentKeys?: string[]
   provider: string
   sessionId?: string
   workspaceId?: string
   context?: "directory" | "worktree"
+  baseBranch?: string
   turnId?: string
   inputId?: string
   deliveredTurnId?: string
@@ -271,6 +274,13 @@ export function publicRoom(room: SuperRoom, coordinator: SuperCoordinator | unde
     ? resolveRoomTicketAccentSlots(room.tickets, room.recentAccentSlots ?? [])
     : undefined
   const messageTicketLinks = resolveRoomMessageLinks(room)
+  const objectiveByBranch = new Map(room.tickets.filter(t => t.objectiveId).map(t => [t.id, t.objectiveId!]))
+  if (objectiveByBranch.size) {
+    for (const message of room.messages) {
+      const parent = message.ticketId && objectiveByBranch.get(message.ticketId)
+      if (parent) messageTicketLinks[message.id] = [...new Set([parent, ...messageTicketLinks[message.id] ?? []])]
+    }
+  }
   const explicitLinks = room.messageLinks
   const hasExplicitLink = (id: string) => !!explicitLinks && Object.prototype.hasOwnProperty.call(explicitLinks, id)
   const markerKey = (messageId: string, ticketId: string) => JSON.stringify([messageId, ticketId])
@@ -310,7 +320,7 @@ export function publicRoom(room: SuperRoom, coordinator: SuperCoordinator | unde
       }
       return message
     }),
-    tickets: room.tickets.map(({ executionWorkspaceId, acceptanceMessageId, lastEventSeq, lastDeliveredSeq, output, turnOutput, accentCounted, backlogRequestId, lastRetryOperationId, lastResumeDecisionOpId, lastArchiveOperationId, ...ticket }) => {
+    tickets: room.tickets.filter(ticket => !ticket.objectiveId).map(({ executionWorkspaceId, acceptanceMessageId, lastEventSeq, lastDeliveredSeq, output, turnOutput, accentCounted, backlogRequestId, lastRetryOperationId, lastResumeDecisionOpId, lastArchiveOperationId, ...ticket }) => {
       const slot = isValidAccentSlot(ticket.accentSlot) ? ticket.accentSlot : resolvedLegacySlots?.get(ticket.id)
       const ticketIntents = intents.filter(intent => intent.roomId === room.workspaceId && intent.ticketId === ticket.id)
       const latestRetryable = latestRetryableDispatchIntent(ticket, ticketIntents)

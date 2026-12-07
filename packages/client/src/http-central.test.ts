@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi, type Mock } from "vitest"
-import { APP_FOREGROUND_EVENT } from "./app-foreground.ts"
+import { APP_BACKGROUND_EVENT, APP_FOREGROUND_EVENT } from "./app-foreground.ts"
 import { HttpCentralClient, HttpError } from "./http-central.ts"
 import { CentralRequestError, serializeCentralRequestError } from "./request-diagnostics.ts"
 import type { DeskfleetDesktopApi } from "./desktop-api.ts"
@@ -98,6 +98,32 @@ test("sends Team-scoped Super Agent operations and preserves caller-supplied ret
   await expectRequest(f.fetch, 4, root + "/sessions", { method: "POST", body: JSON.stringify({ operationId: "create-op" }) })
   await expectRequest(f.fetch, 5, root + "/sessions/session%2F1/messages", { method: "POST", body: JSON.stringify({ operationId: "send-op", message: "hello" }) })
   await expectRequest(f.fetch, 6, root + "/sessions/session%2F1/cancel", { method: "POST", body: JSON.stringify({ turnId: "turn/1" }) })
+})
+
+test("reads published conclusions from the addressed hosted or BYOA conversation", async () => {
+  const f = setup()
+  const url = "https://fleet.example/api/teams/team%2F1/super-agent/sessions/session%2F1/conclusions"
+  const rows = [{ objectiveId: "objective", revision: 2, conclusion: "Verified", acceptedAt: 123, evidence: [] }]
+  f.responses.push(rows, rows)
+  expect(await f.client.superAgentConclusions("team/1", "session/1")).toEqual(rows)
+  expect(await f.client.superAgentConclusions("team/1", "session/1", "machine/7")).toEqual(rows)
+  await expectRequest(f.fetch, 1, url, { method: "GET" })
+  await expectRequest(f.fetch, 2, url + "?machineId=machine%2F7", { method: "GET" })
+})
+
+test("routes hosted lifecycle commands to the selected Team and Session", async () => {
+  const f = setup()
+  f.fetch.mockImplementation(async input => {
+    captureBody(input)
+    return new Response(null, { status: 204 })
+  })
+  const path = "https://fleet.example/api/teams/team%2F1/super-agent/sessions/session%2F1"
+  await f.client.archiveSuperAgentSession("team/1", "session/1")
+  await f.client.restoreSuperAgentSession("team/1", "session/1")
+  await f.client.deleteSuperAgentSession("team/1", "session/1")
+  await expectRequest(f.fetch, 1, path + "/archive", { method: "POST" })
+  await expectRequest(f.fetch, 2, path + "/restore", { method: "POST" })
+  await expectRequest(f.fetch, 3, path, { method: "DELETE" })
 })
 
 test("reads and updates Team Super Agent configuration and registers BYOA machine sessions", async () => {
@@ -621,6 +647,130 @@ test("signing out notifies account-owned connections and retains the configured 
   expect(f.persist).toHaveBeenCalledExactlyOnceWith({ serverUrl: "https://fleet.example" })
 })
 
+test("a status response from before logout cannot restore the account or site administrator flag", async () => {
+  const f = setup()
+  const delayed = Promise.withResolvers<Response>()
+  f.fetch.mockReturnValueOnce(delayed.promise)
+  const previous = f.client.status()
+  await vi.waitFor(() => expect(f.fetch).toHaveBeenCalledOnce())
+  await f.client.logout()
+  delayed.resolve(Response.json({ user: { id: "old", name: "Former account" }, siteAdmin: true }))
+  expect(await previous).toEqual({ serverUrl: "https://fleet.example", user: undefined, siteAdmin: false })
+  expect(f.persist).toHaveBeenCalledExactlyOnceWith({ serverUrl: "https://fleet.example" })
+  expect(f.sockets).toHaveLength(0)
+  expect(await f.client.status()).toEqual({ serverUrl: "https://fleet.example", user: undefined, siteAdmin: false })
+})
+
+test("a late unauthorized status and open callback cannot affect the replacement login", async () => {
+  const f = setup()
+  f.client.onEvent(() => {})
+  const oldSocket = f.sockets[0]!
+  const delayed = Promise.withResolvers<Response>()
+  f.fetch.mockReturnValueOnce(delayed.promise)
+  const previous = f.client.status()
+  await vi.waitFor(() => expect(f.fetch).toHaveBeenCalledOnce())
+  const user = { id: "new", name: "New account" }
+  f.responses.push({ token: "replacement", user })
+  const stored = Promise.withResolvers<void>()
+  f.persist.mockReturnValueOnce(stored.promise)
+  const replacement = f.client.exchange("code", "verifier")
+  await vi.waitFor(() => expect(f.persist).toHaveBeenCalledOnce())
+  delayed.resolve(new Response("{}", { status: 401 }))
+  // Let the expired read settle while the replacement credential is still being stored.
+  await new Promise(resolve => setTimeout(resolve, 0))
+  expect(f.persist).toHaveBeenCalledTimes(1)
+  stored.resolve()
+  await replacement
+  oldSocket.onopen?.()
+  expect(oldSocket.send).not.toHaveBeenCalled()
+  expect((await previous).user).toEqual(user)
+  expect(f.sockets[1]!.close).not.toHaveBeenCalled()
+  expect(f.persist).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ token: "replacement" }))
+  f.responses.push([])
+  await f.client.teams()
+  await expectRequest(f.fetch, 3, "https://fleet.example/api/teams", { headers: { Authorization: "Bearer replacement" } })
+})
+
+test.each(["logout", "expired status"] as const)("a new exchange persists after an older %s has started clearing credentials", async action => {
+  const f = setup()
+  const stored = Promise.withResolvers<void>()
+  f.persist.mockReturnValueOnce(stored.promise)
+  f.fetch.mockResolvedValueOnce(action === "logout" ? new Response(null, { status: 204 }) : new Response("{}", { status: 401 }))
+  const clearing = action === "logout" ? f.client.logout() : f.client.status()
+  await vi.waitFor(() => expect(f.persist).toHaveBeenCalledWith({ serverUrl: "https://fleet.example" }))
+
+  const response = Promise.withResolvers<Response>()
+  f.fetch.mockReturnValueOnce(response.promise)
+  const replacement = f.client.exchange("code", "verifier")
+  stored.resolve()
+  await clearing
+  const user = { id: "new", name: "New account" }
+  response.resolve(Response.json({ token: "replacement", user }))
+  await replacement
+
+  expect(f.persist).toHaveBeenLastCalledWith({ serverUrl: "https://fleet.example", token: "replacement", user })
+  f.responses.push([])
+  await f.client.teams()
+  await expectRequest(f.fetch, 3, "https://fleet.example/api/teams", { headers: { Authorization: "Bearer replacement" } })
+})
+
+test("an exchange superseded by a later logout rejects and leaves the client signed out", async () => {
+  const f = setup()
+  const response = Promise.withResolvers<Response>()
+  f.fetch.mockReturnValueOnce(response.promise)
+  const replacement = f.client.exchange("code", "verifier")
+  await vi.waitFor(() => expect(f.fetch).toHaveBeenCalledOnce())
+  await f.client.logout()
+  response.resolve(Response.json({ token: "replacement", user: { id: "new", name: "New account" } }))
+  await expect(replacement).rejects.toThrow()
+  expect(f.persist).toHaveBeenCalledExactlyOnceWith({ serverUrl: "https://fleet.example" })
+  expect((await f.client.status()).user).toBeUndefined()
+})
+
+test.each(["active", "disposed"] as const)("logout during a replacement credential write revokes the newly persisted bearer when %s", async lifetime => {
+  const f = setup()
+  const events = vi.fn()
+  f.client.onEvent(events)
+  const user = { id: "new", name: "New account" }
+  const stored = Promise.withResolvers<void>()
+  f.persist.mockReturnValueOnce(stored.promise)
+  f.responses.push({ token: "replacement", user })
+  const replacement = f.client.exchange("code", "verifier")
+  await vi.waitFor(() => expect(f.persist).toHaveBeenCalledWith({ serverUrl: "https://fleet.example", token: "replacement", user }))
+
+  const logout = f.client.logout()
+  const results = Promise.allSettled([replacement, logout])
+  if (lifetime === "disposed") {
+    const cleared = Promise.withResolvers<void>()
+    f.persist.mockReturnValueOnce(cleared.promise)
+    const onDisposed = vi.fn()
+    const disposal = f.client.dispose().then(onDisposed)
+    stored.resolve()
+    try {
+      await vi.waitFor(() => expect(f.persist).toHaveBeenLastCalledWith({ serverUrl: "https://fleet.example" }))
+      expect(onDisposed).not.toHaveBeenCalled()
+    } finally {
+      cleared.resolve()
+    }
+    await disposal
+    expect(onDisposed).toHaveBeenCalledOnce()
+  } else {
+    stored.resolve()
+  }
+  const [exchangeResult, logoutResult] = await results
+  expect.soft(f.persist).toHaveBeenLastCalledWith({ serverUrl: "https://fleet.example" })
+  await expectRequest(f.fetch, 2, "https://fleet.example/api/auth/logout", { method: "POST", headers: { Authorization: "Bearer replacement" } })
+  expect(logoutResult.status).toBe("fulfilled")
+  expect(exchangeResult).toMatchObject({ status: "rejected", reason: { name: "AbortError" } })
+  if (lifetime === "disposed") {
+    expect(f.sockets).toHaveLength(1)
+    expect(f.sockets[0]!.close).toHaveBeenCalledOnce()
+    expect(events).not.toHaveBeenCalled()
+  } else {
+    expect((await f.client.status()).user).toBeUndefined()
+  }
+})
+
 test("an expired account notifies connections after clearing saved credentials", async () => {
   const f = setup(); const events = vi.fn()
   f.client.onEvent(events)
@@ -697,7 +847,10 @@ test("browser requests use cookie authentication and CSRF, with no bearer WebSoc
   const persist = vi.fn(async () => {})
   const client = new HttpCentralClient({ account: { serverUrl: "https://fleet.example" }, cookieAuth: true, persist, authorize: async () => {}, fetch: fetch as typeof globalThis.fetch, socket: () => socket as unknown as WebSocket })
   clients.push(client)
+  const listener = vi.fn()
+  client.onEvent(listener)
   await client.status()
+  expect(listener).not.toHaveBeenCalledWith({ type: "accountChanged" })
   socket.onopen!()
   expect(socket.send).not.toHaveBeenCalled()
   await client.createTeam("Team")
@@ -891,4 +1044,286 @@ test("a native foreground event replaces an idle socket without a visibility eve
   await vi.advanceTimersByTimeAsync(1)
   expect(f.sockets[0]!.close).toHaveBeenCalledTimes(1)
   expect(f.sockets).toHaveLength(2)
+})
+
+test("proactively renews an aged session via POST /api/auth/sessions/renew while visible and avoids redundant calls", async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date("2026-11-10T12:00:00Z"))
+  const page = pageGlobals()
+  const dayMs = 24 * 60 * 60 * 1000
+  const agedExpiry = new Date(Date.now() + 28 * dayMs).toISOString()
+  const renewedExpiry = new Date(Date.now() + 30 * dayMs).toISOString()
+
+  const fetch = vi.fn<typeof globalThis.fetch>(async input => {
+    const req = captureBody(input)
+    if (req.url.endsWith("/api/me")) {
+      return new Response(JSON.stringify({ user: { id: "u1", name: "Ada" }, siteAdmin: false, csrfToken: "csrf-token", expiresAt: agedExpiry }), { status: 200 })
+    }
+    if (req.url.endsWith("/api/auth/sessions/renew")) {
+      return new Response(JSON.stringify({ sessionId: "s1", expiresAt: renewedExpiry, csrfToken: "csrf-renewed" }), { status: 200 })
+    }
+    return new Response(JSON.stringify([]), { status: 200 })
+  })
+  const client = new HttpCentralClient({
+    account: { serverUrl: "https://fleet.example" },
+    cookieAuth: true,
+    persist: async () => {},
+    authorize: async () => {},
+    fetch,
+    socket: () => new Socket() as unknown as WebSocket,
+  })
+  clients.push(client)
+
+  // Hidden tabs do not silently renew.
+  page.documentTarget.visibilityState = "hidden"
+  await client.status()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(fetch.mock.calls.map(([input]) => (input as Request).url)).toEqual(["https://fleet.example/api/me"])
+
+  // Returning to foreground triggers a single explicit renewal with CSRF.
+  page.documentTarget.visibilityState = "visible"
+  page.documentTarget.dispatchEvent(new Event("visibilitychange"))
+  await vi.advanceTimersByTimeAsync(0)
+  const renewCalls = fetch.mock.calls.filter(([input]) => (input as Request).url.endsWith("/api/auth/sessions/renew"))
+  expect(renewCalls).toHaveLength(1)
+  const renewReq = renewCalls[0]![0] as Request
+  expect(renewReq.method).toBe("POST")
+  expect(renewReq.credentials).toBe("include")
+  expect(renewReq.headers.get("X-CSRF-Token")).toBe("csrf-token")
+
+  // Subsequent activity uses the refreshed expiry and CSRF without repeating renewal.
+  await client.teams()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(fetch.mock.calls.filter(([input]) => (input as Request).url.endsWith("/api/auth/sessions/renew"))).toHaveLength(1)
+
+  // Advancing 24+ hours makes the next active request trigger a fresh renewal.
+  vi.setSystemTime(Date.now() + 25 * 60 * 60 * 1000)
+  await client.teams()
+  await vi.advanceTimersByTimeAsync(0)
+  const secondRenewCalls = fetch.mock.calls.filter(([input]) => (input as Request).url.endsWith("/api/auth/sessions/renew"))
+  expect(secondRenewCalls).toHaveLength(2)
+  expect((secondRenewCalls[1]![0] as Request).headers.get("X-CSRF-Token")).toBe("csrf-renewed")
+
+  // Fresh sessions returned by /api/me do not trigger renewal.
+  const f = setup()
+  const freshExpiry = new Date(Date.now() + 30 * dayMs).toISOString()
+  f.responses.push({ user: { id: "u2", name: "Grace" }, siteAdmin: false, expiresAt: freshExpiry })
+  await f.client.status()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(f.fetch.mock.calls.filter(([input]) => (input as Request).url.endsWith("/api/auth/sessions/renew"))).toHaveLength(0)
+})
+
+test("backs off transient renewal failures and signs out when renewal returns 401", async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date("2026-11-10T12:00:00Z"))
+  const dayMs = 24 * 60 * 60 * 1000
+  const agedExpiry = new Date(Date.now() + 20 * dayMs).toISOString()
+
+  let renewStatus = 500
+  const fetch = vi.fn<typeof globalThis.fetch>(async input => {
+    const req = captureBody(input)
+    if (req.url.endsWith("/api/me")) {
+      return new Response(JSON.stringify({ user: { id: "u1", name: "Ada" }, siteAdmin: false, expiresAt: agedExpiry }), { status: 200 })
+    }
+    if (req.url.endsWith("/api/auth/sessions/renew")) {
+      return new Response(JSON.stringify({ error: { code: "error", message: "failed" } }), { status: renewStatus })
+    }
+    return new Response(JSON.stringify([]), { status: 200 })
+  })
+  const persist = vi.fn(async () => {})
+  const socket = new Socket()
+  const client = new HttpCentralClient({
+    account: { serverUrl: "https://fleet.example", token: "bearer-token" },
+    persist,
+    authorize: async () => {},
+    fetch,
+    socket: () => socket as unknown as WebSocket,
+  })
+  clients.push(client)
+  const events = vi.fn()
+  client.onEvent(events)
+
+  await client.status()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(fetch.mock.calls.filter(([input]) => (input as Request).url.endsWith("/api/auth/sessions/renew"))).toHaveLength(1)
+
+  // Within the 5-minute backoff window, normal requests do not retry renewal.
+  await client.teams()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(fetch.mock.calls.filter(([input]) => (input as Request).url.endsWith("/api/auth/sessions/renew"))).toHaveLength(1)
+  expect(persist).not.toHaveBeenCalled()
+
+  // After backoff expires, a 401 from renewal clears the local session and emits accountChanged.
+  renewStatus = 401
+  vi.setSystemTime(Date.now() + 5 * 60 * 1000 + 1)
+  await client.teams()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(fetch.mock.calls.filter(([input]) => (input as Request).url.endsWith("/api/auth/sessions/renew"))).toHaveLength(2)
+  expect(socket.close).toHaveBeenCalled()
+  expect(persist).toHaveBeenCalledWith({ serverUrl: "https://fleet.example" })
+  expect(events).toHaveBeenCalledWith({ type: "accountChanged" })
+})
+
+test("a visible connected socket renews an aged session on its heartbeat without HTTP activity", async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date("2026-11-10T12:00:00Z"))
+  const page = pageGlobals()
+  const dayMs = 24 * 60 * 60 * 1000
+  const initialExpiry = new Date(Date.now() + 30 * dayMs).toISOString()
+
+  const fetch = vi.fn<typeof globalThis.fetch>(async input => {
+    const req = captureBody(input)
+    if (req.url.endsWith("/api/me")) {
+      return new Response(JSON.stringify({ user: { id: "u1", name: "Ada" }, siteAdmin: false, csrfToken: "csrf-token", expiresAt: initialExpiry }), { status: 200 })
+    }
+    if (req.url.endsWith("/api/auth/sessions/renew")) {
+      return new Response(JSON.stringify({ sessionId: "s1", expiresAt: new Date(Date.now() + 30 * dayMs).toISOString(), csrfToken: "csrf-next" }), { status: 200 })
+    }
+    return new Response(JSON.stringify({}), { status: 200 })
+  })
+  const sockets: Socket[] = []
+  const client = new HttpCentralClient({
+    account: { serverUrl: "https://fleet.example" },
+    cookieAuth: true,
+    persist: async () => {},
+    authorize: async () => {},
+    fetch,
+    socket: () => { const socket = new Socket(); sockets.push(socket); return socket as unknown as WebSocket },
+  })
+  clients.push(client)
+
+  await client.status()
+  const socket = sockets[0]!
+  socket.onopen!()
+  socket.onmessage!({ data: JSON.stringify({ type: "ready" }) })
+  expect(fetch.mock.calls.filter(([input]) => (input as Request).url.endsWith("/api/auth/sessions/renew"))).toHaveLength(0)
+
+  // Move wall clock past 24 hours while keeping the socket alive via pong traffic.
+  vi.setSystemTime(Date.now() + 25 * 60 * 60 * 1000)
+  socket.onmessage!({ data: JSON.stringify({ type: "pong" }) })
+
+  // A hidden tab does not renew on the heartbeat interval.
+  page.documentTarget.visibilityState = "hidden"
+  await vi.advanceTimersByTimeAsync(20_000)
+  expect(fetch.mock.calls.filter(([input]) => (input as Request).url.endsWith("/api/auth/sessions/renew"))).toHaveLength(0)
+
+  // Once visible, the next heartbeat renews the session via POST /api/auth/sessions/renew.
+  page.documentTarget.visibilityState = "visible"
+  socket.onmessage!({ data: JSON.stringify({ type: "pong" }) })
+  await vi.advanceTimersByTimeAsync(20_000)
+  const renewCalls = fetch.mock.calls.filter(([input]) => (input as Request).url.endsWith("/api/auth/sessions/renew"))
+  expect(renewCalls).toHaveLength(1)
+  expect((renewCalls[0]![0] as Request).method).toBe("POST")
+  expect((renewCalls[0]![0] as Request).headers.get("X-CSRF-Token")).toBe("csrf-token")
+
+  // Subsequent heartbeats do not repeat renewal within the next 24 hours.
+  socket.onmessage!({ data: JSON.stringify({ type: "pong" }) })
+  await vi.advanceTimersByTimeAsync(20_000)
+  expect(fetch.mock.calls.filter(([input]) => (input as Request).url.endsWith("/api/auth/sessions/renew"))).toHaveLength(1)
+})
+
+test("backgrounded native WebViews and non-foreground hosts skip heartbeat session renewal", async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date("2026-11-10T12:00:00Z"))
+  const dayMs = 24 * 60 * 60 * 1000
+  const initialExpiry = new Date(Date.now() + 30 * dayMs).toISOString()
+
+  // Native WebView: document stays visible after process switch, but APP_BACKGROUND_EVENT suppresses renewal.
+  const page = pageGlobals()
+  page.documentTarget.visibilityState = "visible"
+  const webViewFetch = vi.fn<typeof globalThis.fetch>(async input => {
+    const req = captureBody(input)
+    if (req.url.endsWith("/api/me")) {
+      return new Response(JSON.stringify({ user: { id: "u1", name: "Ada" }, siteAdmin: false, expiresAt: initialExpiry }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ sessionId: "s1", expiresAt: new Date(Date.now() + 30 * dayMs).toISOString() }), { status: 200 })
+  })
+  const webViewSockets: Socket[] = []
+  const webViewClient = new HttpCentralClient({
+    account: { serverUrl: "https://fleet.example", token: "mobile-token" },
+    persist: async () => {},
+    authorize: async () => {},
+    fetch: webViewFetch,
+    socket: () => { const s = new Socket(); webViewSockets.push(s); return s as unknown as WebSocket },
+  })
+  clients.push(webViewClient)
+
+  await webViewClient.status()
+  webViewSockets[0]!.onopen!()
+  webViewSockets[0]!.onmessage!({ data: JSON.stringify({ type: "ready" }) })
+  page.windowTarget.dispatchEvent(new Event(APP_BACKGROUND_EVENT))
+
+  vi.setSystemTime(Date.now() + 25 * 60 * 60 * 1000)
+  webViewSockets[0]!.onmessage!({ data: JSON.stringify({ type: "pong" }) })
+  await vi.advanceTimersByTimeAsync(20_000)
+  expect(webViewFetch.mock.calls.filter(([input]) => (input as Request).url.endsWith("/api/auth/sessions/renew"))).toHaveLength(0)
+
+  page.windowTarget.dispatchEvent(new Event(APP_FOREGROUND_EVENT))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(webViewFetch.mock.calls.filter(([input]) => (input as Request).url.endsWith("/api/auth/sessions/renew"))).toHaveLength(1)
+
+  // Host without document (Electron main process): isForeground gates heartbeat renewal.
+  vi.unstubAllGlobals()
+  let foreground = false
+  const hostFetch = vi.fn<typeof globalThis.fetch>(async input => {
+    const req = captureBody(input)
+    if (req.url.endsWith("/api/me")) {
+      return new Response(JSON.stringify({ user: { id: "u1", name: "Ada" }, siteAdmin: false, expiresAt: new Date(Date.now() + 30 * dayMs).toISOString() }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ sessionId: "s1", expiresAt: new Date(Date.now() + 30 * dayMs).toISOString() }), { status: 200 })
+  })
+  const hostSockets: Socket[] = []
+  const hostClient = new HttpCentralClient({
+    account: { serverUrl: "https://fleet.example", token: "desktop-token" },
+    isForeground: () => foreground,
+    persist: async () => {},
+    authorize: async () => {},
+    fetch: hostFetch,
+    socket: () => { const s = new Socket(); hostSockets.push(s); return s as unknown as WebSocket },
+  })
+  clients.push(hostClient)
+
+  await hostClient.status()
+  hostSockets[0]!.onopen!()
+  hostSockets[0]!.onmessage!({ data: JSON.stringify({ type: "ready" }) })
+
+  vi.setSystemTime(Date.now() + 25 * 60 * 60 * 1000)
+  hostSockets[0]!.onmessage!({ data: JSON.stringify({ type: "pong" }) })
+  await vi.advanceTimersByTimeAsync(20_000)
+  expect(hostFetch.mock.calls.filter(([input]) => (input as Request).url.endsWith("/api/auth/sessions/renew"))).toHaveLength(0)
+
+  foreground = true
+  hostSockets[0]!.onmessage!({ data: JSON.stringify({ type: "pong" }) })
+  await vi.advanceTimersByTimeAsync(20_000)
+  expect(hostFetch.mock.calls.filter(([input]) => (input as Request).url.endsWith("/api/auth/sessions/renew"))).toHaveLength(1)
+})
+
+test("a cookie-authenticated mutation stays bound to the account that began its CSRF preflight", async () => {
+  const stale = Promise.withResolvers<Response>()
+  const fetch = vi.fn<typeof globalThis.fetch>(async input => {
+    const { pathname } = new URL((input as Request).url)
+    if (pathname === "/api/me") return Response.json({ user: { id: "replacement", name: "Replacement" }, csrfToken: "replacement-csrf" })
+    if (pathname === "/api/auth/config") return Response.json({ csrfToken: "replacement-csrf" })
+    return Response.json({ id: "team", name: "Current", role: "admin" })
+  }).mockReturnValueOnce(stale.promise)
+  const client = new HttpCentralClient({
+    account: { serverUrl: "https://fleet.example", user: { id: "previous", name: "Previous" } },
+    cookieAuth: true, persist: async () => {}, authorize: async () => {}, fetch, socket: () => new Socket() as unknown as WebSocket,
+  })
+  clients.push(client)
+  const listener = vi.fn()
+  client.onEvent(listener)
+  const creating = client.createTeam("Previous")
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce())
+  expect(new URL((fetch.mock.calls[0]![0] as Request).url).pathname).toBe("/api/auth/config")
+  expect((await client.status()).user?.id).toBe("replacement")
+  expect(listener).toHaveBeenCalledWith({ type: "accountChanged" })
+  stale.resolve(Response.json({ csrfToken: "previous-csrf" }))
+  await expect(creating).rejects.toThrow()
+  expect(fetch.mock.calls.some(([input]) => (input as Request).method === "POST")).toBe(false)
+
+  await client.createTeam("Current")
+  const writes = fetch.mock.calls.map(([input]) => input as Request).filter(request => request.method === "POST")
+  expect(writes).toHaveLength(1)
+  expect(writes[0]!.headers.get("X-CSRF-Token")).toBe("replacement-csrf")
 })

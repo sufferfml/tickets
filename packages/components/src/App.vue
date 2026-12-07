@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { useWorkspaceAgentMode } from "./services/workspace-agent-navigation.ts"
+import { usesWorkspaceNavigation, useWorkspaceAgentMode } from "./services/workspace-agent-navigation.ts"
 import { usePlatformClient } from "./composables/usePlatformClient.ts"
 import { provideNavigationMotion } from "./composables/useNavigationMotion.ts"
 import { useAccountSession } from "./composables/useAccountSession.ts"
@@ -7,7 +7,7 @@ import { useSessionLabel } from "./composables/useSessionLabel.ts"
 
 import { storeToRefs } from "pinia"
 import { useEventListener, useTitle, whenever } from "@vueuse/core"
-import { onBeforeUnmount, onMounted } from "vue"
+import { computed, onBeforeUnmount, onMounted } from "vue"
 import { useI18n } from "vue-i18n"
 import { useRoute } from "vue-router"
 import AppMainWindow from "./components/chrome/AppMainWindow.vue"
@@ -15,7 +15,7 @@ import BottomSheet from "./components/common/BottomSheet.vue"
 import MobileWindowManager from "./components/chrome/MobileWindowManager.vue"
 import WindowManager from "./components/chrome/WindowManager.vue"
 import AppSidebar from "./components/sidebar/AppSidebar.vue"
-import { listenMermaidLocate, locateMermaidInMainView, useLayoutStore } from "./stores/layout.ts"
+import { useLayoutStore } from "./stores/layout.ts"
 import { listenPreviewWindowMessages, locatePreviewInMainView, usePreviewActions } from "./stores/previews.ts"
 import { useFleetStore } from "./stores/fleet.ts"
 import { useTerminalsStore } from "./stores/terminals.ts"
@@ -35,6 +35,10 @@ const terminals = useTerminalsStore()
 const agents = useAgentSessionsStore()
 const providers = useProvidersStore()
 const account = useAccountSession()
+const sessionSurface = computed(() =>
+  route.name === "session" || (route.name === "new-session" && !usesWorkspaceNavigation(platformClient, !!account)),
+)
+const activeSessionId = computed(() => route.name === "session" ? String(route.params.sessionId) : undefined)
 const sessionLabel = useSessionLabel()
 const defaultTitle = () => account?.site.value?.siteName ?? "DeskFleet"
 useTitle(() => {
@@ -66,25 +70,20 @@ const unsubscribePreviewMessages = listenPreviewWindowMessages((content, source)
   window.focus()
   void locatePreviewInMainView(content, source)
 }, openPreviewFromAction)
-const unsubscribeMermaidLocate = listenMermaidLocate((code, source) => {
-  window.focus()
-  void locateMermaidInMainView(code, source)
-})
 onMounted(refresh)
 useEventListener(window, "focus", refresh)
 onBeforeUnmount(() => {
   layout.closeCompactPanel()
   unsubscribeSettings()
   unsubscribePreviewMessages()
-  unsubscribeMermaidLocate()
 })
 </script>
 
 <template>
   <div class="flex h-full overflow-clip">
     <AppSidebar v-if="sidebarOpen && !compact && !route.meta.fullWindow" />
-    <WindowManager v-if="!compact && route.name === 'session'" :key="String(route.params.sessionId)" :session-id="String(route.params.sessionId)" />
-    <MobileWindowManager v-else-if="compact && route.name === 'session'" :key="`mobile:${route.params.sessionId}`" :session-id="String(route.params.sessionId)" />
+    <WindowManager v-if="!compact && sessionSurface" :session-id="activeSessionId" />
+    <MobileWindowManager v-else-if="compact && sessionSurface" :session-id="activeSessionId" />
     <AppMainWindow v-else />
     <BottomSheet v-if="compact && !route.meta.fullWindow && !standaloneSession" :open="sidebarOpen" :title="t(workspaceMode && platformClient.remoteWorkspaceAgent ? 'superAgent.machineNav.machines' : 'catalog.workspaces')" background="sidebar" @close="layout.closeCompactPanel()">
       <AppSidebar />

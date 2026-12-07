@@ -191,6 +191,7 @@ fn video(value: u8, keyframe: bool) -> Packet {
 fn config() -> DesktopConfig {
     DesktopConfig {
         display_id: 1,
+        force_codec: false,
         fps: 1.0,
         bitrate_bps: 150_000,
         max_bitrate_bps: 0,
@@ -514,6 +515,66 @@ async fn cancelling_startup_releases_capture_without_waiting_for_a_frame() {
 }
 
 #[tokio::test]
+async fn only_the_auto_viewer_downgrades_under_congestion_on_a_shared_pyrowave_source() {
+    let pool = DesktopStreamPool::default();
+    let capture = CaptureState::new();
+    let viewer = TestViewer::new();
+    let forced_viewer = TestViewer::new();
+    let threshold = crate::rtc::pyrowave_downgrade_bandwidth_bps() as f64;
+    // Attach the fixed-codec viewer first to exercise capture sharing across policies.
+    forced_viewer.bitrate.send_replace(threshold / 2.0);
+    let forced = pool
+        .start_with(
+            forced_viewer.clone(),
+            DesktopConfig {
+                force_codec: true,
+                ..config()
+            },
+            Codec::PyroWave,
+            false,
+            Arc::clone(&capture).open(),
+        )
+        .await
+        .unwrap();
+    viewer.bitrate.send_replace(threshold * 2.0);
+    let mut stream = pool
+        .start_with(
+            viewer.clone(),
+            config(),
+            Codec::PyroWave,
+            false,
+            Arc::clone(&capture).open(),
+        )
+        .await
+        .unwrap();
+    viewer.bitrate.send_replace(threshold / 2.0);
+    let delivery = stream.delivery.take().unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(10), delivery)
+        .await
+        .expect("sustained low bitrate should end the PyroWave stream")
+        .unwrap();
+    assert_eq!(
+        outcome.media.unwrap_err().fallback_reason(),
+        Some("lowBandwidth")
+    );
+    assert!(outcome.cleanup.is_ok());
+    {
+        let errors = viewer.errors.lock().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].1, Some("lowBandwidth"));
+    }
+    capture
+        .commands
+        .lock()
+        .unwrap()
+        .push_back(Ok(vec![video(7, true)]));
+    until(|| forced_viewer.values().contains(&7)).await;
+    assert_eq!(capture.opened.load(Ordering::Relaxed), 1);
+    assert!(forced_viewer.errors.lock().unwrap().is_empty());
+    forced.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn feedback_consumes_all_requests_and_removes_departed_viewers_estimates() {
     let source = Arc::new(Source::new());
     let first = TestViewer::new();
@@ -650,7 +711,7 @@ async fn empty_packets_and_audio_do_not_resolve_video_startup() {
     until(|| capture.opened.load(Ordering::Relaxed) == 1).await;
     capture.commands.lock().unwrap().push_back(Ok(vec![
         Packet::Video(Bytes::new(), Duration::ZERO, 0, true),
-        Packet::Audio(Bytes::from_static(&[1]), Duration::from_millis(20)),
+        Packet::Audio(Bytes::from_static(&[1]), Duration::from_millis(20), 0),
         video(2, false),
     ]));
     until(|| capture.commands.lock().unwrap().is_empty()).await;

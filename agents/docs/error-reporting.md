@@ -83,12 +83,14 @@ remote machine.
 
 Central API failures carry the HTTP method, an allowlisted route template,
 the allowlisted machine RPC method when applicable, elapsed milliseconds, and a
-bounded summary of error names, network/TLS error codes, and allowlisted system
-calls (`connect`, `read`, `write`, `getaddrinfo`, `getnameinfo`, `shutdown`) from nested causes
-and aggregate connection failures. The transport captures the request's caller
-stack before awaiting fetch; local filenames in the serialized stack are reduced
-to `app:///` basenames. Hostnames, resource IDs, query strings, headers, request
-bodies, and raw nested-cause messages are not included in this diagnostic context.
+bounded summary of error names, allowlisted network/TLS error codes (including
+Node/Undici codes and Chromium `net::ERR_*` codes from Electron's `net.fetch`),
+and allowlisted system calls (`connect`, `read`, `write`, `getaddrinfo`,
+`getnameinfo`, `shutdown`) from nested causes and aggregate connection failures.
+The transport captures the request's caller stack before awaiting fetch; local
+filenames in the serialized stack are reduced to `app:///` basenames. Hostnames,
+resource IDs, query strings, headers, request bodies, and raw nested-cause
+messages are not included in this diagnostic context.
 Unknown routes or cause codes do not expand the collection automatically.
 Diagnostics distinguish `network`, `timeout`, `cancelled`, `http`, and `decode`,
 identify `node_fetch`, `browser_fetch`, or `electron_net`, record whether the failure occurred
@@ -142,8 +144,9 @@ This reporting path does not retry requests or change proxy/network selection.
 or `unknown` attribution; concurrent requests do not share mutable trigger state.
 Automatic account/startup/reconnect loads, GitHub status polling, pinned-session
 metadata, task-notification monitoring, terminal list refreshes, scheduled-task
-polling, automatic catalog/provider/session-list push and focus refreshes, and
-session-read acknowledgements opt into `background`. Account actions,
+polling, automatic catalog/provider/session-list push and focus refreshes,
+session-read acknowledgements, and draft configuration probe releases opt into
+`background`. Account actions,
 machine/workspace/provider/session mutations, terminal actions, and manual
 scheduled-task refreshes opt into `user`. Calls that can serve both automatic
 and interactive reads keep `unknown`; a GET or RPC name alone does not establish

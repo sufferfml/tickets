@@ -1,6 +1,12 @@
 import { computed, onScopeDispose, ref, shallowRef } from "vue"
 import type { RelayDeniedReason } from "@deskfleet/client/relay"
-import { PEER_SETUP_TIMEOUT_MS, createPeerDisconnectGuard, type PeerDisconnectGuard } from "@deskfleet/client/peer-lifecycle"
+import {
+  PEER_SETUP_TIMEOUT_MS,
+  createIceCandidateQueue,
+  createPeerDisconnectGuard,
+  type IceCandidateQueue,
+  type PeerDisconnectGuard,
+} from "@deskfleet/client/peer-lifecycle"
 import { DESKTOP_INPUT_CHANNEL, type DesktopInputMessage, type DesktopSettingsMessage } from "@deskfleet/client/desktop-input"
 import type {
   DesktopMediaApi,
@@ -58,13 +64,11 @@ interface Session {
   stream: MediaStream
   unsubscribe: () => void
   timeout: ReturnType<typeof setTimeout>
-  offered: boolean
   remoteReady: boolean
   startRequested: boolean
   startSettled: boolean
-  localCandidates: IceCandidate[]
+  localCandidates: IceCandidateQueue<IceCandidate>
   remoteCandidates: IceCandidate[]
-  localSending: Promise<void>
   remoteAdding: Promise<void>
   start: DesktopStart
   options: DesktopConnectOptions
@@ -88,6 +92,7 @@ const INPUT_READY_TIMEOUT_MS = 10_000
 export function desktopCodecLabel(codec: VideoCodec): string {
   if (codec === "h264") return "H.264"
   if (codec === "h265") return "HEVC"
+  if (codec === "pyrowave") return "PyroWave"
   return "AV1"
 }
 
@@ -105,6 +110,7 @@ export interface DesktopConnectOptions extends Omit<DesktopStart, "sessionId"> {
 export function useDesktopConnection(api: DesktopMediaApi) {
   const state = ref<DesktopConnectionState>("idle")
   const failure = shallowRef<DesktopFailure | null>(null)
+  const inputFailure = shallowRef<DesktopFailure | null>(null)
   const selectionFailure = shallowRef<DesktopFailure | null>(null)
   const sessionSettingsFailure = shallowRef<DesktopFailure | null>(null)
   // Replies for the running stream cannot dismiss a rejected display selection.
@@ -132,6 +138,7 @@ export function useDesktopConnection(api: DesktopMediaApi) {
   function release(session: Session): void {
     clearTimeout(session.timeout)
     if (session.configurationTimeout) clearTimeout(session.configurationTimeout)
+    session.localCandidates.stop()
     session.disconnects.clear()
     if (session.input) {
       const mayControl = session.inputReady || session.configuring?.control
@@ -260,17 +267,6 @@ export function useDesktopConnection(api: DesktopMediaApi) {
     }
   }
 
-  function sendCandidates(session: Session): void {
-    if (!session.offered || current !== session) return
-    const candidates = session.localCandidates.splice(0)
-    session.localSending = session.localSending.then(async () => {
-      for (const candidate of candidates) {
-        if (current !== session) return
-        await api.candidate(session.id, candidate)
-      }
-    }).catch((error: unknown) => operationFailed(session, error))
-  }
-
   function addCandidates(session: Session): void {
     if (!session.remoteReady || current !== session) return
     const candidates = session.remoteCandidates.splice(0)
@@ -332,6 +328,7 @@ export function useDesktopConnection(api: DesktopMediaApi) {
     codec.value = selected
     state.value = "connecting"
     failure.value = null
+    inputFailure.value = null
     sessionSettingsFailure.value = null
     let session: Session | null = null
     try {
@@ -348,8 +345,12 @@ export function useDesktopConnection(api: DesktopMediaApi) {
       session = {
         id, peer, stream: new MediaStream(), unsubscribe: () => {},
         timeout: setTimeout(() => { if (session) fail(session, { kind: "timeout" }) }, PEER_SETUP_TIMEOUT_MS),
-        offered: false, remoteReady: false, startRequested: false, startSettled: false,
-        localCandidates: [], remoteCandidates: [], localSending: Promise.resolve(), remoteAdding: Promise.resolve(),
+        remoteReady: false, startRequested: false, startSettled: false,
+        localCandidates: createIceCandidateQueue<IceCandidate>({
+          send: candidate => api.candidate(id, candidate),
+          onError: error => { if (session && current === session) operationFailed(session, error) },
+        }),
+        remoteCandidates: [], remoteAdding: Promise.resolve(),
         start: {
           sessionId: id, displayId: options.displayId,
           ...(options.control ? { control: true } : {}),
@@ -402,6 +403,8 @@ export function useDesktopConnection(api: DesktopMediaApi) {
               if (active.inputReady) {
                 remoteClipboard.value = { id: ++clipboardSequence, text: (message as { text: string }).text }
               }
+            } else if (message.type === "inputError" && typeof message.error === "string") {
+              inputFailure.value = { kind: "operation", detail: message.error }
             } else if (message.type === "error" && typeof message.error === "string") {
               operationFailed(active, message.error)
             } else {
@@ -434,13 +437,12 @@ export function useDesktopConnection(api: DesktopMediaApi) {
       peer.onicecandidate = ({ candidate }) => {
         if (!candidate || current !== active) return
         const json = candidate.toJSON()
-        active.localCandidates.push({
+        active.localCandidates.enqueue({
           candidate: json.candidate ?? "",
           ...(json.sdpMid != null ? { sdpMid: json.sdpMid } : {}),
           ...(json.sdpMLineIndex != null ? { sdpMlineIndex: json.sdpMLineIndex } : {}),
           ...(json.usernameFragment != null ? { usernameFragment: json.usernameFragment } : {}),
         })
-        sendCandidates(active)
       }
       peer.ontrack = ({ track }) => {
         if (current === active) active.stream.addTrack(track)
@@ -466,8 +468,7 @@ export function useDesktopConnection(api: DesktopMediaApi) {
         await closePeer(id)
         return
       }
-      active.offered = true
-      sendCandidates(active)
+      active.localCandidates.start()
       await peer.setRemoteDescription({ type: "answer", sdp: answer.sdp })
       if (current !== active) return
       active.remoteReady = true
@@ -569,6 +570,7 @@ export function useDesktopConnection(api: DesktopMediaApi) {
     if (session) release(session)
     state.value = "idle"
     failure.value = null
+    inputFailure.value = null
     selectionFailure.value = null
     sessionSettingsFailure.value = null
     if (session) {
@@ -597,7 +599,7 @@ export function useDesktopConnection(api: DesktopMediaApi) {
   }
 
   onScopeDispose(() => { void disconnect() })
-  return { state, failure, settingsFailure, stream, codec, inputReady, remoteClipboard, connect, reconfigure, disconnect, sendInput }
+  return { state, failure, inputFailure, settingsFailure, stream, codec, inputReady, remoteClipboard, connect, reconfigure, disconnect, sendInput }
 }
 
 function sameTransportOptions(current: DesktopConnectOptions | null, next: DesktopConnectOptions): boolean {

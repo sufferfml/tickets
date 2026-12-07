@@ -55,7 +55,10 @@ async fn tool_calls_require_the_current_senders_active_login_and_bound_team() {
         test::call_and_read_body_json(&app, call("fixture-secret", &owner_principal)).await;
     let discovery: Value =
         serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(discovery, json!({"machines":[], "teamId":team.id}));
+    assert_eq!(
+        discovery,
+        json!({"machines":[], "unavailableMachines":[], "teamId":team.id})
+    );
     let outside = principal(
         &outsider.id,
         outside_login["sessionId"].as_str().unwrap(),
@@ -90,6 +93,32 @@ async fn tool_calls_require_the_current_senders_active_login_and_bound_team() {
         StatusCode::NOT_FOUND
     );
     sdk.override_gate(rollout::GATE, true, Some(&team.id));
+    store
+        .lock_cloud_session(&team.id, session)
+        .await
+        .unwrap()
+        .set_archived(true)
+        .await
+        .unwrap();
+    assert_eq!(
+        test::call_service(&app, call("fixture-secret", &owner_principal))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    store
+        .lock_cloud_session(&team.id, session)
+        .await
+        .unwrap()
+        .delete()
+        .await
+        .unwrap();
+    assert_eq!(
+        test::call_service(&app, call("fixture-secret", &owner_principal))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
     store
         .revoke_user_sessions(&owner.id, Some(login_id))
         .await
