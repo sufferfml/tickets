@@ -223,6 +223,16 @@
     "focusing": "Focusing: {name}",
     "showAll": "Show all",
     "focusEmpty": "No messages linked to {name} yet.",
+    "composerAttribution": {
+      "prefix": "Assign to: ",
+      "oaMainOnly": "OA main chat only",
+      "oaMainOnlyHint": "This message only; stays focused",
+      "currentFocusHint": "Focused",
+      "quotedTicketHint": "Quoted",
+      "quotedFromPrefix": "Quoted from: ",
+      "menuLabel": "Choose message attribution",
+      "chooseAria": "Choose attribution for this message, current: {target}"
+    },
     "archiveTicket": "Archive ticket",
     "restoreTicket": "Restore ticket",
     "archivedTickets": "Archived ({count})",

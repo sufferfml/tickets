@@ -1,6 +1,7 @@
 import type { DeskfleetDesktopApi, SuperAgentApi } from "@deskfleet/client/desktop-api"
 import { getClient } from "@deskfleet/client/platform"
 import {
+  extractSaVisibleMarkers,
   type SuperMessage,
   type SuperMessageTicketLinks,
   type SuperSnapshot,
@@ -49,11 +50,13 @@ const originalLocale = i18n.global.locale.value
 async function mountView(
   initial: SuperSnapshot,
   locale: "zh-cmn-Hans-CN" | "en-US" = "zh-cmn-Hans-CN",
-  options: { ios?: boolean; platform?: DeskfleetDesktopApi["platform"] } = {},
+  options: { ios?: boolean; deferReply?: boolean; platform?: DeskfleetDesktopApi["platform"] } = {},
 ) {
   i18n.global.locale.value = locale
   let state: SuperSnapshot = initial
   let createdSeq = 0
+  let replySeq = 0
+  const pendingReplies = new Map<string, { attribution: string | null | undefined; resolveReply: (text?: string) => string }>()
   const api: SuperAgentApi = {
     snapshot: vi.fn<SuperAgentApi["snapshot"]>(async () => state),
     stop: vi.fn<NonNullable<SuperAgentApi["stop"]>>(async () => state),
@@ -65,9 +68,49 @@ async function mountView(
       return state
     }),
     send: vi.fn<SuperAgentApi["send"]>(async request => {
+      const links = request.attributionTicketId === undefined
+        ? undefined
+        : request.attributionTicketId === null
+          ? []
+          : [request.attributionTicketId]
+      const nextLinks: SuperMessageTicketLinks = { ...(state.messageTicketLinks ?? {}) }
+      if (links !== undefined) nextLinks[request.messageId] = [...links]
+      const userMsg = makeMessage(request.messageId, {
+        text: request.text,
+        replyTo: request.replyTo,
+        state: options.deferReply ? "routing" : "answered",
+        ...(links !== undefined ? { ticketIds: [...links] } : {}),
+      })
+      const appendReply = (replyText = `OA 答复：${request.text}`) => {
+        const replyId = `oa-reply-${++replySeq}`
+        const updatedLinks: SuperMessageTicketLinks = { ...(state.messageTicketLinks ?? {}) }
+        if (links !== undefined) updatedLinks[replyId] = [...links]
+        const replyMsg = makeMessage(replyId, {
+          role: "assistant",
+          text: replyText,
+          sourceMessageId: request.messageId,
+          visibleSeq: state.messages.length + 10,
+          ...(links !== undefined ? { ticketIds: [...links] } : {}),
+        })
+        state = {
+          ...state,
+          ...(Object.keys(updatedLinks).length ? { messageTicketLinks: updatedLinks } : {}),
+          messages: [
+            ...state.messages.map(m => m.id === request.messageId ? { ...m, state: "answered" as const } : m),
+            replyMsg,
+          ],
+        }
+        return replyId
+      }
       state = {
         ...state,
-        messages: [...state.messages, makeMessage(request.messageId, { text: request.text, replyTo: request.replyTo, state: "answered" })],
+        ...(Object.keys(nextLinks).length ? { messageTicketLinks: nextLinks } : {}),
+        messages: [...state.messages, userMsg],
+      }
+      if (options.deferReply) {
+        pendingReplies.set(request.messageId, { attribution: request.attributionTicketId, resolveReply: appendReply })
+      } else {
+        appendReply()
       }
       return state
     }),
@@ -156,7 +199,17 @@ async function mountView(
   })
   wrappers.push(wrapper)
   await flushPromises()
-  return { wrapper, api, getState: () => state, update: (next: SuperSnapshot) => { state = next } }
+  return { wrapper, api, getState: () => state, update: (next: SuperSnapshot) => { state = next }, pendingReplies }
+}
+
+async function openAttributionMenu(wrapper: VueWrapper) {
+  const trigger = wrapper.get("[data-composer-attribution-trigger]")
+  await trigger.trigger("pointerdown", { button: 0, ctrlKey: false })
+  await trigger.trigger("click")
+  await flushPromises()
+  const menu = document.body.querySelector<HTMLElement>("[data-composer-attribution-menu]")
+  expect(menu, "expected composer attribution dropdown menu to open").toBeTruthy()
+  return new DOMWrapper(menu!)
 }
 
 async function openTicketsPanel(wrapper: VueWrapper) {
@@ -416,14 +469,17 @@ test("unattributed message offers '关联到事项…' and explicit '创建事�
   expect(wrapper.get("[data-tickets-menu]").text()).toBe("事项（3）")
 })
 
-test("starting a new topic while focused on ticket A does not pass focus as routing input or auto-assign the new message to A", async () => {
+test.each([false, true])("focus A defaults composer attribution to A, allows single-message OA-only override without exiting focus, and resets to A after send (mobile=%s)", async ios => {
   const ticketA = makeTicket("ta", "事项A", { accentSlot: 9 })
-  const { wrapper, api } = await mountView(makeRoom({
+  const { wrapper, api, getState } = await mountView(makeRoom({
     focusTicketId: ticketA.id,
     tickets: [ticketA],
     messageTicketLinks: { "m-a": [ticketA.id] },
     messages: [makeMessage("m-a", { role: "user", text: "A 任务", ticketId: ticketA.id, ticketIds: [ticketA.id], state: "assigned" })],
-  }), "zh-cmn-Hans-CN")
+  }), "zh-cmn-Hans-CN", { ios })
+
+  // Unfocused main chat does not show composer attribution selector
+  expect(wrapper.find("[data-composer-attribution-trigger]").exists()).toBe(false)
 
   // Enter Focus A
   const panel = await openTicketsPanel(wrapper)
@@ -431,29 +487,242 @@ test("starting a new topic while focused on ticket A does not pass focus as rout
   await flushPromises()
   expect(wrapper.get("[data-ticket-focus-banner]").text()).toContain("聚焦中：事项A")
 
-  // Send a brand-new unrelated topic while Focus A is active
+  // Composer defaults to 「归入：事项A」 with A's accent slot and 44px touch target on iOS
+  const trigger = wrapper.get("[data-composer-attribution-trigger]")
+  expect(trigger.text()).toBe("归入：事项A")
+  expect(trigger.attributes("data-attribution-mode")).toBe("ticket")
+  expect(trigger.attributes("data-attribution-ticket-id")).toBe(ticketA.id)
+  expect(trigger.get("[data-composer-attribution-target]").attributes("data-sa-accent-slot")).toBe("9")
+  if (ios) expect(trigger.classes()).toContain("min-h-11")
+
+  // 1. Send "先讨论，不要改" with default attribution A (no routing override fields)
   const input = wrapper.get("textarea")
+  await input.setValue("先讨论，不要改")
+  await input.trigger("keydown", { key: "Enter" })
+  await flushPromises()
+
+  expect(api.send).toHaveBeenCalledTimes(1)
+  const firstPayload = (api.send as ReturnType<typeof vi.fn>).mock.calls[0]![0] as Record<string, unknown>
+  expect(firstPayload.text).toBe("先讨论，不要改")
+  expect(firstPayload.attributionTicketId).toBe(ticketA.id)
+  expect(firstPayload.ticketId).toBeUndefined()
+  expect(firstPayload.focusTicketId).toBeUndefined()
+  expect(firstPayload.replyTo).toBeUndefined()
+
+  const firstUserId = String(firstPayload.messageId)
+  const firstReplyId = getState().messages.find(m => m.role === "assistant" && m.sourceMessageId === firstUserId)!.id
+
+  // Both user message and OA reply appear in Focus A
+  expect(renderedMessageIds(wrapper)).toEqual(["m-a", firstUserId, firstReplyId])
+  expect(wrapper.get(`[data-super-message="${firstReplyId}"] [data-sa-role-dot]`).attributes("data-sa-accent-slot")).toBe("9")
+
+  // User message produces NO unread; OA reply produces ONE visible marker
+  const markers = extractSaVisibleMarkers(getState().messages, getState().tickets)
+  expect(markers.some(m => m.messageId === firstUserId)).toBe(false)
+  expect(markers.some(m => m.messageId === firstReplyId)).toBe(true)
+
+  // 2. Switch THIS message to 「仅 OA 主对话」 without exiting Focus A
+  const menu = await openAttributionMenu(wrapper)
+  const oaOnlyOption = menu.get('[data-attribution-option="oa-only"]')
+  expect(oaOnlyOption.text()).toContain("仅 OA 主对话")
+  if (ios) expect(oaOnlyOption.classes()).toContain("min-h-11")
+  await oaOnlyOption.trigger("click")
+  await flushPromises()
+
+  // Still focused on A, trigger now displays 「归入：仅 OA 主对话」
+  expect(wrapper.get("[data-ticket-focus-banner]").text()).toContain("聚焦中：事项A")
+  expect(wrapper.get("[data-composer-attribution-trigger]").text()).toBe("归入：仅 OA 主对话")
+  expect(wrapper.get("[data-composer-attribution-trigger]").attributes("data-attribution-mode")).toBe("oa-only")
+
   await input.setValue("顺便问一个完全无关的新话题 C")
   await input.trigger("keydown", { key: "Enter" })
   await flushPromises()
 
-  // api.send carries NO ticketId and NO focusTicketId
-  expect(api.send).toHaveBeenCalledTimes(1)
-  const sentPayload = (api.send as ReturnType<typeof vi.fn>).mock.calls[0]![0] as Record<string, unknown>
-  expect(sentPayload.text).toBe("顺便问一个完全无关的新话题 C")
-  expect(sentPayload.ticketId).toBeUndefined()
-  expect(sentPayload.focusTicketId).toBeUndefined()
-  expect(sentPayload.replyTo).toBeUndefined()
+  expect(api.send).toHaveBeenCalledTimes(2)
+  const secondPayload = (api.send as ReturnType<typeof vi.fn>).mock.calls[1]![0] as Record<string, unknown>
+  expect(secondPayload.text).toBe("顺便问一个完全无关的新话题 C")
+  expect(secondPayload.attributionTicketId).toBeNull()
+  expect(secondPayload.ticketId).toBeUndefined()
+  expect(secondPayload.focusTicketId).toBeUndefined()
 
-  // Because C was not linked to A, Focus A STILL shows only m-a (C is not pulled into A)
-  expect(renderedMessageIds(wrapper)).toEqual(["m-a"])
+  // Still focused on A, OA-only message & reply do NOT appear in Focus A
+  expect(wrapper.get("[data-ticket-focus-banner]").text()).toContain("聚焦中：事项A")
+  expect(renderedMessageIds(wrapper)).toEqual(["m-a", firstUserId, firstReplyId])
 
-  // Clicking "显示全部" shows C in the full conversation as unattributed (no ticket label, no rail)
+  // Immediately after send, composer resets back to default 「归入：事项A」
+  expect(wrapper.get("[data-composer-attribution-trigger]").text()).toBe("归入：事项A")
+  expect(wrapper.get("[data-composer-attribution-trigger]").attributes("data-attribution-mode")).toBe("ticket")
+  expect(wrapper.get("[data-composer-attribution-trigger]").attributes("data-attribution-ticket-id")).toBe(ticketA.id)
+
+  // Clicking "显示全部" shows the EXACT same record IDs for A's turn AND shows OA-only turn without ticket label
+  const secondUserId = String(secondPayload.messageId)
+  const secondReplyId = getState().messages.find(m => m.role === "assistant" && m.sourceMessageId === secondUserId)!.id
   await wrapper.get("[data-ticket-focus-exit]").trigger("click")
   await flushPromises()
-  const newMsgId = String(sentPayload.messageId)
-  expect(renderedMessageIds(wrapper)).toEqual(["m-a", newMsgId])
-  expect(wrapper.get(`[data-super-message="${newMsgId}"]`).find("[data-sa-ticket-label]").exists()).toBe(false)
+  expect(renderedMessageIds(wrapper)).toEqual(["m-a", firstUserId, firstReplyId, secondUserId, secondReplyId])
+  expect(wrapper.get(`[data-super-message="${secondUserId}"]`).find("[data-sa-ticket-label]").exists()).toBe(false)
+  expect(wrapper.get(`[data-super-message="${secondReplyId}"]`).find("[data-sa-ticket-label]").exists()).toBe(false)
+  expect(wrapper.get(`[data-super-message="${secondReplyId}"]`).find("[data-sa-role-dot]").exists()).toBe(false)
+})
+
+test.each([false, true])("focus A quoting message from B shows both '归入：A' and '引用自：B', preserves selected attribution on quote, and allows keeping A or switching to B while preserving quote (mobile=%s)", async ios => {
+  const ticketA = makeTicket("ta", "事项A", { accentSlot: 4 })
+  const ticketB = makeTicket("tb", "事项B", { accentSlot: 22 })
+  const { wrapper, api, getState } = await mountView(makeRoom({
+    tickets: [ticketA, ticketB],
+    messageTicketLinks: {
+      "m-a": [ticketA.id],
+      "m-b": [ticketB.id],
+      "split-ab": [ticketA.id, ticketB.id],
+    },
+    messages: [
+      makeMessage("m-a", { role: "user", text: "事项A 初始内容", ticketId: ticketA.id, ticketIds: [ticketA.id], state: "assigned" }),
+      makeMessage("m-b", { role: "assistant", text: "事项B 的参考结论", ticketId: ticketB.id, ticketIds: [ticketB.id] }),
+      makeMessage("split-ab", { role: "user", text: "拆成 A 和 B", state: "assigned", ticketIds: [ticketA.id, ticketB.id] }),
+      makeMessage("disp-a", { role: "assistant", kind: "dispatch", text: ticketA.title, ticketId: ticketA.id, sourceMessageId: "split-ab" }),
+      makeMessage("disp-b", { role: "assistant", kind: "dispatch", text: ticketB.title, ticketId: ticketB.id, sourceMessageId: "split-ab" }),
+    ],
+  }), "zh-cmn-Hans-CN", { ios })
+
+  // 1. Quote B in main chat then enter Focus A -> simultaneously shows 「归入：事项A」 and 「引用自：事项B」
+  await wrapper.get('[data-super-message="m-b"] button[aria-label="引用"]').trigger("click")
+  await flushPromises()
+  let panel = await openTicketsPanel(wrapper)
+  await panel.get(`[data-ticket-focus-id="${ticketA.id}"]`).trigger("click")
+  await flushPromises()
+
+  expect(wrapper.get("[data-composer-attribution-trigger]").text()).toBe("归入：事项A")
+  const composerQuote = wrapper.get("[data-composer-quote]")
+  expect(composerQuote.attributes("data-sa-accent-slot")).toBe("22")
+  expect(composerQuote.get("[data-composer-quote-source]").text()).toBe("引用自：事项B")
+  expect(composerQuote.text()).toContain("事项B 的参考结论")
+
+  // Send keeping attribution A -> carries BOTH attributionTicketId=A and replyTo=m-b
+  const input = wrapper.get("textarea")
+  await input.setValue("结合 B 的结论，A 先讨论方案")
+  await input.trigger("keydown", { key: "Enter" })
+  await flushPromises()
+
+  const keepAPayload = (api.send as ReturnType<typeof vi.fn>).mock.calls[0]![0] as Record<string, unknown>
+  expect(keepAPayload.attributionTicketId).toBe(ticketA.id)
+  expect(keepAPayload.replyTo).toBe("m-b")
+  const keepAUserId = String(keepAPayload.messageId)
+  const keepAReplyId = getState().messages.find(m => m.role === "assistant" && m.sourceMessageId === keepAUserId)!.id
+  expect(renderedMessageIds(wrapper)).toContain(keepAUserId)
+  expect(renderedMessageIds(wrapper)).toContain(keepAReplyId)
+  expect(wrapper.find(`[data-super-message="${keepAUserId}"] [data-reply-quote="m-b"]`).exists()).toBe(true)
+
+  // 2. While focused on A, change attribution to 「仅 OA 主对话」, then quote ticket B's dispatch job inside Focus A -> selected attribution MUST be preserved!
+  let menu = await openAttributionMenu(wrapper)
+  await menu.get('[data-attribution-option="oa-only"]').trigger("click")
+  await flushPromises()
+  expect(wrapper.get("[data-composer-attribution-trigger]").text()).toBe("归入：仅 OA 主对话")
+
+  await wrapper.get(`button[aria-label="引用「${ticketB.title}」"]`).trigger("click")
+  await flushPromises()
+  expect(wrapper.get("[data-composer-attribution-trigger]").text()).toBe("归入：仅 OA 主对话")
+  expect(wrapper.get("[data-composer-quote-source]").text()).toBe("引用自：事项B")
+
+  // 3. Actively switch attribution to B before sending -> quote from B stays preserved!
+  menu = await openAttributionMenu(wrapper)
+  const optionB = menu.get(`[data-attribution-option-id="${ticketB.id}"]`)
+  expect(optionB.text()).toContain("事项B")
+  expect(optionB.text()).toContain("引用来源")
+  if (ios) expect(optionB.classes()).toContain("min-h-11")
+  await optionB.trigger("click")
+  await flushPromises()
+
+  expect(wrapper.get("[data-composer-attribution-trigger]").text()).toBe("归入：事项B")
+  expect(wrapper.get("[data-composer-quote-source]").text()).toBe("引用自：事项B")
+
+  await input.setValue("改归 B 继续讨论")
+  await input.trigger("keydown", { key: "Enter" })
+  await flushPromises()
+
+  const switchBPayload = (api.send as ReturnType<typeof vi.fn>).mock.calls[1]![0] as Record<string, unknown>
+  expect(switchBPayload.attributionTicketId).toBe(ticketB.id)
+  expect(switchBPayload.replyTo).toBe("disp-b")
+  const switchBUserId = String(switchBPayload.messageId)
+  const switchBReplyId = getState().messages.find(m => m.role === "assistant" && m.sourceMessageId === switchBUserId)!.id
+
+  // After sending, still focused on A, composer resets to 「归入：事项A」, and B-attributed turn does NOT appear in Focus A
+  expect(wrapper.get("[data-composer-attribution-trigger]").text()).toBe("归入：事项A")
+  expect(renderedMessageIds(wrapper)).not.toContain(switchBUserId)
+  expect(renderedMessageIds(wrapper)).not.toContain(switchBReplyId)
+
+  // Switch focus to B -> B-attributed message (with quote preserved) and OA reply appear in B; A-attributed message does NOT
+  panel = await openTicketsPanel(wrapper)
+  await panel.get(`[data-ticket-focus-id="${ticketB.id}"]`).trigger("click")
+  await flushPromises()
+  expect(renderedMessageIds(wrapper)).toContain(switchBUserId)
+  expect(renderedMessageIds(wrapper)).toContain(switchBReplyId)
+  expect(renderedMessageIds(wrapper)).not.toContain(keepAUserId)
+  expect(renderedMessageIds(wrapper)).not.toContain(keepAReplyId)
+  expect(wrapper.find(`[data-super-message="${switchBUserId}"] [data-reply-quote="disp-b"]`).exists()).toBe(true)
+})
+
+test.each([false, true])("switching focus while waiting for OA reply preserves original send-time attribution for both user message and OA reply with shared IDs (mobile=%s)", async ios => {
+  const ticketA = makeTicket("ta", "事项A", { accentSlot: 6 })
+  const ticketB = makeTicket("tb", "事项B", { accentSlot: 19 })
+  const { wrapper, api, pendingReplies } = await mountView(makeRoom({
+    tickets: [ticketA, ticketB],
+    messageTicketLinks: { "m-a": [ticketA.id], "m-b": [ticketB.id] },
+    messages: [
+      makeMessage("m-a", { role: "user", text: "A 初始", ticketId: ticketA.id, ticketIds: [ticketA.id], state: "assigned" }),
+      makeMessage("m-b", { role: "user", text: "B 初始", ticketId: ticketB.id, ticketIds: [ticketB.id], state: "assigned" }),
+    ],
+  }), "zh-cmn-Hans-CN", { ios, deferReply: true })
+
+  // Enter Focus A and send "先讨论，不要改"
+  let panel = await openTicketsPanel(wrapper)
+  await panel.get(`[data-ticket-focus-id="${ticketA.id}"]`).trigger("click")
+  await flushPromises()
+
+  const input = wrapper.get("textarea")
+  await input.setValue("先讨论，不要改")
+  await input.trigger("keydown", { key: "Enter" })
+  await flushPromises()
+
+  const sentId = String((api.send as ReturnType<typeof vi.fn>).mock.calls[0]![0].messageId)
+  expect(renderedMessageIds(wrapper)).toEqual(["m-a", sentId])
+
+  // Switch focus from A -> B WHILE waiting for OA reply
+  panel = await openTicketsPanel(wrapper)
+  await panel.get(`[data-ticket-focus-id="${ticketB.id}"]`).trigger("click")
+  await flushPromises()
+  expect(wrapper.get("[data-ticket-focus-banner]").text()).toContain("聚焦中：事项B")
+  expect(wrapper.get("[data-composer-attribution-trigger]").text()).toBe("归入：事项B")
+  expect(renderedMessageIds(wrapper)).toEqual(["m-b"])
+
+  // Now OA finishes replying while user is still viewing Focus B
+  const replyId = pendingReplies.get(sentId)!.resolveReply("好的，我们先讨论，不动代码。")
+  // Trigger snapshot refresh (simulating poll/push update)
+  document.dispatchEvent(new Event("visibilitychange"))
+  await flushPromises()
+  // Also trigger via focus switch back to A and Show All after ensuring snapshot refreshed
+  await api.snapshot({ workspaceId: "ws-1" })
+  // Open settings or exit focus triggers refresh; simulate periodic refresh cleanly via visibilitychange after hidden -> visible
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" })
+  document.dispatchEvent(new Event("visibilitychange"))
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" })
+  document.dispatchEvent(new Event("visibilitychange"))
+  await flushPromises()
+
+  // Focus B MUST NOT contain A's user message or OA reply
+  expect(renderedMessageIds(wrapper)).toEqual(["m-b"])
+
+  // Switch back to Focus A -> BOTH user message and OA reply are in A with shared IDs
+  panel = await openTicketsPanel(wrapper)
+  await panel.get(`[data-ticket-focus-id="${ticketA.id}"]`).trigger("click")
+  await flushPromises()
+  expect(renderedMessageIds(wrapper)).toEqual(["m-a", sentId, replyId])
+
+  // Exit to Main Conversation -> exact same IDs appear once each
+  await wrapper.get("[data-ticket-focus-exit]").trigger("click")
+  await flushPromises()
+  expect(renderedMessageIds(wrapper)).toEqual(["m-a", "m-b", sentId, replyId])
+  expect(wrapper.findAll(`[data-super-message="${sentId}"]`)).toHaveLength(1)
+  expect(wrapper.findAll(`[data-super-message="${replyId}"]`)).toHaveLength(1)
 })
 
 test("one objective in the ticket list shows both workers, their status and source sessions", async () => {

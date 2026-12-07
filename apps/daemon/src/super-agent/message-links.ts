@@ -237,3 +237,43 @@ export function setMessageTicketLinks(room: SuperRoom, messageIds: readonly stri
     room.messageLinks[messageId] = [...normalized]
   }
 }
+
+/**
+ * Apply a user message's send-time display attribution to the turn and its direct OA replies.
+ * Attribution only determines where messages appear and never changes OA judgment or Worker routing:
+ * - Pure OA turns (no Worker intents): both the user message and its direct replies strictly inherit
+ *   the send-time attribution (`[ticketId]` or `[]` for OA main conversation only).
+ * - Worker-dispatched turns: preserve an explicit ticket attribution alongside dispatched ticket(s),
+ *   while OA-only (`null`) turns follow the dispatched ticket(s) without leaking into unrelated tickets.
+ */
+export function applyTurnSendAttribution(
+  room: SuperRoom,
+  source: Pick<StoredSuperMessage, "id" | "sendAttribution">,
+  directReplies: readonly { id: string; actionTicketId?: string }[],
+  dispatchedTicketIds: readonly string[],
+): void {
+  if (source.sendAttribution === undefined) return
+  const knownTicketIds = new Set(room.tickets.map(ticket => ticket.id))
+  const baseTicketId = typeof source.sendAttribution === "string" && knownTicketIds.has(source.sendAttribution)
+    ? source.sendAttribution
+    : undefined
+  const dispatched = dedupeTicketIds(dispatchedTicketIds, knownTicketIds)
+
+  if (!dispatched.length) {
+    const links = baseTicketId ? [baseTicketId] : []
+    setMessageTicketLinks(room, [source.id, ...directReplies.map(reply => reply.id)], links)
+    return
+  }
+
+  const sourceLinks = baseTicketId ? dedupeTicketIds([baseTicketId, ...dispatched], knownTicketIds) : dispatched
+  setMessageTicketLinks(room, [source.id], sourceLinks)
+  for (const reply of directReplies) {
+    const matchedDispatched = reply.actionTicketId && dispatched.includes(reply.actionTicketId)
+      ? [reply.actionTicketId]
+      : []
+    const replyLinks = baseTicketId
+      ? dedupeTicketIds([baseTicketId, ...matchedDispatched], knownTicketIds)
+      : matchedDispatched
+    setMessageTicketLinks(room, [reply.id], replyLinks)
+  }
+}

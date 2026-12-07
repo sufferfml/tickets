@@ -223,6 +223,16 @@
     "focusing": "フォーカス中：{name}",
     "showAll": "すべて表示",
     "focusEmpty": "「{name}」に関連付けられたメッセージはまだありません。",
+    "composerAttribution": {
+      "prefix": "帰属：",
+      "oaMainOnly": "OA メイン会話のみ",
+      "oaMainOnlyHint": "この送信のみ適用（フォーカス維持）",
+      "currentFocusHint": "フォーカス中",
+      "quotedTicketHint": "引用元",
+      "quotedFromPrefix": "引用元：",
+      "menuLabel": "このメッセージの帰属先を選択",
+      "chooseAria": "このメッセージの帰属先を選択（現在：{target}）"
+    },
     "archiveTicket": "チケットをアーカイブ",
     "restoreTicket": "チケットを復元",
     "archivedTickets": "アーカイブ済み（{count}）",

@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import type { AgentActor, AgentEvent, AgentSessionRecord, AgentSnapshot } from "@deskfleet/protocol/agent"
 import {
+  archivedTicketError,
+  extractSaVisibleMarkers,
   isValidAccentSlot,
   messageMatchesTicketFocus,
   resolveCanonicalMessageTicketIds,
@@ -34,6 +36,8 @@ class MemorySuperStore implements SuperStateStore {
 function createFakeWorkers() {
   let seqCounter = 0
   let sessionCounter = 0
+  let createCalls = 0
+  let submitCalls = 0
   const sessions = new Map<string, AgentSnapshot>()
   const events = new Map<string, AgentEvent[]>()
   const listeners = new Set<(event: AgentEvent) => void>()
@@ -60,6 +64,7 @@ function createFakeWorkers() {
   const workers: SuperWorkers = {
     handle: (async (method: string, params: Record<string, unknown>) => {
       if (method === "_deskfleet/session/create") {
+        createCalls++
         const id = `sess-${++sessionCounter}`
         const session: AgentSessionRecord = {
           id,
@@ -79,6 +84,7 @@ function createFakeWorkers() {
         return structuredClone(snap)
       }
       if (method === "_deskfleet/input/submit") {
+        submitCalls++
         const sessionId = String(params.sessionId)
         const snap = sessions.get(sessionId)!
         const inputId = `in-${++seqCounter}`
@@ -109,6 +115,14 @@ function createFakeWorkers() {
         emit(sessionId, "input", input, { inputId, turnId })
         emit(sessionId, "turn", snap.turns.at(-1)!, { inputId, turnId })
         return { sessionId, inputId, turnId }
+      }
+      if (method === "_deskfleet/session/archive") {
+        const sessionId = String(params.sessionId)
+        const snap = sessions.get(sessionId)!
+        snap.session.archiveState = "archived"
+        snap.session.updatedAt = now()
+        emit(sessionId, "session", structuredClone(snap.session))
+        return structuredClone(snap.session)
       }
       throw new Error(`Unsupported worker method: ${method}`)
     }) as SuperWorkers["handle"],
@@ -145,7 +159,7 @@ function createFakeWorkers() {
     emit(sessionId, "turn", structuredClone(turn), { turnId: turn.id, inputId: turn.initialInputId })
   }
 
-  return { workers, completeTurn }
+  return { workers, completeTurn, workerStats: () => ({ createCalls, submitCalls }) }
 }
 
 async function waitFor<T>(fn: () => Promise<T>, predicate: (value: T) => boolean, timeoutMs = 4000): Promise<T> {
@@ -161,7 +175,7 @@ async function waitFor<T>(fn: () => Promise<T>, predicate: (value: T) => boolean
 
 function createFixture() {
   const store = new MemorySuperStore()
-  const { workers, completeTurn } = createFakeWorkers()
+  const { workers, completeTurn, workerStats } = createFakeWorkers()
   const routeCalls: SuperRouteContext[] = []
   let routerFn: (ctx: SuperRouteContext) => Promise<SuperRouteResult> = async () => ({
     reason: "default direct reply",
@@ -183,7 +197,7 @@ function createFixture() {
   })
   const setRoute = (fn: (ctx: SuperRouteContext) => Promise<SuperRouteResult>) => { routerFn = fn }
   const snap = (service: SuperAgentService) => service.handle("_deskfleet/super-agent/snapshot", { workspaceId }, actor)
-  return { store, workers, completeTurn, makeService, setRoute, snap, routeCalls }
+  return { store, workers, completeTurn, workerStats, makeService, setRoute, snap, routeCalls }
 }
 
 test("acceptance scenario: discussion A -> interjection B -> quote A plan to execute retroactively links A Q&A, skips B, and shares links with coloring", async t => {
@@ -481,5 +495,265 @@ test("routeSuperMessage validates sourceDiscussionMessageIds and quoteRole stric
       }),
     }),
     /Unknown source discussion message/,
+  )
+})
+
+test("focus attribution acceptance: sending '先讨论，不要改' attributed to A keeps message and OA reply in A without starting any Worker, shares IDs, and user message produces no unread", async t => {
+  const f = createFixture()
+  let service = f.makeService()
+  await service.init()
+
+  // Seed active ticket A with a completed Worker session.
+  f.setRoute(async () => ({
+    reason: "create ticket A",
+    actions: [{ kind: "create", title: "事项 A", scope: "实现功能 A", prompt: "实现 A" }],
+  }))
+  await service.handle("_deskfleet/super-agent/send", { workspaceId, messageId: "u-seed-a", text: "创建事项 A" }, actor)
+  const seeded = await waitFor(() => f.snap(service), s => !!s.tickets[0]?.sessionId)
+  const ticketA = seeded.tickets[0]!
+  f.completeTurn(ticketA.sessionId!, "事项 A 初始任务已完成。")
+  await waitFor(() => f.snap(service), s => s.messages.some(m => m.role === "worker" && m.workerEvent === "result"))
+  const statsBefore = f.workerStats()
+
+  // Send "先讨论，不要改" attributed to A (no quote): OA answers directly with no ticketId and no Worker dispatch.
+  let seenCtx: SuperRouteContext | undefined
+  f.setRoute(async ctx => {
+    seenCtx = ctx
+    return {
+      reason: "user explicitly asked to discuss without edits",
+      actions: [{ kind: "answer", text: "好的，我们先讨论方案，暂时不做任何修改。" }],
+    }
+  })
+
+  const immediate = await service.handle("_deskfleet/super-agent/send", {
+    workspaceId,
+    messageId: "u-discuss-a",
+    text: "先讨论，不要改",
+    attributionTicketId: ticketA.id,
+  }, actor)
+
+  // Immediately attributed to A while routing, and user message produces NO unread marker!
+  assert.deepEqual(immediate.messageTicketLinks?.["u-discuss-a"], [ticketA.id])
+  const routingUserMsg = immediate.messages.find(m => m.id === "u-discuss-a")!
+  assert.deepEqual(routingUserMsg.ticketIds, [ticketA.id])
+  assert.equal(routingUserMsg.visibleSeq, undefined)
+  assert.equal(extractSaVisibleMarkers(immediate.messages, immediate.tickets).some(m => m.messageId === "u-discuss-a"), false)
+
+  const settled = await waitFor(() => f.snap(service), s => s.messages.some(m => m.id === "u-discuss-a" && m.state === "answered"))
+  const oaReply = settled.messages.find(m => m.role === "assistant" && m.sourceMessageId === "u-discuss-a")!
+
+  // Existing OA routing context was NOT altered into a forced quote or Worker continuation.
+  assert.equal(seenCtx?.quote, undefined)
+  assert.deepEqual(f.workerStats(), statsBefore, "Worker must NOT start due to focus or attribution")
+
+  // Single message records shared between main conversation and Ticket A with identical IDs.
+  assert.equal(settled.messages.filter(m => m.id === "u-discuss-a").length, 1)
+  assert.equal(settled.messages.filter(m => m.id === oaReply.id).length, 1)
+  assert.deepEqual(settled.messageTicketLinks?.["u-discuss-a"], [ticketA.id])
+  assert.deepEqual(settled.messageTicketLinks?.[oaReply.id], [ticketA.id])
+  assert.deepEqual(settled.messages.find(m => m.id === "u-discuss-a")?.ticketIds, [ticketA.id])
+  assert.deepEqual(oaReply.ticketIds, [ticketA.id])
+
+  // Unread compatibility: user message never produces an unread marker; OA reply produces one shared marker.
+  const markers = extractSaVisibleMarkers(settled.messages, settled.tickets)
+  assert.equal(markers.some(m => m.messageId === "u-discuss-a"), false)
+  assert.equal(markers.filter(m => m.messageId === oaReply.id).length, 1)
+
+  // Attribution persists cleanly across daemon restarts.
+  await service.close()
+  service = f.makeService()
+  await service.init()
+  t.after(() => service.close())
+  const restarted = await f.snap(service)
+  assert.deepEqual(restarted.messageTicketLinks?.["u-discuss-a"], [ticketA.id])
+  assert.deepEqual(restarted.messageTicketLinks?.[oaReply.id], [ticketA.id])
+})
+
+test("OA-only send override (attributionTicketId: null) keeps user message and OA reply out of tickets even when OA tags a ticket on answer, while new Worker creation still links its ticket", async t => {
+  const f = createFixture()
+  const service = f.makeService()
+  await service.init()
+  t.after(() => service.close())
+
+  // Seed ticket A.
+  f.setRoute(async () => ({
+    reason: "create A",
+    actions: [{ kind: "create", title: "事项 A", scope: "A", prompt: "执行 A" }],
+  }))
+  await service.handle("_deskfleet/super-agent/send", { workspaceId, messageId: "u-a", text: "做 A" }, actor)
+  const snapA = await waitFor(() => f.snap(service), s => !!s.tickets[0]?.sessionId)
+  const ticketA = snapA.tickets[0]!
+
+  // Explicit OA-only message while focused on A; even if OA tags ticketId=A on its answer, both stay OA-only.
+  f.setRoute(async () => ({
+    reason: "direct answer referencing A",
+    actions: [{ kind: "answer", text: "这是主对话中的说明。", ticketId: ticketA.id }],
+  }))
+  await service.handle("_deskfleet/super-agent/send", {
+    workspaceId,
+    messageId: "u-oa-only",
+    text: "仅在主对话问个概念",
+    attributionTicketId: null,
+  }, actor)
+  const afterOaOnly = await waitFor(() => f.snap(service), s => s.messages.some(m => m.id === "u-oa-only" && m.state === "answered"))
+  const oaReply = afterOaOnly.messages.find(m => m.role === "assistant" && m.sourceMessageId === "u-oa-only")!
+
+  assert.deepEqual(afterOaOnly.messageTicketLinks?.["u-oa-only"], [])
+  assert.deepEqual(afterOaOnly.messageTicketLinks?.[oaReply.id], [])
+  assert.deepEqual(afterOaOnly.messages.find(m => m.id === "u-oa-only")?.ticketIds, [])
+  assert.deepEqual(oaReply.ticketIds, [])
+  assert.equal(oaReply.ticketId, undefined)
+  assert.equal(oaReply.sessionId, undefined)
+  assert.equal(messageMatchesTicketFocus(oaReply.ticketIds ?? [], ticketA.id), false)
+  assert.equal(extractSaVisibleMarkers(afterOaOnly.messages, afterOaOnly.tickets).some(m => m.messageId === "u-oa-only"), false)
+  assert.equal(extractSaVisibleMarkers(afterOaOnly.messages, afterOaOnly.tickets).some(m => m.messageId === oaReply.id), true)
+
+  // OA-only override that explicitly asks OA to create a brand-new ticket C links to C (NOT A).
+  f.setRoute(async () => ({
+    reason: "new unrelated ticket C",
+    actions: [{ kind: "create", title: "事项 C", scope: "C", prompt: "做 C" }],
+  }))
+  await service.handle("_deskfleet/super-agent/send", {
+    workspaceId,
+    messageId: "u-new-c",
+    text: "新建独立任务 C",
+    attributionTicketId: null,
+  }, actor)
+  const afterC = await waitFor(() => f.snap(service), s => s.tickets.length === 2)
+  const ticketC = afterC.tickets[1]!
+  assert.deepEqual(afterC.messageTicketLinks?.["u-new-c"], [ticketC.id])
+  assert.equal(messageMatchesTicketFocus(afterC.messageTicketLinks?.["u-new-c"] ?? [], ticketA.id), false)
+})
+
+test("cross-ticket quote preserves replyTo and honors chosen attribution (keep A vs switch to B), surviving deferred reply and retry", async t => {
+  const f = createFixture()
+  const service = f.makeService()
+  await service.init()
+  t.after(() => service.close())
+
+  // Create tickets A and B.
+  f.setRoute(async () => ({
+    reason: "create A",
+    actions: [{ kind: "create", title: "事项 A", scope: "A", prompt: "执行 A" }],
+  }))
+  await service.handle("_deskfleet/super-agent/send", { workspaceId, messageId: "u-init-a", text: "启动 A" }, actor)
+  await waitFor(() => f.snap(service), s => s.tickets.length === 1)
+
+  f.setRoute(async () => ({
+    reason: "create B",
+    actions: [{ kind: "create", title: "事项 B", scope: "B", prompt: "执行 B" }],
+  }))
+  await service.handle("_deskfleet/super-agent/send", { workspaceId, messageId: "u-init-b", text: "启动 B" }, actor)
+  const seeded = await waitFor(() => f.snap(service), s => s.tickets.length === 2 && s.tickets.every(item => !!item.sessionId))
+  const [ticketA, ticketB] = seeded.tickets as [SuperSnapshot["tickets"][number], SuperSnapshot["tickets"][number]]
+
+  // 1. Focus A + quote B + KEEP attribution A: even when OA tags B on its direct answer, both message & OA reply stay in A and keep replyTo.
+  let releaseReplyA: (() => void) | undefined
+  f.setRoute(async ctx => {
+    assert.equal(ctx.quote?.messageId, "u-init-b")
+    await new Promise<void>(resolve => { releaseReplyA = resolve })
+    return {
+      reason: "discuss B's message in A's context",
+      actions: [{ kind: "answer", text: "已结合 B 的内容给出 A 的讨论建议。", ticketId: ticketB.id }],
+    }
+  })
+  await service.handle("_deskfleet/super-agent/send", {
+    workspaceId,
+    messageId: "u-quote-b-in-a",
+    text: "参考 B 的做法，A 这边先讨论",
+    replyTo: "u-init-b",
+    attributionTicketId: ticketA.id,
+  }, actor)
+  await waitFor(async () => Boolean(releaseReplyA), Boolean)
+  releaseReplyA!()
+  const afterKeepA = await waitFor(() => f.snap(service), s => s.messages.some(m => m.id === "u-quote-b-in-a" && m.state === "answered"))
+  const replyKeepA = afterKeepA.messages.find(m => m.role === "assistant" && m.sourceMessageId === "u-quote-b-in-a")!
+  assert.equal(afterKeepA.messages.find(m => m.id === "u-quote-b-in-a")?.replyTo, "u-init-b")
+  assert.deepEqual(afterKeepA.messageTicketLinks?.["u-quote-b-in-a"], [ticketA.id])
+  assert.deepEqual(afterKeepA.messageTicketLinks?.[replyKeepA.id], [ticketA.id])
+  assert.equal(messageMatchesTicketFocus(replyKeepA.ticketIds ?? [], ticketA.id), true)
+  assert.equal(messageMatchesTicketFocus(replyKeepA.ticketIds ?? [], ticketB.id), false)
+
+  // 2. Focus A + quote B + SWITCH attribution to B: both message (with replyTo preserved) & OA reply go to B.
+  f.setRoute(async ctx => {
+    assert.equal(ctx.quote?.messageId, "u-init-b")
+    return {
+      reason: "discuss B directly",
+      actions: [{ kind: "answer", text: "这是针对 B 的讨论回复。" }],
+    }
+  })
+  await service.handle("_deskfleet/super-agent/send", {
+    workspaceId,
+    messageId: "u-quote-b-in-b",
+    text: "那还是先在 B 里讨论",
+    replyTo: "u-init-b",
+    attributionTicketId: ticketB.id,
+  }, actor)
+  const afterSwitchB = await waitFor(() => f.snap(service), s => s.messages.some(m => m.id === "u-quote-b-in-b" && m.state === "answered"))
+  const replySwitchB = afterSwitchB.messages.find(m => m.role === "assistant" && m.sourceMessageId === "u-quote-b-in-b")!
+  assert.equal(afterSwitchB.messages.find(m => m.id === "u-quote-b-in-b")?.replyTo, "u-init-b")
+  assert.deepEqual(afterSwitchB.messageTicketLinks?.["u-quote-b-in-b"], [ticketB.id])
+  assert.deepEqual(afterSwitchB.messageTicketLinks?.[replySwitchB.id], [ticketB.id])
+
+  // 3. Failed route followed by retry preserves original send-time attribution.
+  let attempts = 0
+  f.setRoute(async () => {
+    attempts++
+    if (attempts === 1) throw new Error("Temporary coordinator error")
+    return { reason: "retried answer", actions: [{ kind: "answer", text: "重试后的答复仍在 A 中。" }] }
+  })
+  await service.handle("_deskfleet/super-agent/send", {
+    workspaceId,
+    messageId: "u-retry-a",
+    text: "先讨论一下重试场景",
+    attributionTicketId: ticketA.id,
+  }, actor)
+  await waitFor(() => f.snap(service), s => s.messages.some(m => m.id === "u-retry-a" && m.state === "failed"))
+  await service.handle("_deskfleet/super-agent/send", {
+    workspaceId,
+    messageId: "u-retry-a",
+    text: "先讨论一下重试场景",
+    retry: true,
+  }, actor)
+  const afterRetry = await waitFor(() => f.snap(service), s => s.messages.some(m => m.id === "u-retry-a" && m.state === "answered"))
+  const retryReply = afterRetry.messages.find(m => m.role === "assistant" && m.sourceMessageId === "u-retry-a")!
+  assert.deepEqual(afterRetry.messageTicketLinks?.["u-retry-a"], [ticketA.id])
+  assert.deepEqual(afterRetry.messageTicketLinks?.[retryReply.id], [ticketA.id])
+
+  // 4. Validation: unknown ticket, archived ticket, and mismatched duplicate messageId are rejected.
+  await assert.rejects(
+    service.handle("_deskfleet/super-agent/send", {
+      workspaceId,
+      messageId: "u-bad-ticket",
+      text: "hello",
+      attributionTicketId: "nonexistent-ticket",
+    }, actor),
+    /Unknown ticket in this workspace/,
+  )
+  await assert.rejects(
+    service.handle("_deskfleet/super-agent/send", {
+      workspaceId,
+      messageId: "u-quote-b-in-a",
+      text: "参考 B 的做法，A 这边先讨论",
+      replyTo: "u-init-b",
+      attributionTicketId: ticketB.id,
+    }, actor),
+    /Message ID already used for a different request/,
+  )
+  await service.handle("_deskfleet/super-agent/archiveTicket", {
+    workspaceId,
+    ticketId: ticketB.id,
+    sessionId: ticketB.sessionId ?? null,
+    archived: true,
+    operationId: "op-arch-b",
+  }, actor)
+  await assert.rejects(
+    service.handle("_deskfleet/super-agent/send", {
+      workspaceId,
+      messageId: "u-archived-attr",
+      text: "发给已归档事项",
+      attributionTicketId: ticketB.id,
+    }, actor),
+    new RegExp(archivedTicketError.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")),
   )
 })

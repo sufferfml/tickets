@@ -223,6 +223,16 @@
     "focusing": "聚焦中：{name}",
     "showAll": "显示全部",
     "focusEmpty": "「{name}」暂无关联消息。",
+    "composerAttribution": {
+      "prefix": "归入：",
+      "oaMainOnly": "仅 OA 主对话",
+      "oaMainOnlyHint": "仅本条生效，不退出聚焦",
+      "currentFocusHint": "当前聚焦",
+      "quotedTicketHint": "引用来源",
+      "quotedFromPrefix": "引用自：",
+      "menuLabel": "选择本条消息归属",
+      "chooseAria": "选择本条消息归属，当前：{target}"
+    },
     "archiveTicket": "归档事项",
     "restoreTicket": "恢复事项",
     "archivedTickets": "已归档（{count}）",

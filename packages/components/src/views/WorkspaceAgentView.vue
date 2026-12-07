@@ -7,7 +7,7 @@ import { useI18n } from "vue-i18n"
 import { RouterLink, useRouter } from "vue-router"
 import type { GithubRepositoryItem } from "@deskfleet/client/central"
 import type { DeskfleetDesktopApi } from "@deskfleet/client/desktop-api"
-import { classifyTicketInputs, resolveTicketBoardState, isValidAccentSlot, resolveRoomTicketAccentSlots, type FollowUpRunRecord, type SuperFeedbackItem, type SuperMessage, type SuperTicket, type SuperWorkerRequest, type SuperWorkspaceId } from "@deskfleet/protocol/super-agent"
+import { classifyTicketInputs, resolveFocusedSendAttribution, resolveTicketBoardState, isValidAccentSlot, resolveRoomTicketAccentSlots, type FollowUpRunRecord, type SuperFeedbackItem, type SuperMessage, type SuperTicket, type SuperWorkerRequest, type SuperWorkspaceId } from "@deskfleet/protocol/super-agent"
 import ConfirmDialog from "../components/common/ConfirmDialog.vue"
 import GithubIcon from "../components/common/GithubIcon.vue"
 import GithubPanel from "../components/details/GithubPanel.vue"
@@ -20,6 +20,7 @@ import SessionHeader from "../components/session/SessionHeader.vue"
 import UiButton from "../components/common/UiButton.vue"
 import UiDialog from "../components/common/UiDialog.vue"
 import ProjectModelMenu from "../components/composer/ProjectModelMenu.vue"
+import WorkspaceComposerAttribution from "../components/composer/WorkspaceComposerAttribution.vue"
 import SessionComposer from "../components/composer/SessionComposer.vue"
 import WorkspaceArchivedSegment from "../components/session/WorkspaceArchivedSegment.vue"
 import WorkspaceExecutionDetails from "../components/session/WorkspaceExecutionDetails.vue"
@@ -113,6 +114,7 @@ const { snapshot, draft, attachments, mentions, missingAttachments, discardMissi
     }
     if (needsReconcile) void agents.reconcileSessionList()
   },
+  () => effectiveSendAttribution.value,
 )
 useConnectionResume(() => { if (!offlineMachine.value) void refresh() })
 const workers = computed(() => snapshot.value?.workerProviders ?? providers.providers)
@@ -338,6 +340,23 @@ const focusedTicketId = ref<string>()
 const savedScrollBeforeFocus = ref<SavedFocusScroll>()
 const restoringFocusScroll = ref(false)
 const focusedTicket = computed(() => focusedTicketId.value ? tickets.value.get(focusedTicketId.value) : undefined)
+const activeFocusedTicket = computed(() => focusedTicket.value && !focusedTicket.value.archiveState ? focusedTicket.value : undefined)
+const activeTicketIds = computed(() => new Set(activeTickets.value.map(ticket => ticket.id)))
+const normalizedAttributionOverride = computed<string | null | undefined>(() => {
+  if (!activeFocusedTicket.value) return undefined
+  if (draft.attributionOverride === null) return null
+  if (typeof draft.attributionOverride === "string" && activeTicketIds.value.has(draft.attributionOverride)) {
+    return draft.attributionOverride
+  }
+  return undefined
+})
+const effectiveSendAttribution = computed(() =>
+  resolveFocusedSendAttribution(activeFocusedTicket.value?.id, normalizedAttributionOverride.value),
+)
+function updateAttributionOverride(next: string | null | undefined) {
+  if (next === undefined) delete draft.attributionOverride
+  else draft.attributionOverride = next
+}
 const displayedRows = computed(() => filterWorkspaceRowsByTicket(rows.value, focusedTicket.value?.id))
 watch([() => !!snapshot.value, focusedTicketId, tickets], ([ready, currentId, ticketMap]) => {
   if (ready && currentId && !ticketMap.has(currentId)) void exitTicketFocus(true)
@@ -370,6 +389,12 @@ const allArchivedSegmentIds = computed(() => {
   }
   return ids
 })
+watch([() => !!snapshot.value, activeTicketIds], ([ready, validIds]) => {
+  if (ready && typeof draft.attributionOverride === "string" && !validIds.has(draft.attributionOverride)) {
+    delete draft.attributionOverride
+  }
+})
+
 const transcriptEntries = computed(() => buildWorkspaceTranscript(displayedRows.value, stoppedTurns.value, manuallyFoldedIds.value, { foldArchived: !focusedTicket.value }))
 const locateTargets = computed(() => indexWorkspaceTranscriptLocateTargets(transcriptEntries.value))
 const expandedApprovals = ref(new Set<string>())
@@ -464,21 +489,43 @@ function resolveAbandonReEdit(mode: "restore-stashed" | "keep-as-draft") {
 }
 
 const quoteText = (message: SuperMessage) => message.text || message.attachments?.map(item => item.name).join(", ")
-function accentSlotForQuotedTarget(id: string): number | undefined {
+function ticketsForQuotedTarget(id: string): SuperTicket[] {
   const quotedRow = rowById.value.get(id)
-  if (quotedRow) return singleAccentSlotFor(quotedRow.linkedTickets)
+  if (quotedRow) return quotedRow.linkedTickets
   const existing = byId.value.get(id)
   if (existing) {
-    if (existing.ticketIds) return singleAccentSlotFor(existing.ticketIds.map(tid => tickets.value.get(tid)).filter((ticket): ticket is SuperTicket => !!ticket))
-    return existing.ticketId ? accentSlotOfTicket(tickets.value.get(existing.ticketId)) : undefined
+    const rawIds = snapshot.value?.messageTicketLinks && Object.prototype.hasOwnProperty.call(snapshot.value.messageTicketLinks, id)
+      ? snapshot.value.messageTicketLinks[id]
+      : existing.ticketIds ?? (existing.ticketId ? [existing.ticketId] : undefined)
+    if (rawIds?.length) {
+      const seen = new Set<string>()
+      const list: SuperTicket[] = []
+      for (const tid of rawIds) {
+        if (seen.has(tid)) continue
+        const ticket = tickets.value.get(tid)
+        if (!ticket) continue
+        seen.add(tid)
+        list.push(ticket)
+      }
+      return list
+    }
+    return []
   }
   const item = feedbackById.value.get(id)
   if (item) {
-    if (item.ticketId) return accentSlotOfTicket(tickets.value.get(item.ticketId))
+    if (item.ticketId) {
+      const ticket = tickets.value.get(item.ticketId)
+      return ticket ? [ticket] : []
+    }
     if ((item.kind === "ack" || item.kind === "milestone") && item.sourceMessageId) {
-      return singleAccentSlotFor(attributedTicketsForFeedbackItem(item, rowById.value.get(item.sourceMessageId)?.linkedTickets ?? [], tickets.value))
+      const sourceRow = rowById.value.get(item.sourceMessageId)
+      return attributedTicketsForFeedbackItem(item, sourceRow?.linkedTickets ?? [], tickets.value)
     }
   }
+  return []
+}
+function accentSlotForQuotedTarget(id: string): number | undefined {
+  return singleAccentSlotFor(ticketsForQuotedTarget(id))
 }
 const quoted = computed(() => {
   if (!draft.replyTo) return undefined
@@ -487,6 +534,7 @@ const quoted = computed(() => {
   const item = feedbackById.value.get(draft.replyTo)
   return item ? { id: item.itemId, role: "assistant" as const, text: item.text, createdAt: item.createdAt, ticketId: item.ticketId, sourceMessageId: item.sourceMessageId } : undefined
 })
+const quotedTickets = computed(() => draft.replyTo ? ticketsForQuotedTarget(draft.replyTo) : [])
 const quotedAccentSlot = computed(() => draft.replyTo ? accentSlotForQuotedTarget(draft.replyTo) : undefined)
 function replyQuote(id: string): { text: string; locatable: boolean; accentSlot?: number } | undefined {
   const existing = byId.value.get(id)
@@ -650,6 +698,7 @@ async function enterTicketFocus(ticketId: string) {
   if (!tickets.value.has(ticketId)) return
   if (!focusedTicketId.value) savedScrollBeforeFocus.value = captureCurrentScrollPosition()
   pane.value?.cancelSpring()
+  if (focusedTicketId.value !== ticketId) delete draft.attributionOverride
   focusedTicketId.value = ticketId
   ticketMenuOpen.value = false
   await nextTick()
@@ -737,6 +786,7 @@ onKeyStroke("Escape", event => {
 async function exitTicketFocus(restoreScroll = true) {
   const saved = savedScrollBeforeFocus.value
   focusedTicketId.value = undefined
+  delete draft.attributionOverride
   savedScrollBeforeFocus.value = undefined
   if (!restoreScroll || !saved) return
   await restoreSavedScroll(saved)
@@ -805,6 +855,7 @@ watch(attachmentScope, () => {
   progressBoardOpen.value = false
   savedScrollBeforeBoard.value = undefined
   focusedTicketId.value = undefined
+  delete draft.attributionOverride
   savedScrollBeforeFocus.value = undefined
   details.value = undefined
   locateToken++
@@ -820,7 +871,15 @@ function customizeAutomationOnboarding() {
   draft.text = "/automation configure maxFixRounds=3 "
   editor.value?.focus(true)
 }
-async function submit() { if (!focusedTicket.value) stickToBottom.value = true; await send() }
+async function submit() {
+  const targetAttribution = effectiveSendAttribution.value
+  if (!focusedTicket.value) stickToBottom.value = true
+  await send()
+  if (focusedTicket.value && targetAttribution === focusedTicket.value.id) {
+    await nextTick()
+    if (viewport.value) viewport.value.scrollTop = viewport.value.scrollHeight
+  }
+}
 function supportsFork(sessionId: string) {
   const session = agents.sessions[sessionId]
   return !session || session.archiveState === "active" && session.lifecycle === "ready" && !!session.capabilities?.fork
@@ -1165,6 +1224,16 @@ function hasVisibleFeedbackGroup(row: WorkspaceRow): boolean {
       <SessionComposer ref="editor" v-model="draft.text" v-model:attachments="attachments" v-model:mentions="mentions" :workspace-agent="commandMenu" :location="location" :coordinator-usage="snapshot?.coordinatorUsage" :disabled="!snapshot || saving" :submitting="sending" :submit-blocked="!!offlineMachine || draft.text.trim() === '/' || unsupportedAttachments || !!missingAttachments.length" :can-cancel="!!stopChoices.length && !stopDisabled" :cancel-label="cancelLabel" @cancel="composerStop" @submit="submit">
         <template #before-input>
           <WorkspaceReEditBanner v-if="reEdit" :source-message-id="reEdit.sourceMessageId" :has-stashed-draft="hasStashedDraft" :disabled="sending" :touch="touchWorkspace" @cancel="handleCancelReEdit" />
+          <WorkspaceComposerAttribution
+            v-if="activeFocusedTicket"
+            :focused-ticket="activeFocusedTicket"
+            :active-tickets="activeTickets"
+            :quoted-tickets="quotedTickets"
+            :override="normalizedAttributionOverride"
+            :disabled="busy || !snapshot"
+            :touch="touchWorkspace"
+            @update:override="updateAttributionOverride"
+          />
           <div
             v-if="quotedTicket"
             data-composer-ticket-quote
@@ -1175,7 +1244,21 @@ function hasVisibleFeedbackGroup(row: WorkspaceRow): boolean {
             <button type="button" data-clear-quoted-ticket :aria-label="t('superAgent.board.clearQuotedTicket')" :class="touchWorkspace && 'inline-flex min-h-11 min-w-11 items-center justify-center -my-2 -mr-2'" @click="delete draft.quotedTicketId"><X :size="14" aria-hidden="true" /></button>
           </div>
           <div v-if="quoted" data-composer-quote :data-sa-quote-rail="quotedAccentSlot !== undefined ? 'true' : undefined" :data-sa-accent-slot="quotedAccentSlot" class="mx-3 mt-3 flex items-center gap-2 border-l-2 pl-2 text-xs text-ui-text-muted" :class="quotedAccentSlot !== undefined ? 'sa-ticket-accent sa-ticket-rail' : 'border-ui-accent'">
-            <span class="min-w-0 flex-1 truncate">{{ quoteText(quoted) }}</span>
+            <div class="flex min-w-0 flex-1 flex-col gap-0.5">
+              <div v-if="quotedTickets.length" data-composer-quote-source class="flex min-w-0 items-center gap-1 text-[11px] leading-4">
+                <span class="shrink-0 text-ui-text-muted">{{ t('superAgent.composerAttribution.quotedFromPrefix') }}</span>
+                <span
+                  v-for="(qt, idx) in quotedTickets"
+                  :key="qt.id"
+                  :data-composer-quote-ticket-id="qt.id"
+                  :data-sa-accent-slot="accentSlotOfTicket(qt)"
+                  :title="qt.title"
+                  class="min-w-0 truncate"
+                  :class="accentSlotOfTicket(qt) !== undefined ? 'sa-ticket-accent sa-ticket-label' : 'font-medium text-ui-text'"
+                ><template v-if="idx > 0"> / </template>{{ qt.title }}</span>
+              </div>
+              <span class="min-w-0 truncate">{{ quoteText(quoted) }}</span>
+            </div>
             <button type="button" :aria-label="t('superAgent.clearQuote')" :class="touchWorkspace && 'inline-flex min-h-11 min-w-11 items-center justify-center -my-2 -mr-2'" @click="delete draft.replyTo"><X :size="14" aria-hidden="true" /></button>
           </div>
         </template>

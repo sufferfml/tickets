@@ -94,6 +94,26 @@ function linkIdentifier(value: unknown, label = "resource ID"): string {
   return value
 }
 
+export function parseSuperSendAttribution(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined
+  if (value === null) return null
+  return linkIdentifier(value, "attribution ticket ID")
+}
+
+/**
+ * Resolve the effective send-time display attribution from the active focused ticket
+ * and any explicit single-message override (`null` = OA main conversation only,
+ * `string` = specific ticket ID, `undefined` = follow current focus).
+ */
+export function resolveFocusedSendAttribution(
+  focusedTicketId: string | undefined,
+  override: string | null | undefined,
+): string | null | undefined {
+  if (override === null) return null
+  if (typeof override === "string" && override) return override
+  return focusedTicketId || undefined
+}
+
 export function parseSuperLinkMessage(value: unknown): SuperLinkMessageParams {
   const obj = linkObject(value)
   const workspaceId = obj.workspaceId === null ? null : linkIdentifier(obj.workspaceId, "workspace ID")

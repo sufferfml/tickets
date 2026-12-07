@@ -5,7 +5,9 @@ import {
   messageMatchesTicketFocus,
   parseSuperCreateTicket,
   parseSuperLinkMessage,
+  parseSuperSendAttribution,
   resolveCanonicalMessageTicketIds,
+  resolveFocusedSendAttribution,
 } from "./super-agent-links.ts"
 
 test("resolveCanonicalMessageTicketIds gives snapshotLinks authoritative precedence (including empty unlink overrides)", () => {
@@ -84,4 +86,20 @@ test("dedupeTicketIds, parseSuperLinkMessage, and parseSuperCreateTicket validat
     { workspaceId: "ws-1", messageId: "m-1", title: "跟进配色优化", scope: "只改标签" },
   )
   assert.throws(() => parseSuperCreateTicket({ workspaceId: "ws-1", messageId: "m-1", title: "   " }), /ticket title/i)
+})
+
+test("parseSuperSendAttribution and resolveFocusedSendAttribution handle focus default, OA-only override, and ticket override", () => {
+  assert.equal(parseSuperSendAttribution(undefined), undefined)
+  assert.equal(parseSuperSendAttribution(null), null)
+  assert.equal(parseSuperSendAttribution("ticket-a"), "ticket-a")
+  assert.throws(() => parseSuperSendAttribution(""), /attribution ticket ID/i)
+  assert.throws(() => parseSuperSendAttribution("   "), /attribution ticket ID/i)
+  assert.throws(() => parseSuperSendAttribution(123), /attribution ticket ID/i)
+  assert.throws(() => parseSuperSendAttribution(["ticket-a"]), /attribution ticket ID/i)
+
+  assert.equal(resolveFocusedSendAttribution(undefined, undefined), undefined)
+  assert.equal(resolveFocusedSendAttribution("ticket-a", undefined), "ticket-a")
+  assert.equal(resolveFocusedSendAttribution("ticket-a", null), null)
+  assert.equal(resolveFocusedSendAttribution("ticket-a", "ticket-b"), "ticket-b")
+  assert.equal(resolveFocusedSendAttribution(undefined, null), null)
 })

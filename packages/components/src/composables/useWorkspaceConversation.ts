@@ -32,6 +32,7 @@ export function useWorkspaceConversation(
   followHandoff: (workspaceId: string) => void,
   offline: () => boolean = () => false,
   onSnapshot?: (snapshot: SuperSnapshot) => void,
+  resolveSendAttribution?: () => string | null | undefined,
 ) {
   const { t } = useI18n()
   function messageOf(reason: unknown): string {
@@ -149,6 +150,7 @@ export function useWorkspaceConversation(
       text: draft.text,
       ...(draft.replyTo ? { replyTo: draft.replyTo } : {}),
       ...(draft.quotedTicketId ? { quotedTicketId: draft.quotedTicketId } : {}),
+      ...(draft.attributionOverride !== undefined ? { attributionOverride: draft.attributionOverride } : {}),
       ...(draft.selectedCommand ? { selectedCommand: { ...draft.selectedCommand, target: { ...draft.selectedCommand.target } } } : {}),
       ...(draft.mentions?.length ? { mentions: draft.mentions.map(item => ({ ...item, reference: { ...item.reference } })) } : {}),
       ...(draft.pending ? { pending: structuredClone(draft.pending) } : {}),
@@ -162,6 +164,7 @@ export function useWorkspaceConversation(
     draft.text = ""
     delete draft.replyTo
     delete draft.quotedTicketId
+    delete draft.attributionOverride
     delete draft.mentions
     delete draft.selectedCommand
     delete draft.pending
@@ -180,6 +183,8 @@ export function useWorkspaceConversation(
     else delete draft.replyTo
     if (stashed?.quotedTicketId) draft.quotedTicketId = stashed.quotedTicketId
     else delete draft.quotedTicketId
+    if (stashed?.attributionOverride !== undefined) draft.attributionOverride = stashed.attributionOverride
+    else delete draft.attributionOverride
     if (stashed?.mentions?.length) draft.mentions = stashed.mentions.map(item => ({ ...item, reference: { ...item.reference } }))
     else delete draft.mentions
     if (stashed?.selectedCommand) draft.selectedCommand = { ...stashed.selectedCommand, target: { ...stashed.selectedCommand.target } }
@@ -215,6 +220,7 @@ export function useWorkspaceConversation(
     else delete draft.replyTo
     if (source.quotedTicketId) draft.quotedTicketId = source.quotedTicketId
     else delete draft.quotedTicketId
+    delete draft.attributionOverride
     if (restoredMentions.length) draft.mentions = restoredMentions
     else delete draft.mentions
     delete draft.selectedCommand
@@ -525,6 +531,7 @@ export function useWorkspaceConversation(
           delete draft.selectedCommand
           delete draft.replyTo
           delete draft.quotedTicketId
+          delete draft.attributionOverride
           if (submitted.length) {
             const remaining = attachments.value.filter(item => !submitted.includes(item.id))
             drafts.files[key] = remaining
@@ -629,6 +636,7 @@ export function useWorkspaceConversation(
     const text = draft.text.trim()
     const replyTo = draft.replyTo
     const quotedTicketId = draft.quotedTicketId
+    const attributionTicketId = resolveSendAttribution?.()
     const reEditOf = draft.reEdit?.sourceMessageId
     const items = attachments.value
     const reused = workspaceReusedAttachments(items)
@@ -640,6 +648,7 @@ export function useWorkspaceConversation(
     const ids = items.map(item => item.id)
     const pending = draft.pending
     const matches = pending?.text === text && pending.replyTo === replyTo && pending.quotedTicketId === quotedTicketId && pending.reEditOf === reEditOf
+      && pending.attributionTicketId === attributionTicketId
       && JSON.stringify(pending.reusedAttachments ?? []) === JSON.stringify(reused)
       && JSON.stringify(pending.mentions ?? []) === JSON.stringify(references)
       && (pending.attachmentIds?.length ?? 0) === ids.length && ids.every((id, i) => id === pending.attachmentIds?.[i])
@@ -682,6 +691,7 @@ export function useWorkspaceConversation(
         text,
         ...(replyTo && { replyTo }),
         ...(quotedTicketId && { quotedTicketId }),
+        ...(attributionTicketId !== undefined ? { attributionTicketId } : {}),
         ...(reEditOf && { reEditOf }),
         ...(reused.length && { reusedAttachments: reused }),
         ...(command && { command }),

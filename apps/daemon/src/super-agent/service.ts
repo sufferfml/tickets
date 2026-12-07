@@ -18,7 +18,7 @@ import type { AgentActor, AgentSessionRecord, AgentSnapshot, AgentTurn } from "@
 import type { AgentConfiguration } from "@deskfleet/protocol/agent-configuration"
 import { createSuperEvidence, superHistoryExcerpt } from "./evidence.ts"
 import { allowsStoppedResume, attachedKeys, frontendContext, hasExplicitResumeIntent, PolicyRejectionError, quotedAttachmentSource, StoppedResumeBlockedError, stoppedTicketContinuationError, ticketOfQuote, routeSuperMessage, type SuperDecisionModel, type SuperRouteResult } from "./router.ts"
-import { computeSaWorkspaceSummary, inferLegacyArchiveSource, isConfirmedStoppedTurn, isValidAccentSlot, mergeSaMarkerRef, parseSuperCreateBacklogTicket, parseSuperCreateTicket, parseSuperLinkMessage, parseSuperMarkRead, parseSuperPauseTicket, parseSuperResumeTicket, parseSuperRetryTicketDispatch, parseSuperReusedAttachments, parseSuperUpdateBacklogTicket, resolveTicketBoardState, superRequestObject as object, superResourceId as identifier, parseSuperCommandTarget as commandTarget, superMessageText as text, superWorkerCommandName, superWorkerCommandTarget, type SuperCoordinatorOptions, type SuperCoordinatorPhase, type SuperHistorySource, type SuperMachineSummary, type SuperSend, type SuperSessionArchiveState, type SuperSnapshot, type SuperWorkerRequest, type SuperWorkspaceId, type SuperWorkspaceSummary } from "@deskfleet/protocol/super-agent"
+import { computeSaWorkspaceSummary, inferLegacyArchiveSource, isConfirmedStoppedTurn, isValidAccentSlot, mergeSaMarkerRef, parseSuperCreateBacklogTicket, parseSuperCreateTicket, parseSuperLinkMessage, parseSuperMarkRead, parseSuperPauseTicket, parseSuperResumeTicket, parseSuperRetryTicketDispatch, parseSuperReusedAttachments, parseSuperSendAttribution, parseSuperUpdateBacklogTicket, resolveTicketBoardState, superRequestObject as object, superResourceId as identifier, parseSuperCommandTarget as commandTarget, superMessageText as text, superWorkerCommandName, superWorkerCommandTarget, type SuperCoordinatorOptions, type SuperCoordinatorPhase, type SuperHistorySource, type SuperMachineSummary, type SuperSend, type SuperSessionArchiveState, type SuperSnapshot, type SuperWorkerRequest, type SuperWorkspaceId, type SuperWorkspaceSummary } from "@deskfleet/protocol/super-agent"
 import { bumpVisibleSeq, dispatchRecovery, effectiveWorkerSelection, emptyState, errorText, latestRetryableDispatchIntent, missingCoordinatorProvider, missingWorkerDispatch, missingWorkerProvider, note, publicRoom, roomFor, STOP_UNCONFIRMED_MS, superTaskText, userFocus, visibleStopState, type DispatchIntent, type StoredSuperTicket, type SuperRoom, type SuperStateStore, type SuperUserState } from "./state.ts"
 import { applyRestoredTicketState, assertCanArchiveTicket, assertCanRestoreTicket, assertHumanBoardActor, assertHumanNativeSessionActor, assertTicketVersion, BoardPolicyError, bumpTicketVersion, classifyTicketWithIntents, createBacklogTicketInRoom, hasBlockingPause, hasOtherLiveRoundIntents, prepareTicketClaimForRound, recordTicketDeliveryAndComplete, requireWorkerControlTicket, requireWorkspaceTicket, updateBacklogTicketInRoom } from "./board.ts"
 import { executeTicketPause, requestTicketPause, settleTicketPauseOutcome } from "./pause.ts"
@@ -37,7 +37,7 @@ import { answerFromAssignment, questionAssignment, submitWorkerAnswer, workerQue
 import { observeWorkerInputs, requestWorkspaceStop, stopWorkspaceDispatch, withdrawDispatch } from "./stop.ts"
 import { leaveArchivedTicket, mergeSessionArchiveState, roomWithArchives, ticketLifecycle } from "./archive.ts"
 import { allocateTicketAccent, backfillRoomTicketAccents, recordRoomRecentTicketAccent, releaseTicketAccentOccupancy, restoreTicketAccentOccupancy, roomNeedsTicketAccentBackfill, syncRoomAccentOccupancy } from "./accent.ts"
-import { appendMessageTicketLinks, expandEditableMessageGroup, isFoldedOperationMessage, resolveCreateDiscussionLinks, resolveRoomMessageLinks, setMessageTicketLinks } from "./message-links.ts"
+import { appendMessageTicketLinks, applyTurnSendAttribution, expandEditableMessageGroup, isFoldedOperationMessage, resolveCreateDiscussionLinks, resolveRoomMessageLinks, setMessageTicketLinks } from "./message-links.ts"
 import { archivedTicketError, type FollowUpAuthReceipt, type FollowUpRunRecord, type FollowUpRunsPage, type FollowUpSourceRecord, type FollowUpSourcesResponse, type SuperFeedbackItem, type SuperFeedbackProcessResult, type SuperFeedbackPush, type SuperFeedbackSubscribeResult, type SuperWorkerReportReceipt } from "@deskfleet/protocol/super-agent"
 import { parseFollowUpAuthMutation, parseFollowUpSourceUpdate, type FollowUpAuthMutation, type FollowUpAuthSummary, type FollowUpSourceKind, type FollowUpSourceUpdateRequest } from "@deskfleet/protocol/super-agent-follow-up"
 export interface SuperFollowUpHost {
@@ -1194,11 +1194,13 @@ export class SuperAgentService {
       }
       const blocks: SuperAttachment[] = [...reusedBlocks, ...rawBlocks]
       if (blocks.length) assertAttachmentBudget(blocks)
+      const attributionTicketId = parseSuperSendAttribution(arg.attributionTicketId)
       const request: SuperSend = {
         workspaceId, messageId,
         text: arg.text === "" && (blocks.length || arg.retry) ? "" : text(arg.text),
         replyTo: arg.replyTo === undefined ? undefined : identifier(arg.replyTo),
         quotedTicketId: arg.quotedTicketId === undefined ? undefined : identifier(arg.quotedTicketId),
+        ...(attributionTicketId !== undefined ? { attributionTicketId } : {}),
         ...(reEditOf && { reEditOf }),
         command: commandTarget(arg.command),
         timeZone: validTimeZone(arg.timeZone),
@@ -1217,7 +1219,11 @@ export class SuperAgentService {
         if (request.replyTo && !room?.messages.some(m => m.id === request.replyTo) && !room?.feedbackItems?.some(f => f.itemId === request.replyTo)) throw new Error("Quoted message is outside this workspace conversation")
         const accepted = room?.messages.find(m => m.id === request.messageId)
         if (arg.retry && !accepted) throw new Error("Unknown message to retry")
-        if (accepted && (accepted.attachmentKeys?.[0] !== key || accepted.text !== request.text || accepted.replyTo !== request.replyTo || accepted.quotedTicketId !== request.quotedTicketId || accepted.reEditOf !== request.reEditOf)) throw new Error("Message ID already used for a different request")
+        if (accepted && (accepted.attachmentKeys?.[0] !== key || accepted.text !== request.text || accepted.replyTo !== request.replyTo || accepted.quotedTicketId !== request.quotedTicketId || accepted.reEditOf !== request.reEditOf || ((!arg.retry || arg.attributionTicketId !== undefined) && accepted.sendAttribution !== request.attributionTicketId))) throw new Error("Message ID already used for a different request")
+        if (!accepted && typeof request.attributionTicketId === "string") {
+          if (!room?.tickets.some(ticket => ticket.id === request.attributionTicketId)) throw new Error("Unknown ticket in this workspace")
+          this.#checkTicketTarget(room, request.attributionTicketId)
+        }
         if (!accepted && request.reEditOf) {
           if (!room || !this.#isConfirmedStoppedTurn(room, existing?.intents ?? [], request.reEditOf)) {
             throw new Error("Only a confirmed stopped request can be re-edited")
@@ -1275,6 +1281,7 @@ export class SuperAgentService {
           if (prior.role !== "user" || prior.text !== request.text || prior.replyTo !== request.replyTo ||
             prior.quotedTicketId !== request.quotedTicketId ||
             prior.reEditOf !== request.reEditOf ||
+            ((!arg.retry || arg.attributionTicketId !== undefined) && prior.sendAttribution !== request.attributionTicketId) ||
             ((!arg.retry || request.command) && !sameCommandTarget(prior.command, request.command)) ||
             ((!arg.retry || arg.mentions !== undefined) && !isDeepStrictEqual(prior.mentions, request.mentions)) ||
             ((!arg.retry || key !== undefined) && prior.attachmentKeys?.[0] !== key)) throw new Error("Message ID already used for a different request")
@@ -1399,6 +1406,10 @@ export class SuperAgentService {
         if (request.replyTo && !room.messages.some(message => message.id === request.replyTo) && !room.feedbackItems?.some(item => item.itemId === request.replyTo)) throw new Error("Quoted message is outside this workspace conversation")
         if (request.quotedTicketId && !room.tickets.some(ticket => ticket.id === request.quotedTicketId)) throw new Error("Quoted ticket is outside this workspace conversation")
         this.#checkMessageTicketTargets(room, request)
+        if (typeof request.attributionTicketId === "string") {
+          if (!room.tickets.some(ticket => ticket.id === request.attributionTicketId)) throw new Error("Unknown ticket in this workspace")
+          this.#checkTicketTarget(room, request.attributionTicketId)
+        }
         if (request.command) {
           const baseRoom = roomWithArchives(room, this.#workerSessions)
           const expected = superWorkerCommandTarget({ ...baseRoom, messageTicketLinks: resolveRoomMessageLinks(baseRoom), provider: this.#defaultProvider(uid, room), ...(room.feedbackItems?.length ? { feedback: { cursor: 0, previewGeneration: "", items: room.feedbackItems, processes: [] } } : {}) }, request.replyTo)
@@ -1414,14 +1425,22 @@ export class SuperAgentService {
           throw new Error("DeskFleet SA is draining active tasks for self-update; new tasks are temporarily paused.")
         }
         note(room, request.text, { id: request.messageId, role: "user", state: styleOnly ? "answered" : "routing", replyTo: request.replyTo, ...(request.quotedTicketId && { quotedTicketId: request.quotedTicketId }), ...(request.reEditOf && { reEditOf: request.reEditOf }), actor, revision: 0,
+          ...(request.attributionTicketId !== undefined && { sendAttribution: request.attributionTicketId }),
           ...((style || room.adhdEnabled) && { adhdEnabled: !!room.adhdEnabled }),
           ...(request.timeZone && { clientTimeZone: request.timeZone }),
           ...(request.command && { command: request.command }), ...(request.mentions && { mentions: request.mentions }),
           ...(key ? { attachmentKeys: [key], attachments: blocks.map(attachmentInfo) } : {}) })
+        if (request.attributionTicketId !== undefined) {
+          setMessageTicketLinks(room, [request.messageId], request.attributionTicketId ? [request.attributionTicketId] : [])
+          if (typeof request.attributionTicketId === "string") recordRoomRecentTicketAccent(room, request.attributionTicketId)
+        }
         if (styleOnly) {
           const reply = note(room, style.enabled ? "ADHD mode is on for this conversation." : "ADHD mode is off.", {
             sourceMessageId: request.messageId, adhdModeNotice: style.enabled ? "enabled" : "disabled",
           })
+          if (request.attributionTicketId !== undefined) {
+            setMessageTicketLinks(room, [reply.id], request.attributionTicketId ? [request.attributionTicketId] : [])
+          }
           bumpVisibleSeq(room, reply)
           return false
         }
@@ -1454,6 +1473,12 @@ export class SuperAgentService {
             const liveRoom = roomFor(state, workspaceId)
             const msg = liveRoom.messages.find(item => item.id === request.messageId)
             if (msg && msg.state === "routing") msg.state = "answered"
+            if (msg?.sendAttribution !== undefined) {
+              const directReplies = liveRoom.messages
+                .filter(item => item.role === "assistant" && item.sourceMessageId === msg.id && !isFoldedOperationMessage(liveRoom, item))
+                .map(item => ({ id: item.id, actionTicketId: item.ticketId }))
+              applyTurnSendAttribution(liveRoom, msg, directReplies, [])
+            }
           })
           this.#feedback.notifySnapshotDirty(uid, workspaceId, request.messageId)
         } else {
@@ -1909,7 +1934,7 @@ export class SuperAgentService {
       }
       original.corrections ??= []
       original.corrections.push({ fromTicketId: original.correctedTicketId || original.ticketId, toTicketId: ticketId, actor, createdAt: new Date().toISOString() })
-      original.ticketId = undefined; original.sessionId = undefined
+      original.ticketId = undefined; original.sessionId = undefined; delete original.sendAttribution
       if (room.messageLinks) delete room.messageLinks[original.id]
       original.correctedTicketId = ticketId; original.state = "routing"; original.reason = undefined
       original.revision = (original.revision || 0) + 1; original.actor = actor; original.retryable = undefined
@@ -2277,6 +2302,7 @@ export class SuperAgentService {
       source.sourceReportId = cited?.report?.messageId ?? readReports.at(-1)
       source.historySources = historySources.length ? historySources : undefined
       const chosen = new Set<string>()
+      const directReplies: { id: string; actionTicketId?: string }[] = []
       const split = decision.actions.filter(action => ["create", "claim", "continue", "stop"].includes(action.kind)).length > 1
       let question: SuperRoom["pendingQuestion"]
       let nextResumeConfirmation: SuperRoom["pendingResumeConfirmation"]
@@ -2334,6 +2360,7 @@ export class SuperAgentService {
             provenance: outcome.provenance,
             ...(outcome.clarifyOptions?.length ? { options: outcome.clarifyOptions } : {}),
           })
+          directReplies.push({ id: schedNote.id })
           bumpVisibleSeq(room, schedNote)
           continue
         }
@@ -2361,7 +2388,17 @@ export class SuperAgentService {
           continue
         }
         if (action.kind === "answer" || action.kind === "clarify") {
-          const reply = note(room, text(action.text), { ticketId: ticket?.id, sessionId: ticket?.sessionId, sourceMessageId: source.id, sourceReportId: source.sourceReportId, ...(action.kind === "clarify" && cited?.choices && { reportChoices: cited.choices }), historySources: source.historySources, options: action.options })
+          const replyTicket = ticket && (source.sendAttribution === undefined || source.sendAttribution === ticket.id) ? ticket : undefined
+          const reply = note(room, text(action.text), {
+            ticketId: replyTicket?.id,
+            sessionId: replyTicket?.sessionId,
+            sourceMessageId: source.id,
+            sourceReportId: source.sourceReportId,
+            ...(action.kind === "clarify" && cited?.choices && { reportChoices: cited.choices }),
+            historySources: source.historySources,
+            options: action.options,
+          })
+          directReplies.push({ id: reply.id, actionTicketId: ticket?.id })
           bumpVisibleSeq(room, reply)
           if (ticket) chosen.add(ticket.id)
           if (ticket && action.options?.length) question = { ticketId: ticket.id, options: [...action.options], optionDisposition: action.optionDisposition }
@@ -2638,9 +2675,17 @@ export class SuperAgentService {
       const focus = chosen.size === 1 ? [...chosen][0] : undefined
       userFocus(room, focus); room.pendingQuestion = question
       room.pendingResumeConfirmation = nextResumeConfirmation
-      source.ticketId = focus; source.sessionId = room.tickets.find(item => item.id === focus)?.sessionId
+      const attachSourceTicket = !!focus && (schedule.intents.length > 0 || schedule.objectives.length > 0 || source.sendAttribution === undefined || source.sendAttribution === focus)
+      source.ticketId = attachSourceTicket ? focus : undefined
+      source.sessionId = attachSourceTicket ? room.tickets.find(item => item.id === focus)?.sessionId : undefined
       source.state = schedule.intents.length || schedule.objectives.length ? "assigned" : "answered"; source.reason = decision.reason
-      schedule.feedbackItems.push(...recordAppliedRouteFeedback({ room, source, focus, intents: schedule.intents, publicFeedback: decision.publicFeedback }))
+      applyTurnSendAttribution(room, source, directReplies, schedule.intents.map(intent => intent.ticketId))
+      const feedbackFocus = schedule.intents.length || schedule.objectives.length
+        ? focus
+        : source.sendAttribution !== undefined
+          ? (source.sendAttribution ?? undefined)
+          : focus
+      schedule.feedbackItems.push(...recordAppliedRouteFeedback({ room, source, focus: feedbackFocus, intents: schedule.intents, publicFeedback: decision.publicFeedback }))
       return schedule
     })
     for (const id of next.objectives) this.#advanceObjective(uid, workspaceId, id)

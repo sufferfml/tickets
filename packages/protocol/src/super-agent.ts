@@ -179,7 +179,9 @@ export {
   messageMatchesTicketFocus,
   parseSuperCreateTicket,
   parseSuperLinkMessage,
+  parseSuperSendAttribution,
   resolveCanonicalMessageTicketIds,
+  resolveFocusedSendAttribution,
 } from "./super-agent-links.ts"
 
 export type { StoppedTurnTicketLike } from "./super-agent-reedit.ts"
@@ -503,6 +505,8 @@ export interface SuperSend {
   replyTo?: string
   /** Explicit ticket ID quoted into the composer (context only, never auto-dispatches or changes focus). */
   quotedTicketId?: string
+  /** Explicit display attribution chosen at send time: ticket ID, null for OA main conversation only, or omitted when unfocused. */
+  attributionTicketId?: string | null
   /** Explicit user message ID of the confirmed-stopped turn that this message revises. */
   reEditOf?: string
   retry?: boolean

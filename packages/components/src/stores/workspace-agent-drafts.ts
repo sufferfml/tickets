@@ -19,6 +19,7 @@ export interface StashedWorkspaceDraft {
   text: string
   replyTo?: string
   quotedTicketId?: string
+  attributionOverride?: string | null
   selectedCommand?: { kind: "command" | "skill"; name: string; replyTo?: string; target: SuperWorkerCommandTarget }
   mentions?: ComposerMention[]
   pending?: Omit<SuperSend, "attachments"> & { attachmentIds?: string[] }
@@ -36,6 +37,8 @@ export interface WorkspaceAgentDraft {
   text: string
   replyTo?: string
   quotedTicketId?: string
+  /** Single-message attribution override while focused: null = OA main chat only, string = ticket ID, undefined = follow focus. */
+  attributionOverride?: string | null
   selectedCommand?: { kind: "command" | "skill"; name: string; replyTo?: string; target: SuperWorkerCommandTarget }
   mentions?: ComposerMention[]
   /** Retain the original id until the daemon acknowledges the submitted content. */

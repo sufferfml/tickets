@@ -21,6 +21,8 @@ export interface StoredSuperMessage extends SuperMessage {
   clientTimeZone?: string
   correctedTicketId?: string
   corrections?: { fromTicketId?: string; toTicketId: string; actor: AgentActor; createdAt: string }[]
+  /** Explicit display attribution captured at send time (`string` ticket ID or `null` for OA main chat only). Never alters OA routing authority. */
+  sendAttribution?: string | null
   options?: string[]
 }
 export interface StoredSuperTicket extends SuperTicket {
@@ -292,7 +294,7 @@ export function publicRoom(room: SuperRoom, coordinator: SuperCoordinator | unde
     ...(room.lastRead ? { lastRead: { ...room.lastRead } } : {}),
     ...(room.readErrorKeys?.length ? { readErrorKeys: [...room.readErrorKeys] } : {}),
     ...(Object.keys(messageTicketLinks).length ? { messageTicketLinks } : {}),
-    messages: room.messages.map(({ actor, clientTimeZone, correctedTicketId, corrections, options, attachmentKeys, workerRequestId, adhdEnabled, automationDispatchBrief, automationOverrides, automationTaskText, ...message }) => {
+    messages: room.messages.map(({ actor, clientTimeZone, correctedTicketId, corrections, sendAttribution, options, attachmentKeys, workerRequestId, adhdEnabled, automationDispatchBrief, automationOverrides, automationTaskText, ...message }) => {
       if (message.state === "routing") message.coordinatorPhase = phaseFor?.(message) ?? "waitingForCoordinator"
       if (message.workerEvent === "permission" || message.workerEvent === "question") message.text = withoutWorkerLink(message.text)
       if (message.role === "user" && actor?.userId) {
