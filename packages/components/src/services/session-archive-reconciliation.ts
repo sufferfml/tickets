@@ -81,11 +81,11 @@ export function archiveStatesFromRecords(records: readonly AgentSessionRecord[])
 
 export interface AuthoritativeArchiveFetchOptions {
   api: AgentSignalingApi
-  catalog: Pick<CatalogApi, "list">
-  connected: () => boolean
-  listOverConnectedClient: () => Promise<AgentSessionRecord[]>
+  catalog?: CatalogApi
+  connected?: () => boolean
+  listOverConnectedClient?: () => Promise<AgentSessionRecord[]>
   isDisposed: () => boolean
-  controlUnsupported: { value: boolean }
+  controlUnsupported?: { value: boolean }
 }
 
 /**
@@ -98,7 +98,8 @@ export interface AuthoritativeArchiveFetchOptions {
 export async function fetchAuthoritativeSessionArchiveStates(
   options: AuthoritativeArchiveFetchOptions,
 ): Promise<Record<string, SessionArchiveStateEntry> | undefined> {
-  const { api, catalog, connected, listOverConnectedClient, isDisposed, controlUnsupported } = options
+  const { api, catalog, connected, listOverConnectedClient, isDisposed } = options
+  const controlUnsupported = options.controlUnsupported ?? { value: false }
   const isLiveReady = () => !!api.history?.available() && (!api.history.liveReady || api.history.liveReady())
   if (!isLiveReady()) return undefined
 
@@ -113,7 +114,7 @@ export async function fetchAuthoritativeSessionArchiveStates(
       if (Array.isArray(records)) {
         listStates = archiveStatesFromRecords(records)
         const needsActivity = Object.values(listStates).some(entry => entry.archiveState !== "archived" && entry.working === undefined)
-        if (!needsActivity) return listStates
+        if (!needsActivity || !catalog) return listStates
       }
     } catch (reason) {
       if (isDisposed()) return undefined
@@ -125,7 +126,7 @@ export async function fetchAuthoritativeSessionArchiveStates(
   if (!shouldFallback && !listStates) return undefined
   if (!isLiveReady()) return listStates
 
-  if (api.control) {
+  if (api.control && catalog) {
     try {
       const liveCatalog = await catalog.list({ live: true, background: true })
       if (isDisposed()) return undefined
@@ -141,7 +142,7 @@ export async function fetchAuthoritativeSessionArchiveStates(
   if (!isLiveReady()) return undefined
 
   if (api.connectChannel) {
-    if (connected()) {
+    if (connected?.() && listOverConnectedClient) {
       try {
         const records = await listOverConnectedClient()
         if (isDisposed()) return undefined

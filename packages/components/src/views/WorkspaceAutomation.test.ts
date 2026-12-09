@@ -9,6 +9,7 @@ import { getClient } from "@deskfleet/client/platform"
 import type { SuperSnapshot } from "@deskfleet/protocol/super-agent"
 import { platformClientKey } from "../composables/usePlatformClient.ts"
 import { i18n } from "../i18n/index.ts"
+import { mockSuperAgentApi } from "../test/super-agent.ts"
 import WorkspaceAgentView from "./WorkspaceAgentView.vue"
 
 async function flush() {
@@ -26,9 +27,6 @@ test("WorkspaceAgentView offers built-in /automation and $automation and renders
     coordinator: "codex",
     coordinatorProviders: [{ id: "codex", name: "Codex" }],
     workerProviders: [{ id: "codex", name: "Codex" }],
-    supportsWorkerCommands: true,
-    supportsComposerMentions: true,
-    supportsAdhdSkill: true,
     supportsAutomationSkill: true,
     automation: {
       configured: true,
@@ -85,12 +83,12 @@ test("WorkspaceAgentView offers built-in /automation and $automation and renders
   }
 
   const send = vi.fn(async () => snap)
-  const api: NonNullable<DeskfleetDesktopApi["superAgent"]> = {
+  const api: NonNullable<DeskfleetDesktopApi["superAgent"]> = mockSuperAgentApi({
     snapshot: vi.fn(async () => snap),
     send,
     correct: vi.fn(async () => snap),
     settings: vi.fn(async () => snap),
-  }
+  })
 
   const router = createRouter({
     history: createMemoryHistory(),
@@ -200,14 +198,14 @@ test("touch WorkspaceAgentView provides tappable automation onboarding, resume c
 
   const automationConfigure = vi.fn(async () => configuredSnap)
   const automationResume = vi.fn(async () => resumedSnap)
-  const api: NonNullable<DeskfleetDesktopApi["superAgent"]> = {
+  const api: NonNullable<DeskfleetDesktopApi["superAgent"]> = mockSuperAgentApi({
     snapshot: vi.fn(async () => pendingSnap),
     send: vi.fn(async () => pendingSnap),
     correct: vi.fn(async () => pendingSnap),
     settings: vi.fn(async () => pendingSnap),
     automationConfigure,
     automationResume,
-  }
+  })
 
   const router = createRouter({
     history: createMemoryHistory(),

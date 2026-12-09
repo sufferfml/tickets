@@ -20,6 +20,7 @@ import { afterEach, expect, test, vi } from "vitest"
 import MachineSection from "../components/sidebar/MachineSection.vue"
 import { accountSessionKey } from "../composables/useAccountSession.ts"
 import { platformClientKey } from "../composables/usePlatformClient.ts"
+import { mockSuperAgentApi } from "../test/super-agent.ts"
 import {
   createWorkspaceAgentSummary,
   workspaceAgentSummaryKey,
@@ -197,7 +198,7 @@ function createSharedRoomServer(initial: SuperSnapshot) {
   }
 
   function createApi(opts: { offline?: () => boolean } = {}): SuperAgentApi {
-    return {
+    return mockSuperAgentApi({
       snapshot: vi.fn<SuperAgentApi["snapshot"]>(async () => currentSnapshot()),
       send: vi.fn<SuperAgentApi["send"]>(async () => currentSnapshot()),
       correct: vi.fn<SuperAgentApi["correct"]>(async () => currentSnapshot()),
@@ -237,7 +238,7 @@ function createSharedRoomServer(initial: SuperSnapshot) {
           }
         },
       ),
-    }
+    })
   }
 
   return {

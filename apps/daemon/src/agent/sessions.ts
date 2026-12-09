@@ -43,16 +43,15 @@ export interface AgentSessionDefaultsHost {
   authorize?: (actor: AgentActor) => Promise<AgentActor>
 }
 
-function withAdhdSkill<T extends AgentConfiguration | null>(configuration: T): T {
+function withAutomationSkill<T extends AgentConfiguration | null>(configuration: T): T {
   if (!configuration) return configuration
   return {
     ...configuration,
-    supportsAdhdSkill: true,
     supportsAutomationSkill: true,
     ...(configuration.matrix ? {
       matrix: {
         ...configuration.matrix,
-        configurations: configuration.matrix.configurations.map(entry => ({ ...entry, supportsAdhdSkill: true, supportsAutomationSkill: true })),
+        configurations: configuration.matrix.configurations.map(entry => ({ ...entry, supportsAutomationSkill: true })),
       },
     } : {}),
   } as T
@@ -315,7 +314,7 @@ export class AgentSessions {
   async handle(method: AgentMethod, value: unknown, actor: AgentActor): Promise<unknown> {
     if (this.#closed) throw new Error("Agent service is stopping")
     const params = requestParams(value)
-    if (method === "_deskfleet/agent/configuration") return this.#track(this.#discovery.configuration(params, actor)).then(withAdhdSkill)
+    if (method === "_deskfleet/agent/configuration") return this.#track(this.#discovery.configuration(params, actor)).then(withAutomationSkill)
     if (method === "_deskfleet/agent/usage") return this.#track(this.#discovery.usage(params))
     if (method === "_deskfleet/session-defaults/get") {
       if (!this.#sessionDefaults) return emptySessionDefaultsSnapshot()
@@ -336,7 +335,7 @@ export class AgentSessions {
       if (params.composer !== undefined && typeof params.composer !== "boolean") throw new Error("Invalid composer discovery flag")
       await this.#provisioning.ready(sessionId)
       await this.journal.session(sessionId)
-      return this.#track(this.#runtime(sessionId).configuration(this.#closing.signal, params.composer === true)).then(withAdhdSkill)
+      return this.#track(this.#runtime(sessionId).configuration(this.#closing.signal, params.composer === true)).then(withAutomationSkill)
     }
     if (method === "_deskfleet/composer/references" || method === "_deskfleet/composer/resolve") return this.#composer(method, params, actor)
     if (method === "_deskfleet/session/list") return this.journal.list()
@@ -500,7 +499,7 @@ export class AgentSessions {
       if (method === "_deskfleet/session/configure") {
         if (params.provider !== undefined && params.provider !== session.provider) throw new Error("A Session's Agent cannot be changed")
         validateAgentConfigurationSelection(params)
-        const result = withAdhdSkill(await this.#runtime(sessionId).configure(params as AgentConfigurationSelection))
+        const result = withAutomationSkill(await this.#runtime(sessionId).configure(params as AgentConfigurationSelection))
         await this.journal.complete(command, result)
         return result
       }

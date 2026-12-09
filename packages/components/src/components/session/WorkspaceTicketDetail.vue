@@ -5,7 +5,6 @@ import { DialogTitle } from "reka-ui"
 import { X } from "@lucide/vue"
 import { resolveTicketBoardState, type SuperTicket } from "@deskfleet/protocol/super-agent"
 import { deliveryText } from "../../services/workspace-delivery.ts"
-import { workerSummary } from "../../services/workspace-message-timeline.ts"
 import UiDialog from "../common/UiDialog.vue"
 import AgentContent from "./AgentContent.vue"
 
@@ -40,7 +39,7 @@ const columnLabel = computed(() => t(`superAgent.board.columns.${state.value.col
         <h3 class="m-0 mb-1 text-xs font-medium text-ui-text-muted">{{ t("superAgent.board.latestAcceptance") }}</h3>
         <p class="m-0 whitespace-pre-wrap">{{ ticket.latestAcceptance }}</p>
       </section>
-      <p v-if="ticket.summary && ticket.summary !== ticket.scope && ticket.summary !== ticket.title" class="m-0 whitespace-pre-wrap">{{ workerSummary(ticket.summary, t("superAgent.actions.workerNotStarted")) }}</p>
+      <p v-if="ticket.summary && ticket.summary !== ticket.scope && ticket.summary !== ticket.title" class="m-0 whitespace-pre-wrap">{{ ticket.summary }}</p>
       <p v-if="state.column === 'archived' && state.archivedFrom" data-board-card-archived-from class="m-0 text-ui-text-muted">{{ t(`superAgent.board.archivedFrom.${state.archivedFrom}`) }}</p>
       <p v-if="state.legacyOrigin === 'legacy_stopped_unclassified'" class="m-0 text-ui-text-muted">{{ t("superAgent.board.legacyStoppedHint") }}</p>
       <p v-if="state.isPausedZone && ticket.pauseState?.pendingDecision" class="m-0">{{ t("superAgent.board.pendingDecisionHint", { text: ticket.pauseState.pendingDecision }) }}</p>

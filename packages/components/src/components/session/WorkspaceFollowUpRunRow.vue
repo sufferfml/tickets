@@ -41,7 +41,7 @@ const { t } = useI18n()
         :class="[fullWidthDetails && 'workspace-ticket-summary', touchWorkspace && 'min-h-11 py-2']"
         class="flex cursor-pointer list-none items-start gap-1.5 text-sm [&::-webkit-details-marker]:hidden"
       >
-        <ChevronRight :size="13" :stroke-width="2" aria-hidden="true" class="run-chevron mt-[3px] shrink-0 text-ui-text-faint ui-motion" />
+        <ChevronRight :size="13" :stroke-width="2" aria-hidden="true" class="mt-[3px] shrink-0 text-ui-text-faint ui-motion [details[open]>summary_&]:rotate-90" />
         <span class="min-w-0 flex-1">
           <span class="font-medium">{{ run.scheduleTitle ?? run.sourceId }}</span>
           <small class="ml-1.5 font-normal text-ui-text-muted">{{ statusLabel }}</small>
@@ -95,9 +95,3 @@ const { t } = useI18n()
     </div>
   </div>
 </template>
-
-<style scoped>
-details[open] > summary .run-chevron {
-  rotate: 90deg;
-}
-</style>

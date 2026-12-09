@@ -10,6 +10,7 @@ import { routeSuperMessage, type SuperRouteContext, type SuperDecisionModel } fr
 import { SuperAgentService, type SuperUserState } from "../../../../apps/daemon/src/super-agent/service.ts"
 import type { SuperWorkers } from "../../../../apps/daemon/src/super-agent/worker.ts"
 import { agentElicitation, agentPermission } from "../test/agent.ts"
+import { mockSuperAgentApi } from "../test/super-agent.ts"
 import { computeSaSummaryFromSnapshot } from "@deskfleet/protocol/super-agent"
 import { i18n } from "../i18n/index.ts"
 import { useProgressBoardEnabled, useWorkspaceAgentMode } from "../services/workspace-agent-navigation.ts"
@@ -34,10 +35,8 @@ function makeSnapshot(overrides: Partial<SuperSnapshot> = {}): SuperSnapshot {
     provider: "codex",
     workerProviders: [{ id: "codex", name: "Codex" }],
     coordinatorProviders: [{ id: "codex", name: "Codex" }],
-    supportsTicketArchive: true,
     supportsProgressBoard: true,
     supportsTicketBoardActions: true,
-    supportsStop: true,
     messages: [
       { id: "m-1", role: "user", text: "第一条对话消息", state: "answered", createdAt: "2026-04-17T00:00:00.000Z" },
       { id: "m-2", role: "assistant", text: "好的，已记录。", sourceMessageId: "m-1", createdAt: "2026-04-17T00:00:01.000Z" },
@@ -71,7 +70,7 @@ async function mountWorkspaceView(snapshotRef: { value: SuperSnapshot }, apiOver
   const archiveCalls: unknown[] = []
 
   const cloneSnap = () => JSON.parse(JSON.stringify(snapshotRef.value)) as SuperSnapshot
-  const api: SuperAgentApi = {
+  const api: SuperAgentApi = mockSuperAgentApi({
     snapshot: vi.fn(async () => cloneSnap()),
     send: vi.fn(async params => { sendCalls.push(params); return cloneSnap() }),
     correct: vi.fn(async () => cloneSnap()),
@@ -83,7 +82,7 @@ async function mountWorkspaceView(snapshotRef: { value: SuperSnapshot }, apiOver
     resumeTicket: vi.fn(async params => { resumeCalls.push(params); return cloneSnap() }),
     retryTicketDispatch: vi.fn(async params => { retryDispatchCalls.push(params); return cloneSnap() }),
     ...apiOverrides,
-  }
+  })
 
   const router = createRouter({
     history: createMemoryHistory(),
@@ -738,7 +737,7 @@ describe("WorkspaceProgressBoard & Progress Lifecycle UI", () => {
     })
     await daemon.init()
 
-    const liveApi: SuperAgentApi = {
+    const liveApi: SuperAgentApi = mockSuperAgentApi({
       snapshot: params => daemon.handle("_deskfleet/super-agent/snapshot", params, humanActor),
       send: params => daemon.handle("_deskfleet/super-agent/send", params, humanActor),
       correct: params => daemon.handle("_deskfleet/super-agent/correct", params, humanActor),
@@ -749,7 +748,7 @@ describe("WorkspaceProgressBoard & Progress Lifecycle UI", () => {
       pauseTicket: params => daemon.handle("_deskfleet/super-agent/pauseTicket", params, humanActor),
       resumeTicket: params => daemon.handle("_deskfleet/super-agent/resumeTicket", params, humanActor),
       retryTicketDispatch: params => daemon.handle("_deskfleet/super-agent/retryTicketDispatch", params, humanActor),
-    }
+    })
 
     const router = createRouter({
       history: createMemoryHistory(),

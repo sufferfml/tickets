@@ -8,6 +8,7 @@ import { afterEach, describe, expect, test, vi } from "vitest"
 import { createMemoryHistory, createRouter } from "vue-router"
 import { platformClientKey } from "../composables/usePlatformClient.ts"
 import { i18n } from "../i18n/index.ts"
+import { mockSuperAgentApi } from "../test/super-agent.ts"
 import { useWorkspaceAgentMode } from "../services/workspace-agent-navigation.ts"
 import { useLayoutStore } from "../stores/layout.ts"
 import SettingsView from "./SettingsView.vue"
@@ -188,8 +189,6 @@ describe.each([
       coordinatorProviders: [{ id: "claude-code", name: "Claude Code" }, { id: "codex", name: "Codex" }],
       workerProviders: [{ id: "claude-code", name: "Claude Code" }, { id: "codex", name: "Codex" }],
       supportsAutomationSkill: true,
-      supportsFollowUpRunArchive: true,
-      supportsTicketArchive: true,
       automation: {
         configured: false,
         status: "unconfigured",
@@ -228,7 +227,7 @@ describe.each([
         updatedAt: "2026-12-02T00:00:00.000Z",
       }],
     }
-    const api = {
+    const api = mockSuperAgentApi({
       snapshot: vi.fn(async () => snap),
       send: vi.fn(async () => snap),
       correct: vi.fn(async () => snap),
@@ -236,7 +235,7 @@ describe.each([
       archiveFollowUpRun: vi.fn(async () => snap),
       automationConfigure: vi.fn(async () => ({ ...snap, automation: { configured: true, status: "enabled" as const, pendingOnboarding: false } })),
       automationResume: vi.fn(async () => snap),
-    }
+    })
 
     const wsWrapper = mount(WorkspaceAgentView, {
       props: { api, workspaceId: "ws-mobile-1" },

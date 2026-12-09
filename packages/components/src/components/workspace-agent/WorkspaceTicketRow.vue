@@ -83,7 +83,7 @@ const progress = computed(() => {
           :size="13"
           :stroke-width="2"
           aria-hidden="true"
-          class="ticket-chevron mt-[3px] shrink-0 text-ui-text-faint ui-motion"
+          class="ticket-chevron mt-[3px] shrink-0 text-ui-text-faint ui-motion [details[open]>summary_&]:rotate-90"
         />
         <span class="min-w-0 flex-1">
           <span
@@ -205,10 +205,3 @@ const progress = computed(() => {
     </div>
   </div>
 </template>
-
-<style scoped>
-/* Rotate the disclosure chevron from the native `open` state, so no JS mirrors it. */
-details[open] > summary .ticket-chevron {
-  rotate: 90deg;
-}
-</style>

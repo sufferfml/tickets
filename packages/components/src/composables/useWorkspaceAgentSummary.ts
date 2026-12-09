@@ -57,7 +57,6 @@ interface UnreadScopeIdentity {
 }
 
 function readPersistedStore(): Record<string, PersistedWorkspaceUnread> {
-  if (typeof window === "undefined") return {}
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY)
     if (!raw) return {}
@@ -71,7 +70,6 @@ function readPersistedStore(): Record<string, PersistedWorkspaceUnread> {
 }
 
 function writePersistedStore(records: Record<string, PersistedWorkspaceUnread>): void {
-  if (typeof window === "undefined") return
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(records))
   } catch {
@@ -105,7 +103,6 @@ function isValidArchiveState(value: unknown): value is SuperSessionArchiveState 
 }
 
 function readPersistedArchiveStore(): Record<string, Record<string, SuperSessionArchiveState>> {
-  if (typeof window === "undefined") return {}
   try {
     const raw = window.localStorage.getItem(ARCHIVE_STATES_STORAGE_KEY)
     if (!raw) return {}
@@ -119,7 +116,6 @@ function readPersistedArchiveStore(): Record<string, Record<string, SuperSession
 }
 
 function writePersistedArchiveStore(records: Record<string, Record<string, SuperSessionArchiveState>>): void {
-  if (typeof window === "undefined") return
   try {
     window.localStorage.setItem(ARCHIVE_STATES_STORAGE_KEY, JSON.stringify(records))
   } catch {
@@ -641,7 +637,7 @@ export function createWorkspaceAgentSummary(options: {
       },
     })
 
-    if ((markerAdvanced || errorsAdvanced) && api?.markRead && nextLastRead) {
+    if ((markerAdvanced || errorsAdvanced) && api && nextLastRead) {
       const scopeSnapshot = identityKey(identity)
       try {
         const updated = await api.markRead({
@@ -856,12 +852,10 @@ export function createWorkspaceAgentSummary(options: {
           const remote = remoteMachineClient(host!, session.central, machine, { local: isLocal, rosterReady: true })
           const frontDesk = createWorkspaceAgentClient(remote.api.agent, () => true)
           try {
-            if (frontDesk.api.summary) {
-              saSummary = await frontDesk.api.summary({})
-              ok = true
-            }
+            saSummary = await frontDesk.api.summary({})
+            ok = true
           } catch {
-            // Host may not yet support summary RPC or transient failure.
+            // Transient connection failure; keep persisted unread state.
           } finally {
             frontDesk.close()
             remote.dispose()

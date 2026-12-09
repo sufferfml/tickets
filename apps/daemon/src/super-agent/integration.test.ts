@@ -202,7 +202,6 @@ test("ticket and native Worker archive and restore share one lifecycle, across d
   await machine.call("_deskfleet/super-agent/pauseTicket", { workspaceId, ticketId: ticket.id, operationId: randomUUID() })
   await eventually(snap, view => view.tickets[0]?.executionState === "paused")
   const first = await archive(params)
-  assert.equal(first.supportsTicketArchive, true)
   assert.equal(first.tickets[0]?.archiveState, "archived")
   assert.equal(first.tickets[0]?.workerContext, "directory")
   assert.equal(first.focusTicketId, undefined)

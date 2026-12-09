@@ -22,6 +22,7 @@ import type { NetworkDiagnosticsApi } from "./network-diagnostics.ts"
 import type { OutlineAudioApi } from "./outline-audio.ts"
 import type { ApplicationApi } from "./application.ts"
 import type { SelectionMenuApi } from "./selection-menu.ts"
+import type { SessionWindowTarget } from "./session-window.ts"
 import type { SpeechApi } from "./speech.ts"
 import type {
   SuperFeedbackProcessParams,
@@ -42,30 +43,19 @@ export interface SuperFeedbackHandle {
   initial: SuperFeedbackSubscribeResult
   unsubscribe(): Promise<void>
 }
-export type SuperAgentApi = Omit<SuperAgentActions, "stop" | "archiveTicket" | "archiveFollowUpRun" | "linkMessage" | "createTicket" | "createBacklogTicket" | "updateBacklogTicket" | "pauseTicket" | "resumeTicket" | "retryTicketDispatch" | "followUpAuth" | "followUpSources" | "followUpUpdateSource" | "followUpRuns" | "feedbackSubscribe" | "feedbackUnsubscribe" | "feedbackProcess" | "summary" | "markRead" | "automationConfigure" | "automationRun" | "automationResume" | "automationDrain"> & {
-  archiveTicket?: SuperAgentActions["archiveTicket"]
-  archiveFollowUpRun?: SuperAgentActions["archiveFollowUpRun"]
-  linkMessage?: SuperAgentActions["linkMessage"]
-  createTicket?: SuperAgentActions["createTicket"]
+export type SuperAgentApi = Omit<SuperAgentActions, "createBacklogTicket" | "updateBacklogTicket" | "pauseTicket" | "resumeTicket" | "retryTicketDispatch" | "feedbackSubscribe" | "feedbackUnsubscribe" | "automationConfigure" | "automationRun" | "automationResume" | "automationDrain"> & {
   createBacklogTicket?: SuperAgentActions["createBacklogTicket"]
   updateBacklogTicket?: SuperAgentActions["updateBacklogTicket"]
   pauseTicket?: SuperAgentActions["pauseTicket"]
   resumeTicket?: SuperAgentActions["resumeTicket"]
   retryTicketDispatch?: SuperAgentActions["retryTicketDispatch"]
-  stop?: SuperAgentActions["stop"]
-  history?: (params: SuperHistoryRequest) => Promise<SuperHistory>
-  followUpAuth?: SuperAgentActions["followUpAuth"]
-  followUpSources?: SuperAgentActions["followUpSources"]
-  followUpUpdateSource?: SuperAgentActions["followUpUpdateSource"]
-  followUpRuns?: SuperAgentActions["followUpRuns"]
-  subscribeFeedback?: (
+  history: (params: SuperHistoryRequest) => Promise<SuperHistory>
+  subscribeFeedback: (
     params: SuperFeedbackSubscribeParams,
     onEvent: (push: SuperFeedbackPush) => void,
     onDisconnect?: () => void,
   ) => Promise<SuperFeedbackHandle>
-  feedbackProcess?: (params: SuperFeedbackProcessParams) => Promise<SuperFeedbackProcessResult>
-  summary?: SuperAgentActions["summary"]
-  markRead?: SuperAgentActions["markRead"]
+  feedbackProcess: (params: SuperFeedbackProcessParams) => Promise<SuperFeedbackProcessResult>
   automationConfigure?: SuperAgentActions["automationConfigure"]
   automationRun?: SuperAgentActions["automationRun"]
   automationResume?: SuperAgentActions["automationResume"]
@@ -98,6 +88,7 @@ export interface DeskfleetDesktopApi {
   speech?: SpeechApi
   haptic?: (kind: "activate" | "tick") => void
   openExternal?: (url: string) => Promise<void>
+  openSessionWindow?: (target: SessionWindowTarget) => Promise<void> | void
   onOpenNotificationSession?: (listener: (target: { teamId: string; machineId: string; sessionId: string }) => void) => () => void
   initialError?: string
   target?: { id: string; teamId?: string; local: boolean; lastSeen?: string }

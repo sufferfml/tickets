@@ -11,7 +11,7 @@ import { useLayoutStore } from "../../stores/layout.ts"
 import { useTerminalsStore } from "../../stores/terminals.ts"
 import { catalogFixture, sessionId, workspaceId } from "../../test/catalog.ts"
 import { finishFakeAnim, mockElementAnimate, type FakeAnim } from "../../test/waapi-animate.ts"
-import MobileWindowManager from "./MobileWindowManager.vue"
+import SessionWorkspaceView from "../../views/SessionWorkspaceView.vue"
 
 let wrapper: VueWrapper | undefined
 let pinia: ReturnType<typeof createPinia>
@@ -60,7 +60,7 @@ async function setup(options: SetupOptions = {}) {
         stop: async () => {},
         list: async () => [],
       }
-  wrapper = mount(MobileWindowManager, {
+  wrapper = mount(SessionWorkspaceView, {
     props: { sessionId }, attachTo: document.body,
     global: {
       plugins: [pinia, router, i18n],
@@ -250,4 +250,87 @@ test("selecting a non-first view from animated overview aligns pager scrollLeft 
     animSpy.mockRestore()
     if (origClientWidth) Object.defineProperty(HTMLElement.prototype, "clientWidth", origClientWidth)
   }
+})
+
+test("mobile overview flows full-width new-window actions beneath the card grid without fixed single-row stage clipping", async () => {
+  const view = await setup({ platform: "web", mobile: true })
+  useFleetStore(pinia).catalog!.workspaceGithubRepositories = [{ workspaceId, repositories: ["org/site"] }]
+  await view.get("[data-open-overview]").trigger("click")
+  await flushPromises()
+
+  const actions = view.get("[data-overview-actions]")
+  const stage = actions.element.parentElement?.parentElement as HTMLElement
+  expect(actions.element.parentElement?.classList.contains("[container:overview-actions/inline-size]")).toBe(true)
+  expect(actions.classes()).toEqual(expect.arrayContaining(["flex", "flex-col", "@[40rem]/overview-actions:flex-row"]))
+  expect(stage.style.height).toBe("auto")
+  expect(stage.style.minHeight).toBe("68px")
+  expect(stage.style.paddingTop).toBe("68px")
+
+  const buttons = actions.findAll("button")
+  expect(buttons.map(button => button.text())).toEqual(["Add GitHub tab", "New terminal", "New web preview"])
+  for (const button of buttons) {
+    expect(button.classes()).toEqual(expect.arrayContaining(["w-full", "min-h-11", "@[40rem]/overview-actions:w-auto"]))
+  }
+
+  // Adding the GitHub tab removes that button; when no actions remain, the container unmounts.
+  await buttons[0]!.trigger("click")
+  await flushPromises()
+  await view.get("[data-open-overview]").trigger("click")
+  await flushPromises()
+  expect(view.findAll("[data-overview-actions] button").map(button => button.text())).toEqual(["New terminal", "New web preview"])
+
+  view.unmount()
+  const emptyView = await setup({ platform: "web", mobile: false, ports: undefined })
+  useFleetStore(pinia).catalog = {
+    ...catalogFixture(),
+    workspaces: [],
+    sessions: [],
+  }
+  await flushPromises()
+  await emptyView.get("[data-open-overview]").trigger("click")
+  await flushPromises()
+  expect(emptyView.find("[data-overview-actions]").exists()).toBe(false)
+})
+
+test("Owner Agent surfaces share SessionWorkspaceView mobile chrome for workspace title, previews, and GitHub tab", async () => {
+  const catalog = catalogFixture()
+  catalog.workspaceGithubRepositories = [{ workspaceId, repositories: ["org/site"] }]
+  useFleetStore(pinia).catalog = catalog
+  useTerminalsStore(pinia).loaded = true
+  await router.replace(`/workspaces/${workspaceId}/agent`)
+  wrapper = mount(SessionWorkspaceView, {
+    props: { workspaceAgent: true, workspaceId, compact: true }, attachTo: document.body,
+    global: {
+      plugins: [pinia, router, i18n],
+      provide: { [platformClientKey as symbol]: { ...getClient(), platform: "web", mobile: true } },
+      stubs: {
+        SessionView: true,
+        WorkspaceEntryView: { props: ["workspaceId"], template: '<div data-workspace-entry :data-workspace-id="workspaceId ?? \'\'" />' },
+        ChangesPanel: true,
+        SessionPreviewWindow: true,
+        WindowToolbar: true,
+        GithubPanel: { props: ["workspaceId"], emits: ["insert"], template: '<button data-insert-github :data-workspace-id="workspaceId" @click="$emit(\'insert\')">Insert</button>' },
+      },
+    },
+  })
+  await flushPromises()
+
+  expect(wrapper.get("h1").text()).toBe("storefront")
+  expect(wrapper.get("[data-workspace-entry]").attributes("data-workspace-id")).toBe(workspaceId)
+
+  const layout = useLayoutStore(pinia)
+  expect(layout.requestSessionWindow({ kind: "preview", item: { kind: "markdown", text: "# Hi", title: "Preview" } })).toBe(true)
+  await flushPromises()
+  expect(wrapper.find('[data-mobile-view^="preview:"]').exists()).toBe(true)
+
+  await wrapper.get("[data-open-overview]").trigger("click")
+  await flushPromises()
+  const add = wrapper.findAll("button").find(button => button.text() === "Add GitHub tab")!
+  await add.trigger("click")
+  await flushPromises()
+  expect(wrapper.get('[data-mobile-view="github"]').attributes("aria-hidden")).toBe("false")
+  expect(wrapper.get("[data-insert-github]").attributes("data-workspace-id")).toBe(workspaceId)
+  await wrapper.get("[data-insert-github]").trigger("click")
+  await flushPromises()
+  expect(wrapper.get('[data-mobile-view="chat"]').attributes("aria-hidden")).toBe("false")
 })

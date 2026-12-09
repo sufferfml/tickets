@@ -83,6 +83,20 @@ pub struct CaptureStream {
 }
 
 impl CaptureStream {
+    /// Whether this Wayland stream currently returns NV12 VA surfaces.
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn is_va_capture(&self) -> bool {
+        self.inner.is_va_capture()
+    }
+
+    /// Reopen this stream's authorized Wayland source as BGRA after a VA failure.
+    /// Returns whether capture switched from VA surfaces to BGRA pixels.
+    #[cfg(target_os = "linux")]
+    pub fn fallback_to_bgra(&mut self) -> Result<bool, CaptureError> {
+        self.inner.fallback_to_bgra()
+    }
+
     /// Start capturing frames.
     pub fn start(&self) -> Result<(), CaptureError> {
         self.inner.start()
@@ -189,6 +203,18 @@ pub fn create_capture_stream(
 ) -> Result<CaptureStream, CaptureError> {
     config.validate(display)?;
     let inner = backend::PlatformStream::new(display, config)?;
+    Ok(CaptureStream { inner })
+}
+
+/// Prefer GPU NV12 surfaces on Wayland for an encoder that accepts VA input.
+/// X11 and Wayland sources without a working VA pipeline deliver BGRA.
+#[cfg(target_os = "linux")]
+pub fn create_capture_stream_for_va(
+    display: &Display,
+    config: &CaptureConfig,
+) -> Result<CaptureStream, CaptureError> {
+    config.validate(display)?;
+    let inner = backend::PlatformStream::open(display, config, true)?;
     Ok(CaptureStream { inner })
 }
 
@@ -378,6 +404,11 @@ mod tests {
     #[test]
     #[ignore = "requires a logged-in graphical session and screen recording permission"]
     fn nv12_capture_delivers_biplanar_yuv_surfaces() {
+        use objc2_core_foundation::CFString;
+        use objc2_core_video::{
+            kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVImageBufferYCbCrMatrixKey,
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        };
         use std::time::{Duration, Instant};
 
         let Some(display) = require_display() else {
@@ -423,6 +454,24 @@ mod tests {
             frame.width
         );
         let surface = frame.surface().as_io_surface_ref();
+        assert_eq!(
+            surface.pixel_format(),
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        );
+        // SAFETY: CoreVideo owns the constant keys and the last argument is an optional out pointer.
+        #[allow(unsafe_code)]
+        unsafe {
+            if let Some(matrix) = frame
+                .surface()
+                .as_pixel_buffer_ref()
+                .attachment(kCVImageBufferYCbCrMatrixKey, std::ptr::null_mut())
+            {
+                assert_eq!(
+                    matrix.downcast_ref::<CFString>(),
+                    Some(kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+                );
+            }
+        }
         assert_eq!(
             surface.plane_count(),
             2,

@@ -1,8 +1,7 @@
 import { resolveTicketBoardState } from "./super-agent-board.ts"
-import type { SuperMessage, SuperSnapshot, SuperTicket, SuperWorkerRequest, SuperWorkspaceId } from "./super-agent.ts"
+import { superRequestObject, superResourceId, type SuperMessage, type SuperSnapshot, type SuperTicket, type SuperWorkerRequest, type SuperWorkspaceId } from "./super-agent.ts"
 import { resolveCanonicalMessageTicketIds, type SuperMessageTicketLinks } from "./super-agent-links.ts"
 
-const LEGACY_MISSING_WORKER = "No configured worker provider is available for this ticket."
 export const SA_MAX_EXPLICIT_READ_KEYS = 1000
 
 export interface SaVisibleMarkerRef {
@@ -91,20 +90,10 @@ export interface SuperMarkReadParams {
   errorKeys?: string[]
 }
 
-function isMissingWorkerMessage(message: SuperMessage): boolean {
-  return message.failureCode === "worker_unconfigured"
-    || message.reason === LEGACY_MISSING_WORKER
-    || (message.text === LEGACY_MISSING_WORKER && message.role === "worker")
-}
-
 function maxSeqString(left: string | undefined, right: string | undefined): string | undefined {
   if (!left) return right
   if (!right) return left
-  try {
-    return BigInt(right) > BigInt(left) ? right : left
-  } catch {
-    return right
-  }
+  return BigInt(right) > BigInt(left) ? right : left
 }
 
 function toMarkerRef(marker: SaVisibleMarkerRef): SaVisibleMarkerRef {
@@ -135,12 +124,11 @@ export function extractSaVisibleMarkers(
     const source = message.sourceMessageId ? byId.get(message.sourceMessageId) : undefined
     const ticket = message.ticketId ? ticketMap.get(message.ticketId) : undefined
     if (!source || source.role !== "user" || !ticket) continue
-    const dispatch = message.kind === "dispatch" || (message.role === "assistant" && message.reason !== undefined && message.text === ticket.title)
+    const dispatch = message.kind === "dispatch"
     const repeatedWorkerError = message.workerEvent === "error" && message.text === source.reason
       && (source.state === "failed" || source.state === "uncertain")
     const delivery = message.kind === "delivery" || repeatedWorkerError || (message.role === "worker" && !message.workerEvent && (
-      isMissingWorkerMessage(message) || message.text === source.reason || (ticket.status === "blocked" && message.text === ticket.summary)
-      || message.text === "The worker journal confirmed the original delivery."
+      message.failureCode === "worker_unconfigured" || message.text === source.reason || (ticket.status === "blocked" && message.text === ticket.summary)
     ))
     if (dispatch || delivery) {
       operations.add(message.id)
@@ -166,9 +154,7 @@ export function extractSaVisibleMarkers(
   for (let index = 0; index < messages.length; index++) {
     const message = messages[index]!
     if (operations.has(message.id)) continue
-    const order = typeof message.visibleSeq === "number" && Number.isFinite(message.visibleSeq) && message.visibleSeq > 0
-      ? message.visibleSeq
-      : index + 1
+    const order = message.visibleSeq && message.visibleSeq > 0 ? message.visibleSeq : index + 1
     if (message.role === "user") {
       if (message.state === "failed" || message.state === "uncertain") {
         const ticketIds = resolveTicketIds(message)
@@ -652,9 +638,8 @@ function parseSafeKey(value: unknown, label: string, maxLength = 512): string {
 }
 
 export function parseSuperMarkRead(value: unknown): SuperMarkReadParams {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Expected an object")
-  const obj = value as Record<string, unknown>
-  const workspaceId = obj.workspaceId === null ? null : parseSafeKey(obj.workspaceId, "workspace ID", 256)
+  const obj = superRequestObject(value)
+  const workspaceId = obj.workspaceId === null ? null : superResourceId(obj.workspaceId, "workspace ID")
 
   let markerKeys: string[] | undefined
   if (obj.markerKeys !== undefined) {
@@ -672,7 +657,7 @@ export function parseSuperMarkRead(value: unknown): SuperMarkReadParams {
   let messageId: string | undefined
   if (hasLegacyRef) {
     key = parseSafeKey(obj.key, "read marker key")
-    messageId = parseSafeKey(obj.messageId, "message ID", 256)
+    messageId = superResourceId(obj.messageId, "message ID")
     if (typeof obj.order !== "number" || !Number.isSafeInteger(obj.order) || obj.order < 0) {
       throw new Error("Invalid read marker order")
     }

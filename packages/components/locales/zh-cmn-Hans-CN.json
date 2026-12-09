@@ -680,6 +680,14 @@
     "installing": "正在重启…",
     "failed": "更新失败，请重试，或退出并重新打开 DeskFleet。"
   },
+  "windowsServiceUpdates": {
+    "available": "桌面服务更新需要管理员授权",
+    "update": "更新服务",
+    "updating": "正在更新服务…",
+    "retry": "重试更新服务",
+    "dismiss": "关闭桌面服务更新提示",
+    "failed": "服务更新失败，请同意管理员授权后重试，或前往「设置 → 权限」更新。"
+  },
   "providerUpdates": {
     "available": "{count} 种 Agent 工具有更新",
     "completed": "Agent 工具已更新",
@@ -1026,6 +1034,11 @@
       "description": "启用 YOLO 后，此任务运行时的 Agent 权限请求会自动同意。新建会话会带上 YOLO；已有会话目标会在运行后保持 YOLO 开启。",
       "confirm": "启用 YOLO"
     },
+    "targetSwitchConfirmation": {
+      "title": "终止正在运行的计划任务轮次并切换目标？",
+      "description": "原会话中仍有由此计划任务发起的运行中轮次。保存更改将终止该计划任务轮次，并将后续运行发往新目标；原会话中的其他对话轮次不受影响。",
+      "confirm": "终止并保存"
+    },
     "cancel": "取消",
     "save": "保存更改",
     "createAction": "创建任务",
@@ -1192,6 +1205,8 @@
     "outlineAudioUnsupported": "当前浏览器或系统版本不支持获取系统音频。",
     "outlineAudioPermissionDenied": "音频捕获权限被拒绝。",
     "outlineAudioUnavailable": "当前构建无法启动系统音频录制。",
+    "outlineAudioDevice": "当前输出设备",
+    "outlineAudioReconnect": "重新连接",
     "outlineAudioRgb": "RGB",
     "outlineAudioRgbHint": "横条随律动流转彩虹色彩。",
     "outlineAudioMaxWidth": "最大宽度",
@@ -2611,6 +2626,8 @@
     "zoomOut": "缩小",
     "resetView": "重置缩放与位置",
     "pickColor": "取色器",
+    "locateRegionComment": "在输入框中定位选区 #{index}",
+    "removeRegionComment": "移除选区 #{index}",
     "locateMessage": "定位到原始消息",
     "focus": "聚焦",
     "more": "更多",

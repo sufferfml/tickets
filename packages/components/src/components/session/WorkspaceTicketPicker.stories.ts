@@ -4,6 +4,7 @@ import type { SuperMessage, SuperMessageTicketLinks, SuperSnapshot, SuperTicket 
 import type { Meta, StoryObj } from "@storybook/vue3-vite"
 import { provide, ref } from "vue"
 import { platformClientKey } from "../../composables/usePlatformClient.ts"
+import { mockSuperAgentApi } from "../../test/super-agent.ts"
 import WorkspaceAgentView from "../../views/WorkspaceAgentView.vue"
 import WorkspaceTicketPicker from "./WorkspaceTicketPicker.vue"
 
@@ -44,8 +45,6 @@ function makeInteractiveApi(workspaceId: string): SuperAgentApi {
   let state: SuperSnapshot = {
     workspaceId,
     provider: "codex",
-    supportsTicketLinks: true,
-    supportsTicketArchive: true,
     tickets: [{ ...ticketA }, { ...ticketB }, { ...ticketC }],
     messageTicketLinks: {
       "msg-linked": [ticketA.id],
@@ -83,7 +82,7 @@ function makeInteractiveApi(workspaceId: string): SuperAgentApi {
     ] satisfies SuperMessage[],
   }
 
-  return {
+  return mockSuperAgentApi({
     snapshot: async () => state,
     stop: async () => state,
     send: async request => {
@@ -122,7 +121,7 @@ function makeInteractiveApi(workspaceId: string): SuperAgentApi {
       return state
     },
     settings: async () => state,
-  }
+  })
 }
 
 const meta = {

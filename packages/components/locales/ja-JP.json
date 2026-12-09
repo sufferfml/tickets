@@ -680,6 +680,14 @@
     "installing": "再起動中…",
     "failed": "更新に失敗しました。再試行するか、DeskFleet を終了して再度開いてください。"
   },
+  "windowsServiceUpdates": {
+    "available": "デスクトップサービスの更新には管理者の承認が必要です",
+    "update": "サービスを更新",
+    "updating": "サービスを更新中…",
+    "retry": "サービスの更新を再試行",
+    "dismiss": "デスクトップサービスの更新通知を閉じる",
+    "failed": "サービスの更新に失敗しました。管理者の承認を許可して再試行するか、「設定 → 権限」から更新してください。"
+  },
   "providerUpdates": {
     "available": "{count} 種類のエージェントに更新があります",
     "completed": "エージェントを更新しました",
@@ -1026,6 +1034,11 @@
       "description": "YOLO が有効な間、このタスクの実行で発生するエージェントの権限要求は自動承認されます。新規セッションは YOLO 付きで作成され、既存セッション対象では実行後も YOLO がオンのままになります。",
       "confirm": "YOLO を有効にする"
     },
+    "targetSwitchConfirmation": {
+      "title": "実行中のスケジュールターンを停止して実行先を切り替えますか？",
+      "description": "前のセッションでこのタスクが開始したターンがまだ実行中です。保存するとそのスケジュールターンのみを停止し、今後の実行を新しい実行先へ送ります（他のターンには影響しません）。",
+      "confirm": "停止して保存"
+    },
     "cancel": "キャンセル",
     "save": "変更を保存",
     "createAction": "タスクを作成",
@@ -1192,6 +1205,8 @@
     "outlineAudioUnsupported": "このブラウザまたは OS バージョンでは音声取得に対応していません。",
     "outlineAudioPermissionDenied": "音声取得の権限が拒否されました。",
     "outlineAudioUnavailable": "このビルドではシステム音声ブロードキャストを利用できません。",
+    "outlineAudioDevice": "出力デバイス",
+    "outlineAudioReconnect": "再接続",
     "outlineAudioRgb": "RGB",
     "outlineAudioRgbHint": "バーの色を虹色に変化させます。",
     "outlineAudioMaxWidth": "最大幅",
@@ -2609,6 +2624,8 @@
     "zoomOut": "縮小",
     "resetView": "ズームと位置をリセット",
     "pickColor": "スポイト",
+    "locateRegionComment": "入力欄の選択範囲 #{index} を表示",
+    "removeRegionComment": "選択範囲 #{index} を削除",
     "locateMessage": "元のメッセージへ移動",
     "focus": "フォーカス",
     "more": "その他",

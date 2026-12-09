@@ -1,5 +1,6 @@
 import type { DeskfleetDesktopApi, SuperAgentApi } from "@deskfleet/client/desktop-api"
 import { getClient } from "@deskfleet/client/platform"
+import { mockSuperAgentApi } from "../test/super-agent.ts"
 import {
   extractSaVisibleMarkers,
   type SuperMessage,
@@ -36,8 +37,6 @@ const makeMessage = (id: string, extra: Partial<SuperMessage> = {}): SuperMessag
 const makeRoom = (extra: Partial<SuperSnapshot> = {}): SuperSnapshot => ({
   workspaceId: "ws-1",
   provider: "codex",
-  supportsTicketArchive: true,
-  supportsTicketLinks: true,
   tickets: [],
   messages: [],
   ...extra,
@@ -57,7 +56,7 @@ async function mountView(
   let createdSeq = 0
   let replySeq = 0
   const pendingReplies = new Map<string, { attribution: string | null | undefined; resolveReply: (text?: string) => string }>()
-  const api: SuperAgentApi = {
+  const api: SuperAgentApi = mockSuperAgentApi({
     snapshot: vi.fn<SuperAgentApi["snapshot"]>(async () => state),
     stop: vi.fn<NonNullable<SuperAgentApi["stop"]>>(async () => state),
     archiveTicket: vi.fn<NonNullable<SuperAgentApi["archiveTicket"]>>(async ({ ticketId, archived }) => {
@@ -163,7 +162,7 @@ async function mountView(
     }),
     settings: vi.fn<SuperAgentApi["settings"]>(async () => state),
     archiveFollowUpRun: vi.fn<NonNullable<SuperAgentApi["archiveFollowUpRun"]>>(async () => state),
-  }
+  })
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
@@ -763,7 +762,6 @@ test("Mac and iOS share the full-width ticket disclosure layout while keeping pl
   })
   const snapshot = makeRoom({
     supportsProactiveFollowUp: true,
-    supportsFollowUpRunArchive: true,
     tickets: [activeTicket, archivedTicket],
     followUpRuns: [
       {

@@ -45,7 +45,6 @@ export function useComposerCompletions(options: {
   let generation = 0
   let discoveryKey = ""
   let discovery: Promise<void> | undefined
-  const supportsAdhd = computed(() => options.workspace?.()?.supportsAdhdSkill ?? options.configuration.value?.supportsAdhdSkill)
   const supportsAutomation = computed(() => options.workspace?.()?.supportsAutomationSkill ?? options.configuration.value?.supportsAutomationSkill)
   const targetKey = computed(() => {
     const workspace = options.workspace?.()
@@ -70,7 +69,7 @@ export function useComposerCompletions(options: {
     const configuration = options.configuration.value
     const query = current.query.toLocaleLowerCase()
     const atLeading = !options.draft.value.slice(0, current.start).trim()
-    const offerAdhd = supportsAdhd.value && atLeading && adhdSkillName.includes(query)
+    const offerAdhd = atLeading && adhdSkillName.includes(query)
     const offerAutomation = supportsAutomation.value && atLeading && automationSkillName.includes(query)
     const prefix = current.kind === "command" ? "/" : "$"
     const builtIn: ComposerCandidate[] = [
