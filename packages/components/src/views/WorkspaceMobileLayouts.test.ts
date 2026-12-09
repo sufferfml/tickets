@@ -188,6 +188,7 @@ describe.each([
       coordinator: "claude-code",
       coordinatorProviders: [{ id: "claude-code", name: "Claude Code" }, { id: "codex", name: "Codex" }],
       workerProviders: [{ id: "claude-code", name: "Claude Code" }, { id: "codex", name: "Codex" }],
+      supportsProactiveFollowUp: true,
       supportsAutomationSkill: true,
       automation: {
         configured: false,

@@ -298,12 +298,19 @@ describe("stale Central activity reconciliation for active completed Workers (Ma
     expect(env.agents.sessions["60"]?.archiveState).toBe("active")
     expect(env.agents.isWorking("60")).toBe(false)
 
-    // Collapsed sample-app project row must NOT spin.
+    // Expanded sample-app (default open in unified folder state) must show Deploy sample settings with NO spinner.
     const projectRow = env.wrapper.get('[data-project-workspace="1"]')
+    expect(projectRow.text()).toContain("Deploy sample settings")
     expect(projectRow.find('[data-session-working]').exists()).toBe(false)
     expect(env.sidebarFilter.counts.get("72")?.working).toBe(0)
 
-    // Expand sample-app and assert Deploy sample settings row has NO spinner.
+    // Collapse sample-app and assert collapsed project row also has NO spinner.
+    await projectRow.get('button[aria-label*="sample-app"]').trigger("click")
+    await nextTick()
+    expect(projectRow.text()).not.toContain("Deploy sample settings")
+    expect(projectRow.find('[data-session-working]').exists()).toBe(false)
+
+    // Expand sample-app again before sibling 116 starts running.
     await projectRow.get('button[aria-label*="sample-app"]').trigger("click")
     await nextTick()
     expect(projectRow.text()).toContain("Deploy sample settings")
