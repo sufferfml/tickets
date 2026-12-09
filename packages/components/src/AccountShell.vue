@@ -182,7 +182,7 @@ watch([ready, account], async () => {
   // A Machine surface initializes its own route before it signals readiness.
   if (!machine.value) finishBillingReturn()
 }, { immediate: true })
-useTitle(() => machine.value && ["session", "workspace-agent", "new-session"].includes(String(route.value.name)) ? undefined : (site.value?.siteName ?? "DeskFleet"))
+useTitle(() => machine.value && ["session", "workspace-agent", "new-session"].includes(String(route.value.name)) ? undefined : (site.value?.siteName ?? "Tickets"))
 useEventListener(window, "focus", () => {
   void refreshNotificationPermission()
   void session.reload().catch((reason: unknown) => { session.notice.value = reason instanceof Error ? reason.message : String(reason) })
@@ -206,7 +206,7 @@ if (props.host.onboarding) void loadOnboarding()
       </UiScrollArea>
     </div>
     <template v-if="ready && onboarding">
-      <BrowserNotificationOnboarding v-if="!browserNotificationOnboardingComplete && browserNotificationPermission === 'default'" :site-name="site?.siteName ?? 'DeskFleet'" @complete="browserNotificationOnboardingComplete = true" />
+      <BrowserNotificationOnboarding v-if="!browserNotificationOnboardingComplete && browserNotificationPermission === 'default'" :site-name="site?.siteName ?? 'Tickets'" @complete="browserNotificationOnboardingComplete = true" />
       <WelcomePage v-else-if="onboarding.step !== 'complete' || !account.user" :host="host" :state="onboarding" @change="onboarding = $event" />
       <!-- Only the selected route mounts here; opened machines retain their stores and peers. -->
       <MachineSurface v-else-if="machine" :key="machineScopeKey" :session="session" :machine="machine" @ready="finishBillingReturn" />

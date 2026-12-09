@@ -26,14 +26,14 @@ import { configureApplicationDisplay } from "./application-display.ts"
 test("native display overrides add Preferences and preserve the menu's existing roles and shortcuts", () => {
   const openPreferences = vi.fn()
   configureApplicationDisplay(openPreferences)
-  expect(setAboutPanelOptions).toHaveBeenCalledWith({ applicationName: "DeskFleet", iconPath: expect.stringMatching(/build[/\\]icon\.png$/u) })
-  expect(menu.items[0]).toEqual({ label: "DeskFleet", role: "appmenu", submenu: expect.objectContaining({ items: [
-    { label: "About DeskFleet", role: "about" },
+  expect(setAboutPanelOptions).toHaveBeenCalledWith({ applicationName: "Tickets", iconPath: expect.stringMatching(/build[/\\]icon\.png$/u) })
+  expect(menu.items[0]).toEqual({ label: "Tickets", role: "appmenu", submenu: expect.objectContaining({ items: [
+    { label: "About Tickets", role: "about" },
     { type: "separator" },
     { label: "Preferences…", accelerator: "CommandOrControl+,", click: openPreferences },
-    { label: "Hide DeskFleet", role: "hide", accelerator: "Command+H" },
+    { label: "Hide Tickets", role: "hide", accelerator: "Command+H" },
     { label: "Hide Others", role: "hideothers" },
-    { label: "Quit DeskFleet", role: "quit", accelerator: "Command+Q" },
+    { label: "Quit Tickets", role: "quit", accelerator: "Command+Q" },
   ] }) })
   expect(setApplicationMenu).toHaveBeenCalledWith(menu)
 })
@@ -42,10 +42,10 @@ test("packaging display name stays separate from the existing secure-storage ide
   const manifest = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"))
   const packaging = readFileSync(new URL("../../electron-builder.yml", import.meta.url), "utf8")
   expect(manifest.productName).toBe("deskfleet")
-  expect(packaging).toMatch(/^productName: DeskFleet$/mu)
+  expect(packaging).toMatch(/^productName: Tickets$/mu)
   expect(packaging).toContain('artifactName: "deskfleet-${version}-${os}-${arch}.${ext}"')
   const variant = readFileSync(new URL("../../electron-builder.super-agent.yml", import.meta.url), "utf8")
-  expect(variant).toMatch(/^productName: DeskFleet SA$/mu)
+  expect(variant).toMatch(/^productName: Tickets$/mu)
   expect(variant).toMatch(/^  productName: DeskFleet Workspace Agent$/mu)
 })
 
@@ -55,8 +55,8 @@ test("SA displays its product name in the native menus and keeps its runtime nam
     app.name = "DeskFleet Workspace Agent"
     menu.items[0]!.label = app.name
     configureApplicationDisplay()
-    expect(menu.items[0]?.label).toBe("DeskFleet SA")
-    expect(setAboutPanelOptions).toHaveBeenCalledWith(expect.objectContaining({ applicationName: "DeskFleet SA" }))
+    expect(menu.items[0]?.label).toBe("Tickets")
+    expect(setAboutPanelOptions).toHaveBeenCalledWith(expect.objectContaining({ applicationName: "Tickets" }))
     expect(app.name).toBe("DeskFleet Workspace Agent")
   } finally {
     app.name = original

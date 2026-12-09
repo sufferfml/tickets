@@ -1897,8 +1897,8 @@
     "gitUnknown": "Git の状態はまだ確認されていません。"
   },
   "tray": {
-    "show": "DeskFleet を表示",
-    "quit": "DeskFleet を終了",
+    "show": "Tickets を表示",
+    "quit": "Tickets を終了",
     "quitAndUpdate": "終了して更新 (v{version})"
   },
   "catalog": {

@@ -30,7 +30,7 @@ test("enabling creates a desktop entry and disabling removes it across restarts"
 
   expect(f.controller.set(true)).toBe(true)
   expect(f.read().split("\n")).toEqual(expect.arrayContaining([
-    "[Desktop Entry]", "Type=Application", "Name=DeskFleet",
+    "[Desktop Entry]", "Type=Application", "Name=Tickets",
     'Exec="/opt/Desk Fleet/deskfleet-0.3.2.AppImage"', "Terminal=false",
   ]))
   const restarted = new LinuxLaunchAtStartup(f.path, "/opt/Desk Fleet/deskfleet-0.3.2.AppImage")

@@ -3,7 +3,7 @@ import { buildResourcePath } from "./paths.ts"
 import { saDisplayName } from "./sa-variant.ts"
 
 export function desktopDisplayName(): string {
-  return saDisplayName(app.name) ?? "DeskFleet"
+  return saDisplayName(app.name) ?? "Tickets"
 }
 
 function updateMenuLabels(menu: Menu, displayName: string): void {

@@ -7,8 +7,8 @@ import { dirname, join, resolve } from "node:path"
 
 const developmentInfo = {
   CFBundleIdentifier: "io.github.yet-another-ai.deskfleet.dev",
-  CFBundleName: "DeskFleet Dev",
-  CFBundleDisplayName: "DeskFleet Dev",
+  CFBundleName: "Tickets Dev",
+  CFBundleDisplayName: "Tickets Dev",
   NSMicrophoneUsageDescription: "DeskFleet uses your microphone to dictate messages.",
   NSSpeechRecognitionUsageDescription: "DeskFleet uses system speech recognition to transcribe dictated messages.",
 }
@@ -24,7 +24,7 @@ export async function prepareDevelopmentElectron(
   const sourceInfo = await readFile(join(source, "Contents/Info.plist"))
   const fingerprint = createHash("sha256").update(sourceInfo)
     .update(JSON.stringify({ source, arch: process.arch, developmentInfo })).digest("hex")
-  const app = join(cacheDirectory, "DeskFleet Dev.app")
+  const app = join(cacheDirectory, "Tickets Dev.app")
   const preparedExecutable = join(app, "Contents/MacOS", "Electron")
   const stamp = join(cacheDirectory, "fingerprint")
   if (existsSync(preparedExecutable) && existsSync(stamp) && await readFile(stamp, "utf8") === fingerprint) {

@@ -22,7 +22,7 @@ export const SA_CHANNEL_SPECS: Record<SaUpdateChannel, SaChannelSpec> = {
     channel: "stable",
     bundleId: "io.github.yet-another-ai.deskfleet.workspace-agent",
     executableName: "deskfleet-workspace-agent",
-    displayNames: ["DeskFleet SA", "DeskFleet Workspace Agent"],
+    displayNames: ["Tickets", "DeskFleet SA", "DeskFleet Workspace Agent"],
     defaultAppPath: "/Applications/DeskFleet SA.app",
     userDataDirName: "DeskFleet Workspace Agent",
     defaultTeamId: "F4JU7KUCD5",

@@ -203,7 +203,7 @@ onBeforeUnmount(() => { unsubscribe?.() })
 
 <template>
   <div class="app-drag titlebar-overlay-inset flex h-12 shrink-0 items-center gap-2 px-5 text-[13px] font-medium" :class="host.platform === 'darwin' && 'pl-20'">
-    <BrandLogo :size="24" decorative />{{ session.site.value?.siteName ?? 'DeskFleet' }}
+    <BrandLogo :size="24" decorative />{{ session.site.value?.siteName ?? 'Tickets' }}
   </div>
   <UiScrollArea as="main" class="min-h-0 flex-1" content-class="flex min-h-full flex-col justify-center p-5 sm:p-8">
     <div class="ui-card mx-auto my-auto grid w-full max-w-4xl overflow-hidden md:grid-cols-[0.9fr_1.1fr]">

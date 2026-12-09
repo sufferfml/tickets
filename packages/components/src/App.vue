@@ -50,7 +50,7 @@ watch(() => route.name === "workspace-agent" && !usesWorkspaceNavigation(platfor
   if (invalid) void router.replace({ name: "new-session" })
 })
 const sessionLabel = useSessionLabel()
-const defaultTitle = () => account?.site.value?.siteName ?? "DeskFleet"
+const defaultTitle = () => account?.site.value?.siteName ?? "Tickets"
 useTitle(() => {
   if (workspaceMode.value && platformClient.superAgent && (!route.query.team || route.query.team === account?.teamId.value)
     && (!route.query.machine || route.query.machine === fleet.targetId)) {

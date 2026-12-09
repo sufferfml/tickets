@@ -15,7 +15,7 @@ const signingType = env.ANDROID_SIGNING_TYPE === "apksigner"
 
 const config: CapacitorConfig = {
   appId: env.DESKFLEET_IOS_APP_ID ?? "ai.yetanother.deskfleet",
-  appName: env.DESKFLEET_IOS_DISPLAY_NAME ?? "DeskFleet",
+  appName: env.DESKFLEET_IOS_DISPLAY_NAME ?? "Tickets",
   webDir: "dist",
   server: serverURL
     ? {

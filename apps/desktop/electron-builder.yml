@@ -1,6 +1,6 @@
 appId: io.github.yet-another-ai.deskfleet
 # Keep package.json's runtime name stable for Electron profiles and safeStorage.
-productName: DeskFleet
+productName: Tickets
 executableName: deskfleet
 asar: true
 asarUnpack:
@@ -59,7 +59,7 @@ mac:
   # returns through the scheme shared with the mobile apps. Restrict this to
   # mac: Windows and Linux do not handle callback URLs from second-instance.
   protocols:
-    - name: DeskFleet
+    - name: Tickets
       schemes:
         - ai.yetanother.deskfleet
   # Apple's 824-on-1024 grid; full-bleed icon.png looks oversized in Dock/Finder (#652).

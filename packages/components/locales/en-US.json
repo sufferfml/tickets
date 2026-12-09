@@ -1897,8 +1897,8 @@
     "gitUnknown": "Git state has not been inspected."
   },
   "tray": {
-    "show": "Show DeskFleet",
-    "quit": "Quit DeskFleet",
+    "show": "Show Tickets",
+    "quit": "Quit Tickets",
     "quitAndUpdate": "Quit and update (v{version})"
   },
   "catalog": {

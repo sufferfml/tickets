@@ -26,7 +26,7 @@ test("macOS development host has speech declarations, a valid signature, and sur
   const plist = join(app, "Contents/Info.plist")
   const info = JSON.parse(execFileSync("/usr/bin/plutil", ["-convert", "json", "-o", "-", plist], { encoding: "utf8" }))
   assert.equal(info.CFBundleIdentifier, "io.github.yet-another-ai.deskfleet.dev")
-  assert.equal(info.CFBundleDisplayName, "DeskFleet Dev")
+  assert.equal(info.CFBundleDisplayName, "Tickets Dev")
   assert.match(info.NSMicrophoneUsageDescription, /microphone/)
   assert.match(info.NSSpeechRecognitionUsageDescription, /speech recognition/)
   execFileSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", app], { stdio: "pipe" })

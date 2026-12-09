@@ -32,7 +32,7 @@ const projects = [
   <div class="mb-6 mt-5 flex items-center gap-4">
     <BrandLogo :size="48" decorative />
     <div>
-      <p class="m-0 text-lg font-semibold">DeskFleet</p>
+      <p class="m-0 text-lg font-semibold">Tickets</p>
       <p class="m-0 mt-1 text-sm text-ui-text-muted">{{ t("aboutSettings.description") }}</p>
     </div>
   </div>

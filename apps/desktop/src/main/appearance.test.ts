@@ -28,8 +28,8 @@ function setup(settings: AppearanceSettings = { ...DEFAULT_APPEARANCE_SETTINGS }
 }
 
 test.each([
-  ["zh-cmn-Hans-CN", "显示 DeskFleet"],
-  ["ja-JP", "DeskFleet を表示"],
+  ["zh-cmn-Hans-CN", "显示 Tickets"],
+  ["ja-JP", "Tickets を表示"],
 ] as const)("saved %s appearance applies before windows and broadcasts updates", async (language, trayLabel) => {
   const saved: AppearanceSettings = { ...DEFAULT_APPEARANCE_SETTINGS, language, theme: "dark" }
   const { api } = setup(saved)

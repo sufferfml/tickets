@@ -10,7 +10,7 @@ const source = new URL("../../assets/deskfleet.svg", import.meta.url).href
 <template>
   <img
     :src="source"
-    :alt="decorative ? '' : 'DeskFleet'"
+    :alt="decorative ? '' : 'Tickets'"
     :aria-hidden="decorative || undefined"
     :width="size"
     :height="size"

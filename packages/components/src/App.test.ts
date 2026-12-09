@@ -758,7 +758,7 @@ test("updates the document title to the active Session title and restores it on 
   const pinia = createPinia()
   hydrateSession(pinia, "")
   await mountApp("/", pinia)
-  expect(document.title).toBe("DeskFleet")
+  expect(document.title).toBe("Tickets")
 
   await router.push(`/sessions/${sessionId}`)
   await flushPromises()
@@ -770,7 +770,7 @@ test("updates the document title to the active Session title and restores it on 
 
   await router.push("/sessions/archived")
   await flushPromises()
-  expect(document.title).toBe("DeskFleet")
+  expect(document.title).toBe("Tickets")
 })
 
 test.each(["/details", `/workspaces/${workspaceId}`])("removed page %s falls back to the composer and Settings returns there", async path => {

@@ -9,7 +9,7 @@ defineProps<{ title: string; description?: string; icon?: Component }>()
 
 <template>
   <UiScrollArea as="main" class="h-full bg-ui-canvas text-ui-text" content-class="flex min-h-full flex-col items-center px-4 py-10 sm:py-16">
-    <a href="/" class="mb-8 flex shrink-0 items-center gap-2.5 text-[15px] font-semibold"><BrandLogo :size="28" decorative />DeskFleet</a>
+    <a href="/" class="mb-8 flex shrink-0 items-center gap-2.5 text-[15px] font-semibold"><BrandLogo :size="28" decorative />Tickets</a>
     <section class="ui-card w-full max-w-[25rem] shrink-0 p-7 sm:p-8">
       <span v-if="icon" class="mb-5 flex h-10 w-10 items-center justify-center rounded-full border border-ui-border bg-ui-sidebar text-ui-text-muted">
         <component :is="icon" :size="18" :stroke-width="1.75" aria-hidden="true" />

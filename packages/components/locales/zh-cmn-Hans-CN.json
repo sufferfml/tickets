@@ -1897,8 +1897,8 @@
     "gitUnknown": "尚未检查 Git 状态。"
   },
   "tray": {
-    "show": "显示 DeskFleet",
-    "quit": "退出 DeskFleet",
+    "show": "显示 Tickets",
+    "quit": "退出 Tickets",
     "quitAndUpdate": "退出并更新 (v{version})"
   },
   "catalog": {

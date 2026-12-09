@@ -35,7 +35,7 @@ export class LinuxLaunchAtStartup {
       this.#write([
         "[Desktop Entry]",
         "Type=Application",
-        "Name=DeskFleet",
+        "Name=Tickets",
         `Exec=${launchCommand(this.#executablePath)}`,
         "Terminal=false",
         "",

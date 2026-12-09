@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: 0BSD
 [Desktop Entry]
-Name=DeskFleet
+Name=Tickets
 Comment=Manage a team's AI agents and working environments across machines
 Exec=deskfleet %U
 Terminal=false

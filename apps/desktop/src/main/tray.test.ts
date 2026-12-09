@@ -26,7 +26,7 @@ test("tray clicks invoke actions without forwarding Electron arguments", () => {
   state.menu[2]!.click?.(state.menu[2], undefined, {})
   state.tray!.emit("click", {}, {}, {})
 
-  expect(state.tooltip).toHaveBeenCalledWith("DeskFleet SA")
+  expect(state.tooltip).toHaveBeenCalledWith("Tickets")
   expect(show.mock.calls).toEqual([[], []])
   expect(quit).toHaveBeenCalledExactlyOnceWith()
 })
